@@ -1,4 +1,19 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.17
+Date: 2026-11-29
+  Features:
+    - Shift-drag with the cell selection tool to propose subdivisions by process steps, layout or final product. Review and edit the proposals before saving the cell.
+    - Open a cell's Capacity chart for a ratio check. See which intermediates limit production and how many machines a recipe needs to cover the shortfall.
+    - Players on competing teams can use Production Flow on the same surface. Each force tracks its own production, stock and Cells. Merging forces carries saved Cells into the surviving team.
+    - Spectators can choose a team with the Force selector beside Surface. Help explains access for the spectator controller and for scenarios with a dedicated spectator force.
+    - Open Tips and tricks for animated lessons on Cells, subdivisions and train buffers, plus guides to charts and Transfers in Space Age and Space Exploration. The + tooltip and Cells Help point to the creation lesson.
+    - Choose the chart renderer in startup settings. GUI sprites keep chart colours steady with night vision. Camera rendering can preserve the original tint or remove it from both charts and the game world.
+  Gui:
+    - Follow the Focus trail from its starting material to the current selection. White arrows connect the visits. When space runs short, an ellipsis marks the middle visits. Steps expands from every material on the active trail.
+    - Balance uses white material names and highlights the selected row. The Cells ratio check takes about a quarter of the chart area on wider windows.
+  Bugfixes:
+    - Keep subdivision outputs connected to the machines that use them in the parent cell's Flow chart.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.16
 Date: 2026-11-27
   Optimizations:
