@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Rail = require("scripts.cell_rail")
 local History = require("scripts.cell_rail_history")
@@ -451,7 +452,7 @@ function UI.render(player, parent, stops, groups, state, width, height)
   end
   local units = state.selected and UI.ordered(stops)
   if units and not stops[rail.stop] then rail.stop, rail.train = units[1], nil end
-  local live, stocks = Rail.traffic(stops, state.sidx, player.force, units and rail.stop), {}
+  local live, stocks = Rail.traffic(stops, state.sidx, ForceScope.view(player), units and rail.stop), {}
   local names = History.stop_captions(stops)
   for unit, stop in pairs(stops) do
     local items, count, missing = Rail.stock(stop, state.sidx)
@@ -505,10 +506,11 @@ function UI.render(player, parent, stops, groups, state, width, height)
 end
 
 function UI.on_click(tags, state)
+  local force_data = ForceScope.data()
   if not tags.ssk_rail then return false end
   local rail = state.rail
   if tags.ssk_rail == "jump" then
-    local records = storage.production_cells and storage.production_cells.records or {}
+    local records = force_data.production_cells and force_data.production_cells.records or {}
     local record, reverse, seen = records[tags.cell], {}, {}
     local parent = record and record.parent_id
     while parent and records[parent] and not seen[parent] do

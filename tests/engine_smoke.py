@@ -25,7 +25,7 @@ hook = "script.on_init(function() setup(true) end)"
 assert source.count(hook) == 1
 source = 'local Smoke = require("scripts.engine_smoke")\n' + source.replace(
     hook, "script.on_init(function() setup(true); Smoke.run(UI, Canvas) end)")
-tick_hook = '  Sampler.on_tick(e.tick)'
+tick_hook = '  ForceScope.each(tick_team, e.tick)'
 assert source.count(tick_hook) == 1
 source = source.replace(tick_hook, tick_hook + '\n  Smoke.verify()')
 control.write_text(source, encoding="utf-8")

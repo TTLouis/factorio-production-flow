@@ -202,7 +202,7 @@ def require_idle_engine(engine):
 
 
 def inject(control):
-    tick = "  Sampler.on_tick(e.tick)"
+    tick = "  ForceScope.each(tick_team, e.tick)"
     old_auto = "script.on_nth_tick(UI_REFRESH_EVERY, function() UI.auto_refresh() end)"
     staggered_auto = ("script.on_nth_tick(UI_REFRESH_STRIDE, "
                       "function(e) UI.auto_refresh(e.tick / UI_REFRESH_STRIDE, UI_REFRESH_SLOTS) end)")

@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Suggest storage from exact train links or explicit, unambiguous selections.
 -- This is a snapshot: it never changes a draft or claims an entity.
 local Suggestions = {}
@@ -6,7 +7,7 @@ local INSERTER_PADDING = 8
 
 local function eligible(entity, surface)
   return entity and entity.valid and entity.unit_number and entity.surface.index == surface
-    and entity.force == game.forces.player
+    and entity.force == ForceScope.force()
 end
 
 local function material_info(entity)
@@ -43,6 +44,7 @@ end
 -- claimed includes buffers in other staged cells. Existing and saved allocations
 -- are always excluded, even if they belong to the same cell or stop.
 function Suggestions.suggest(draft, unit, materials, claimed, allowed, info)
+  local force_data = ForceScope.data()
   local result, stop = {}, draft.stops and draft.stops[unit]
   local station = stop and stop.entity
   if not eligible(station, draft.surface_index) or station.type ~= 'train-stop' then return result end
@@ -64,10 +66,10 @@ function Suggestions.suggest(draft, unit, materials, claimed, allowed, info)
   for _, candidate in pairs(draft.stops) do
     for id in pairs(candidate.buffers or {}) do occupied[id] = true end
   end
-  local saved = storage.cell_rail and storage.cell_rail.buffers or {}
+  local saved = force_data.cell_rail and force_data.cell_rail.buffers or {}
   local seen = {}
   for _, area in ipairs(areas) do
-    for _, inserter in ipairs(station.surface.find_entities_filtered {area = area, type = 'inserter', force = game.forces.player}) do
+    for _, inserter in ipairs(station.surface.find_entities_filtered {area = area, type = 'inserter', force = ForceScope.force()}) do
       if eligible(inserter, draft.surface_index) and not seen[inserter.unit_number] then
         seen[inserter.unit_number] = true
         local pickup, drop = inserter.pickup_target, inserter.drop_target
@@ -94,10 +96,11 @@ end
 -- storage filter identify exactly one of the stops in that selection. A direct
 -- stopped-wagon link is stronger than a material shared by several stops.
 function Suggestions.suggest_selected(draft, claimed, entities, stop_materials, allow_empty_pair)
+  local force_data = ForceScope.data()
   local result, candidates, info, stop_count, storage_count = {}, {}, {}, 0, 0
   for _ in pairs(stop_materials or {}) do stop_count = stop_count + 1 end
   if stop_count == 0 then return result end
-  local occupied, saved = {}, storage.cell_rail and storage.cell_rail.buffers or {}
+  local occupied, saved = {}, force_data.cell_rail and force_data.cell_rail.buffers or {}
   for _, stop in pairs(draft.stops or {}) do
     for id in pairs(stop.buffers or {}) do occupied[id] = true end
   end

@@ -1,10 +1,11 @@
+local ForceScope = require("scripts.force_scope")
 -- Physical storage and cargo buffers. Bounded reads; publish complete scans only.
 local C = {}
 C.TYPES = {"container", "logistic-container", "temporary-container", "cargo-landing-pad", "space-platform-hub", "rocket-silo", "cargo-pod"}
 local INVENTORY={container="chest",["logistic-container"]="chest",["temporary-container"]="chest",["cargo-landing-pad"]="cargo_landing_pad_main",
   ["space-platform-hub"]="hub_main",["rocket-silo"]="rocket_silo_attached_cargo_unit",["cargo-pod"]="cargo_unit"}
 C.PER_TICK = 32
-local function state() return storage.chest_stock end
+local function state() return ForceScope.data().chest_stock end
 
 function C.interval()
   local setting=settings.global["ssk-stock-scan-minutes"]
@@ -12,22 +13,26 @@ function C.interval()
 end
 
 function C.reschedule()
+  local force_data = ForceScope.data()
   local s=state()
   if s.batch then return end -- The new cooldown applies when the active scan finishes.
-  local h=storage.stock or {};local last=h[#h]
+  local h=force_data.stock or {};local last=h[#h]
   s.next_tick=last and last.tick+C.interval() or 0
 end
 
 function C.init()
-  if storage.stock_basis ~= "physical-storage-v2" then
-    storage.stock, storage.chest_stock = {}, nil
-    storage.stock_basis = "physical-storage-v2"
+  local force_data = ForceScope.data()
+  if force_data.stock_basis ~= "physical-storage-v2" then
+    force_data.stock, force_data.chest_stock = {}, nil
+    force_data.stock_basis = "physical-storage-v2"
   end
-  storage.chest_stock = storage.chest_stock or {list={}, entities={}, next_tick=0}
+  force_data.chest_stock = force_data.chest_stock or {list={}, entities={}, next_tick=0}
 end
 
 function C.add(e)
   if not (e and e.valid and INVENTORY[e.type]) then return end
+  local team = ForceScope.data().force
+  if team and e.force ~= team then return end
   local s, u = state(), e.unit_number
   if not u or s.entities[u] then return end
   s.entities[u] = e
@@ -35,14 +40,16 @@ function C.add(e)
 end
 
 function C.rescan()
-  storage.chest_stock = {list={}, entities={}, next_tick=0}
+  local force_data = ForceScope.data()
+  force_data.chest_stock = {list={}, entities={}, next_tick=0}
   for _, surface in pairs(game.surfaces) do
-    for _, e in pairs(surface.find_entities_filtered{type=C.TYPES}) do C.add(e) end
+    for _, e in pairs(surface.find_entities_filtered{type=C.TYPES,force=force_data.force}) do C.add(e) end
   end
 end
 
 function C.on_surface_deleted(index)
-  for _, snapshot in ipairs(storage.stock or {}) do snapshot.s[index] = nil end
+  local force_data = ForceScope.data()
+  for _, snapshot in ipairs(force_data.stock or {}) do snapshot.s[index] = nil end
   local s = state()
   if not s then return end
   local batch = s.batch
@@ -102,11 +109,12 @@ function C.request(tick)
 end
 
 function C.tick(tick)
+  local force_data = ForceScope.data()
   local s = state()
   C.request(tick)
   local b = s.batch
   if not b then return end
-  local player_force = game.forces.player
+  local player_force = ForceScope.force()
   if b.discover then
     local total = #b.discover
     if b.dcursor <= total then
@@ -127,7 +135,7 @@ function C.tick(tick)
     if b.cursor > b.limit then break end
     local u = s.list[b.cursor]
     local e = s.entities[u]
-    if not (e and e.valid) then
+    if not (e and e.valid) or (force_data.force and e.force ~= player_force) then
       -- Keep new entries (after limit) outside this scan, without a full-list compaction.
       local n = #s.list
       s.entities[u] = nil
@@ -154,12 +162,15 @@ function C.tick(tick)
           end
           b.reads = b.reads+1
         end
+      elseif storage.force_production then
+        local owner = ForceScope.team(e.force)
+        if owner and not owner.chest_stock.entities[u] then ForceScope.run(e.force, C.add, e) end
       end
       b.cursor = b.cursor+1
     end
   end
   if b.cursor > b.limit then
-    local h = storage.stock
+    local h = force_data.stock
     h[#h+1] = {tick=tick, start=b.start, s=b.s}
     while #h>7 do table.remove(h,1) end
     s.last = {ticks=tick-b.start+1, reads=b.reads, tick=tick}
@@ -168,14 +179,16 @@ function C.tick(tick)
 end
 
 function C.known(sidx)
-  local h = storage.stock or {}
+  local force_data = ForceScope.data()
+  local h = force_data.stock or {}
   local last = h[#h]
   return last ~= nil and (not sidx or last.s[sidx] ~= nil)
 end
 
 function C.status()
+  local force_data = ForceScope.data()
   local s = state()
-  local h=storage.stock or {};local snapshot=h[#h]
+  local h=force_data.stock or {};local snapshot=h[#h]
   return {tracked=#s.list, per_tick=C.PER_TICK, interval=C.interval(), updated_tick=snapshot and snapshot.tick,
           last=s.last, active=s.batch~=nil}
 end

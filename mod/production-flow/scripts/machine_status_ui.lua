@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Graph = require("scripts.graph")
 local Sampler = require("scripts.sampler")
@@ -138,7 +139,7 @@ function M.open(player, surface, material)
   M.close(player)
   local width, height = dimensions(player, 610, 530)
   local f, header = frame(player, STATUS, width, Loc("help-machine-status"))
-  f.tags = { surface = surface, material = material or "", force = player.force_index }
+  f.tags = { surface = surface, material = material or "", force = ForceScope.view_index(player) }
   header_button(header, "refresh", Loc("machine-status-refresh-machine-status-counts"), "refresh")
   header_button(header, "close", Loc("machine-status-close-machine-status"), "close")
   local panel = f.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical",
@@ -155,7 +156,7 @@ function M.open(player, surface, material)
   local scope = panel.add { type = "label", style = "caption_label",
     caption = Loc("material-on-surface", caption(node.type, node.name), Surfaces.rich(game.surfaces[surface])) }
   scope.style.single_line, scope.style.maximal_width = false, width - 40
-  local rows, warming = Sampler.machine_status(surface, player.force_index)
+  local rows, warming = Sampler.machine_status(surface, ForceScope.view_index(player))
   local hint = panel.add { type = "label", style = "grey_label", caption = warming
     and Loc("machine-status-first-pass-in-progress-refresh-as-more")
     or Loc("machine-status-latest-observations-across-machines-refresh-to-update") }
@@ -229,7 +230,7 @@ end
 
 local function open_preview(player, status, tags)
   local scope = status.tags
-  if player.force_index ~= scope.force then
+  if ForceScope.view_index(player) ~= scope.force then
     M.open(player, scope.surface, scope.material)
     return
   end
@@ -249,15 +250,16 @@ local function matches_card(entity, scope)
 end
 
 local function find_card_machine(player, scope)
+  local force_data = ForceScope.data()
   local surface = game.surfaces[scope.surface]
   if not surface then return end
   if scope.recipe then
-    for _, unit in ipairs(storage.mlist or {}) do
-      local rec = storage.machines[unit]
+    for _, unit in ipairs(force_data.mlist or {}) do
+      local rec = force_data.machines[unit]
       if rec and rec.r == scope.recipe and rec.s == scope.surface and matches_card(rec.e, scope) then return rec.e end
     end
   elseif scope.resource then
-    for _, drill in ipairs(surface.find_entities_filtered{name=scope.machine, type="mining-drill", force=player.force}) do
+    for _, drill in ipairs(surface.find_entities_filtered{name=scope.machine, type="mining-drill", force=ForceScope.view(player)}) do
       if matches_card(drill, scope) then return drill end
     end
   end
@@ -265,7 +267,7 @@ end
 
 local function open_card_preview(player, tags)
   M.close(player)
-  local scope = {card=true, surface=tags.surface, force=player.force_index, machine=tags.machine,
+  local scope = {card=true, surface=tags.surface, force=ForceScope.view_index(player), machine=tags.machine,
     recipe=tags.recipe, resource=tags.resource}
   local entity = find_card_machine(player, scope)
   storage.rate_card_preview = storage.rate_card_preview or {}
@@ -275,7 +277,7 @@ end
 
 local function preview_entity(player, preview)
   local t = preview.tags
-  if player.force_index ~= t.force then return end
+  if ForceScope.view_index(player) ~= t.force then return end
   if t.card then
     local e = storage.rate_card_preview and storage.rate_card_preview[player.index]
     if matches_card(e, t) then return e end

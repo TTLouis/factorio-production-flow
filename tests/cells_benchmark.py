@@ -40,7 +40,7 @@ def install(stage, cells, size, overlap, limit):
         encoding="utf-8")
     control = target / "control.lua"
     text = control.read_text(encoding="utf-8")
-    needle = "  Sampler.on_tick(e.tick)"
+    needle = "  ForceScope.each(tick_team, e.tick)"
     assert text.count(needle) == 1
     control.write_text('local CellBench = require("scripts.cells_benchmark")\n' +
                        text.replace(needle, "  CellBench.tick()\n" + needle), encoding="utf-8")

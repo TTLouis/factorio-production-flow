@@ -58,7 +58,7 @@ def prepare(stage,args,scale):
         f'return {{broken={str(args.expect_obstruction).lower()}, ribbons={str(args.ribbon_checks).lower()}}}\n')
     control=target/'control.lua'
     source=control.read_text(encoding='utf-8')
-    needle='  Sampler.on_tick(e.tick)'
+    needle='  ForceScope.each(tick_team, e.tick)'
     assert source.count(needle)==1
     source='local GuiInteraction = require("scripts.gui_interaction")\n'+source.replace(needle,needle+'\n  GuiInteraction.tick(UI)')
     init='script.on_init(function() setup(true) end)'

@@ -316,7 +316,10 @@ local function add_row(parent, r, g, cols, fav)
         or col.id == "status" and Balance.STATUS[r.status].help or col.help
       el = text(parent, caption(v,col), tooltip)
       el.style.horizontal_align = col.numeric and "right" or "left"
-      if col.id == "item" then el.tags = { ssk_ui = "bal_material", key = r.key } end
+      if col.id == "item" then
+        el.tags = { ssk_ui = "bal_material", key = r.key }
+        el.style.font_color = {1, 1, 1}
+      end
       if col.id == "item" or col.id == "status" then el.style.font = "default-bold" end
       -- Long modded names truncate consistently; the tooltip keeps the full name.
       el.style.single_line = not col.sub and not (col.id=="item" and col.narrow)
@@ -724,6 +727,7 @@ function BU.fill(player, c, us, scope, only_auto)
       if warning then v.item = { "", "[img=utility/warning_icon] ", v.item } end
       cells[i].item.tooltip = item_tooltip(r.key, group, warning)
     end
+    local selected = (us.bal_fx and us.bal_fx.focus or list[1].key) == r.key
     for _,col in ipairs(cols) do
       if col.id~="focus" then cells[i][col.id].caption=caption(v,col) end
     end
@@ -731,7 +735,7 @@ function BU.fill(player, c, us, scope, only_auto)
       cells[i].status.tooltip=list[i].inactive and Loc("balance-no-measured-activity-in-the-current-window")
         or Balance.STATUS[list[i].status].help
     end
-    cells[i].focus.ssk_bal_inspect.toggled = us.bal_fx and us.bal_fx.focus == list[i].key or false
+    cells[i].focus.ssk_bal_inspect.toggled = selected
   end
   refresh.tooltip = Loc("balance-refresh-table")
   return list[1] and list[1].key

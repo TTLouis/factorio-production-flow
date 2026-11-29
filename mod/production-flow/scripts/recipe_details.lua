@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Recipe details for Sankey bar tooltips: a recipe's per-craft and current
 -- rates with the machines running it, and the recipes that make and use a
 -- material. Rates come from the view; machines from the sampler's registry or,
@@ -79,25 +80,26 @@ local function count(counts, recipe, name, quality, speed)
 end
 
 function RD.machine_counts(context)
+  local force_data = ForceScope.data()
   local key = context.members or context.sidx
-  if cache.tick ~= game.tick or cache.key ~= key then
+  if cache.tick ~= game.tick or cache.key ~= key or cache.team ~= force_data then
     local counts = {}
     if context.members then
       for _, entity in pairs(context.members) do
-        if entity.valid then
+        if entity.valid and entity.force == ForceScope.force() then
           local name = Sampler.current_recipe(entity)
           if name then count(counts, name, entity.name, entity.quality and entity.quality.name or "normal", entity.crafting_speed) end
         end
       end
     else
-      for _, rec in pairs(storage.machines or {}) do
-        if rec.s == context.sidx and rec.r and rec.spd then
+      for _, rec in pairs(force_data.machines or {}) do
+        if rec.s == context.sidx and rec.r and rec.spd and rec.e.valid and rec.e.force == ForceScope.force() then
           if not rec.n and rec.e.valid then rec.n, rec.q = rec.e.name, rec.e.quality and rec.e.quality.name or "normal" end
           if rec.n then count(counts, rec.r, rec.n, rec.q, rec.spd) end
         end
       end
     end
-    cache = { tick = game.tick, key = key, counts = counts, groups = {} }
+    cache = { tick = game.tick, team = force_data, key = key, counts = counts, groups = {} }
   end
   return cache.counts
 end

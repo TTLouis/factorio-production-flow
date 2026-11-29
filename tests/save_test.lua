@@ -1313,6 +1313,11 @@ function T.tick(UI, Sampler)
         end
         UI.refresh(player,false,false,true)
         assert(#fx.focus_hist==6 and #find_action(root,"f_history").items==7,"Last visits must retain exactly six previous materials")
+        local trail = find_action(root, "f_trail")
+        assert(trail and trail.sprite == "item/iron-plate" and trail.tags.steps == -6,
+          "The starting material must remain visible and navigate back to the root")
+        local endpoint = assert(trail.parent.ssk_trail_current, "Visible trail must end in the current material")
+        assert(endpoint.sprite == fx.focus and trail.parent.children[endpoint.get_index_in_parent() - 1].caption == "→")
       end
       if c.stay_pick then
         SK.select_focus(fx,c.pick)

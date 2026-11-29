@@ -5,6 +5,7 @@ local Selection = require("shared.cell_selection")
 local Sprites = require("shared.sprites")
 local Palette = require("shared.palette")
 local Flow = require("scripts.cell_flow")
+local Scope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
 local Sampler = require("scripts.sampler")
 local CellsUI = require("scripts.cells_ui")
@@ -215,7 +216,7 @@ local function check_refinery_overview(player, record)
   end
   check_stack(bar.fins, true)
   check_stack(bar.fouts, false)
-  assert(find(chart, "ssk_label", key).caption == record.name)
+  assert(find(chart, "ssk_label", key).caption == "[img=utility/right_arrow] " .. record.name)
   log("CELL REFINERY BANDS PASS: two inputs and three independently selected net outputs")
 end
 
@@ -291,6 +292,116 @@ local function show_recipe_returns(player, UI)
   assert(find(main, "ssk_loop_return", "recipe/empty-water-barrel"), "The empty-barrel recipe needs a thin return")
   assert(find(main, "ssk_loop_return", "item/uranium-235"), "The returned Kovarex catalyst needs a thin return")
   log("RECIPE RETURNS NATIVE PASS")
+end
+
+-- Capacity ratio check: one cable machine for three circuit machines feeding
+-- two inserter machines, with gears exactly matched. Cable runs short, circuits
+-- have spare output.
+local function show_ratio(player, UI)
+  local surface = game.create_surface("cells-ratio-test")
+  surface.request_to_generate_chunks({0, 0}, 1)
+  surface.force_generate_chunk_requests()
+  local tiles = {}
+  for x = -24, 24 do
+    for y = -6, 6 do tiles[#tiles + 1] = {name = "lab-dark-1", position = {x, y}} end
+  end
+  surface.set_tiles(tiles)
+  local cells = storage.production_cells
+  local record = { id = cells.next_id, name = "Inserter assembly", display_item = "inserter",
+    surface_index = surface.index, since = game.tick, members = {}, positions = {},
+    ports = { inputs = { ["item/copper-plate"] = true, ["item/iron-plate"] = true },
+      outputs = { ["item/inserter"] = true } } }
+  local plan = { "copper-cable", "electronic-circuit", "electronic-circuit", "electronic-circuit",
+    "iron-gear-wheel", "iron-gear-wheel", "inserter", "inserter" }
+  local speed
+  for i, recipe in ipairs(plan) do
+    player.force.recipes[recipe].enabled = true
+    local machine = assert(surface.create_entity { name = "assembling-machine-2",
+      position = { i * 4 - 18, 0 }, force = player.force, raise_built = true })
+    assert(machine.set_recipe(recipe))
+    speed = machine.crafting_speed
+    record.members[machine.unit_number] = machine
+    record.positions[machine.unit_number] = machine.position
+  end
+  cells.records[record.id], cells.next_id = record, record.id + 1
+  Cells.reindex()
+  storage.cell_test_ratio = record.id
+  local graph = Flow.build(record.id, CAPACITY)
+  local ratio = assert(graph.ratio, "Capacity carries the ratio check")
+  local lines = {}
+  for _, line in ipairs(ratio.lines) do lines[line.key] = line end
+  -- Every recipe here takes 0.5 s: one machine crafts 2 * speed per second.
+  local crafts = 2 * speed
+  local cable, circuit, gear = lines["item/copper-cable"], lines["item/electronic-circuit"], lines["item/iron-gear-wheel"]
+  assert(cable and math.abs(cable.made - 2 * crafts) < 1e-9 and math.abs(cable.used - 9 * crafts) < 1e-9)
+  assert(cable.status == "deficit" and cable.recipe == "copper-cable" and cable.entity == "assembling-machine-2"
+    and cable.change == 4, "Cable needs 4 more machines: " .. serpent.line(cable))
+  assert(circuit and circuit.status == "surplus" and circuit.change == -1, "One circuit machine is spare: " .. serpent.line(circuit))
+  assert(gear and gear.status == "balanced", "Gears match their users")
+  assert(ratio.limiting == cable and math.abs(ratio.limiting_fraction - 2 / 9) < 1e-9)
+  assert(ratio.lines[1] == cable and ratio.lines[#ratio.lines] == gear, "Largest imbalance first, balanced last")
+  assert(ratio.outputs[1].key == "item/inserter" and ratio.outputs[2].key == "item/electronic-circuit")
+  local us = storage.ui[player.index]
+  us.tab_id, us.surface = "cells", surface.name
+  us.cells.selected, us.cells.view, us.cells.mode, us.cells.chart = record.id, "flow", "capacity", {}
+  UI.open(player)
+  local body = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_body
+  local panel = assert(body.ssk_cell_ratio, "Capacity splits the Flow area")
+  local plot = body.ssk_cell_plot
+  assert(body.children[1] == plot and body.children[2] == panel)
+  local total = plot.style.maximal_width + 8 + panel.style.maximal_width
+  assert(math.abs(panel.style.maximal_width - math.max(CellsUI.RATIO_MIN, math.floor(total / 4))) <= 1,
+    "The ratio list takes a quarter: " .. panel.style.maximal_width .. " of " .. total)
+  assert(plot.ssk_sp.style.maximal_width == plot.style.maximal_width, "The chart stays inside its allotted width")
+  assert(find(plot, "key", "recipe/inserter"), "The chart draws the cell")
+  local content = panel.ssk_cell_ratio_scroll.ssk_cell_ratio_content
+  assert(content.ssk_cell_ratio_limiting and find(content, "ssk_cell_ratio", "item/copper-cable"))
+  log(string.format("CELL RATIO NATIVE PASS: cable %+.2f/s needs +%d machines, circuits %+.2f/s spare %d, limiting %.0f%%; panel %d of %d px",
+    cable.net, cable.change, circuit.net, -circuit.change, ratio.limiting_fraction * 100, panel.style.maximal_width, total))
+end
+
+-- One real client changes teams on the same surface. Both forces get local id 1.
+local function exercise_team(player, UI, index)
+  local machines = storage.team_machines
+  local other = index == 1 and 2 or 1
+  assert(not Scope.spectator(player))
+  local label = index == 1 and "Copper team" or "Gear team"
+  assert(not player.gui.screen.ssk_main, "Previous team's window survived a force change")
+  UI.open(player)
+  click(player, player.gui.screen.ssk_main, "ssk_ui", "cells")
+  local function editor() return assert(player.gui.screen.ssk_cells) end
+  click(player, editor(), "ssk_cell", "select")
+  select_area(player, machines)
+  local data = assert(Scope.team(player.force))
+  local draft = data.production_cells.drafts[player.index]
+  assert(draft.members[machines[index].unit_number] and not draft.members[machines[other].unit_number])
+  editor().ssk_cell_panel.ssk_cell_form.ssk_cell_name_column.ssk_cell_name.text = label
+  click(player, editor(), "ssk_cell", "save")
+  assert(data.production_cells.records[1].name == label and table_size(data.production_cells.records) == 1)
+  assert(data.machines[machines[index].unit_number] and not data.machines[machines[other].unit_number])
+  UI.open(player)
+  cells_tab(player)
+  assert(not player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker)
+  assert(#storage.ui[player.index].cells.ids == 1, "The tree must show only the current team's cell")
+end
+
+local function watch_team(player, index)
+  local membership = player.force
+  local force = storage.team_machines[index].force
+  local picker = assert(player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker)
+  for i, name in ipairs(picker.items) do if name == force.name then picker.selected_index = i end end
+  script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = picker}
+  assert(Scope.spectator(player) and player.force == membership and Scope.view(player) == force)
+  local root = player.gui.screen.ssk_main
+  assert(root.ssk_window_bar.ssk_force_picker.get_index_in_parent() + 1 == root.ssk_window_bar.ssk_surface_label.get_index_in_parent())
+  local tab = cells_tab(player)
+  local rows = tab.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+  assert(#rows.items == 2 and rows.items[2] == (index == 1 and "Copper team" or "Gear team"))
+  assert(not tab.ssk_cell_sidebar.ssk_cell_list_bar.ssk_cell_new_button.enabled)
+  local edit = assert(find(tab, "ssk_ui", "cell_edit"))
+  assert(not edit.enabled)
+  script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = edit}
+  assert(not player.gui.screen.ssk_cells and not next(Scope.team(force).production_cells.drafts))
 end
 
 function T.tick(UI)
@@ -620,7 +731,7 @@ function T.tick(UI)
     local us = storage.ui[player.index]
     local state = us.cells.chart
     local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
-    local toolbar, plot = chart.ssk_cell_toolbar.ssk_cell_title, chart.ssk_cell_plot
+    local toolbar, plot = chart.ssk_cell_toolbar.ssk_cell_title, chart.ssk_cell_body.ssk_cell_plot
     click(player, toolbar, "ssk_sk", "chart_settings")
     local panel = assert(plot.ssk_settings, "The All Flow gear must open its settings panel")
     assert(state.settings_open and toolbar.ssk_chart_settings.toggled and not us.settings_open,
@@ -671,7 +782,7 @@ function T.tick(UI)
     local content = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells
     CellsUI.fill(player, content, storage.ui[player.index].cells, 600, 520, true)
     local chart = content.ssk_cell_split.ssk_cell_views.ssk_cell_chart
-    local sp = chart.ssk_cell_plot.ssk_sp
+    local sp = chart.ssk_cell_body.ssk_cell_plot.ssk_sp
     log("CELL WIDE: canvas " .. tostring(sp.ssk_canvas.style.minimal_width) .. " viewport max " .. tostring(sp.style.maximal_width))
     assert(sp.horizontal_scroll_policy == "auto", "A wide cell chart must scroll horizontally")
     assert(sp.style.maximal_width == 600 - math.min(236, math.floor(600 * 0.32)) - 8 - 2 * 8, "The chart viewport must stay inside its frame")
@@ -793,6 +904,7 @@ function T.tick(UI)
       "Capacity keeps the period picker and its selection")
     local chart = main.ssk_inner.ssk_tabs.content_cells.ssk_cell_split.ssk_cell_views.ssk_cell_chart
     assert(find(chart, "key", "recipe/electronic-circuit"), "Capacity must chart the configured recipe")
+    assert(chart.ssk_cell_body.ssk_cell_ratio, "Capacity for a selected cell shows the ratio list")
     storage.cell_test_phase = "capture-capacity"
   elseif stage == "capture-capacity" then
     screenshot(player, "inside-capacity")
@@ -801,7 +913,7 @@ function T.tick(UI)
     local views = cells_tab(player).ssk_cell_views
     local chart = views.ssk_cell_chart
     click(player, chart.ssk_cell_toolbar, "ssk_sk", "chart_settings")
-    local panel = assert(chart.ssk_cell_plot.ssk_settings, "The selected cell's Capacity gear must open")
+    local panel = assert(chart.ssk_cell_body.ssk_cell_plot.ssk_settings, "The selected cell's Capacity gear must open")
     assert(find(panel, "ssk_sk", "f_heights") and not find(panel, "ssk_sk", "live"),
       "Capacity supports chart options and refreshes on demand")
     storage.cell_test_phase = "capture-capacity-settings"
@@ -815,7 +927,7 @@ function T.tick(UI)
     assert(not storage.ui[player.index].cells.chart.settings_open, "Leaving Flow must close chart settings")
     views.selected_tab_index = 1
     script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
-    assert(not views.ssk_cell_chart.ssk_cell_plot.ssk_settings, "Returning to Flow must keep the panel closed")
+    assert(not views.ssk_cell_chart.ssk_cell_body.ssk_cell_plot.ssk_settings, "Returning to Flow must keep the panel closed")
     storage.cell_test_phase = "measured-again"
   elseif stage == "measured-again" then
     local main = player.gui.screen.ssk_main
@@ -973,7 +1085,8 @@ function T.tick(UI)
     assert(buttons[#buttons - 1] == bar.ssk_cell_create_help and buttons[#buttons] == bar.ssk_cell_new_button,
       "Create help must sit beside the add button")
     assert(bar.ssk_cell_create_help.tooltip[1] == "production-flow.cells-create-help")
-    assert(bar.ssk_cell_new_button.tooltip[4][1] == "production-flow.cells-first-drag-tip")
+    assert(bar.ssk_cell_new_button.tooltip[2][1] == "production-flow.cells-tool-description"
+      and bar.ssk_cell_new_button.tooltip[4][1] == "production-flow.cells-tips-link")
     click(player, bar, "ssk_ui", "cell_create_help")
     local tabs = player.gui.screen.ssk_help.ssk_help_inner.ssk_help_tabs
     local topic = tabs.tabs[tabs.selected_tab_index]
@@ -981,8 +1094,9 @@ function T.tick(UI)
     assert(topic.tab.caption[1] == "production-flow.cells-tab", "Create help must open the Cells topic")
     assert(body.children[1].caption[1] == "production-flow.help-cells-create",
       "Create and edit must be the first section")
-    assert(has_caption(body, "production-flow.cells-first-drag-tip")
+    assert(has_caption(body, "production-flow.cells-tips-link") and has_caption(body, "production-flow.cells-first-drag-tip")
       and has_caption(body, "production-flow.help-cells-create-rail"), "Creation help must explain both rail selection paths")
+    assert(has_caption(body, "production-flow.help-cells-split-text"), "Creation help must explain Shift-drag")
     assert(player.opened == main, "Opening help must keep the Cells window active")
     storage.cell_test_phase = "capture-help"
   elseif stage == "capture-help" then
@@ -991,6 +1105,211 @@ function T.tick(UI)
   elseif stage == "close-help" then
     click(player, player.gui.screen.ssk_help, "ssk_ui", "help_close")
     assert(not player.gui.screen.ssk_help and player.opened == player.gui.screen.ssk_main)
+    storage.cell_test_phase = "split"
+  elseif stage == "split" then
+    -- Shift-drag over two separated blocks proposes one subdivision for each.
+    if player.gui.screen.ssk_main then UI.close(player) end
+    local surface = player.surface
+    local tiles = {}
+    for x = -30, 30 do for y = 18, 27 do tiles[#tiles + 1] = {name = "grass-1", position = {x, y}} end end
+    surface.set_tiles(tiles)
+    local function spawn(x, recipe)
+      local entity = assert(surface.create_entity{name = "assembling-machine-1", position = {x, 22}, force = "player", raise_built = true})
+      entity.set_recipe(recipe)
+      return entity
+    end
+    local block = {spawn(-24, "copper-cable"), spawn(-20, "copper-cable"), spawn(-16, "electronic-circuit"),
+      spawn(16, "iron-gear-wheel"), spawn(20, "iron-gear-wheel")}
+    storage.cell_test_split = block
+    player.teleport({0, 27})
+    assert(player.cursor_stack.set_stack{name = Selection.tool})
+    script.get_event_handler(defines.events.on_player_alt_selected_area){
+      player_index = player.index, item = Selection.tool, surface = surface, entities = block,
+      area = {left_top = {x = -28, y = 18}, right_bottom = {x = 24, y = 26}},
+    }
+    local draft = assert(storage.production_cells.drafts[player.index], "Shift-drag opens a draft")
+    local session = assert(draft.session, "Shift-drag starts a draft session")
+    assert(session.split_mode == "flow" and #session.staged == 2 and session.active == 0,
+      "Two separate processes give two proposals")
+    assert(table_size(session.staged[1].members) == 3 and table_size(session.staged[2].members) == 2)
+    assert(session.staged[1].members[block[3].unit_number] and session.staged[2].members[block[4].unit_number])
+    local drafts = window().ssk_cell_panel.ssk_cell_drafts
+    assert(drafts.split.mode.selected_index == 1 and drafts.nav.list.ssk_cell_draft_2, "The editor lists both proposals")
+    storage.cell_test_phase = "capture-split"
+  elseif stage == "capture-split" then
+    local session = storage.production_cells.drafts[player.index].session
+    assert(session.staged[1].name == "Electronic circuit" and session.staged[2].name == "Iron gear wheel",
+      "Proposals take their translated product names")
+    screenshot(player, "split-layout")
+    storage.cell_test_phase = "split-product"
+  elseif stage == "split-product" then
+    local mode = window().ssk_cell_panel.ssk_cell_drafts.split.mode
+    mode.selected_index = 3
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = mode}
+    local session = storage.production_cells.drafts[player.index].session
+    assert(session.split_mode == "product" and #session.staged == 2, "Final product grouping regenerates the proposals")
+    click(player, window().ssk_cell_panel.ssk_cell_drafts.nav.list, "draft_index", 2)
+    assert(storage.production_cells.drafts[player.index] == session.staged[2] and window().ssk_cell_panel.ssk_cell_drafts.actions.discard,
+      "A shown subdivision can be discarded")
+    storage.cell_test_phase = "capture-split-product"
+  elseif stage == "capture-split-product" then
+    screenshot(player, "split-subdivision")
+    storage.cell_test_phase = "split-discard"
+  elseif stage == "split-discard" then
+    click(player, window(), "ssk_cell", "draft_discard")
+    assert(tostring(window().ssk_cell_panel.ssk_cell_drafts.split.result.caption[2]) == "1")
+    storage.cell_test_phase = "capture-split-discard"
+  elseif stage == "capture-split-discard" then
+    screenshot(player, "split-discard")
+    storage.cell_test_phase = "split-restore"
+  elseif stage == "split-restore" then
+    local mode = window().ssk_cell_panel.ssk_cell_drafts.split.mode
+    mode.selected_index = 2
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = mode}
+    storage.cell_test_phase = "split-apply"
+  elseif stage == "split-apply" then
+    click(player, window().ssk_cell_panel.ssk_cell_drafts.nav.list, "draft_index", 0)
+    window().ssk_cell_panel.ssk_cell_form.ssk_cell_name_column.ssk_cell_name.text = "Split block"
+    local first = storage.production_cells.next_id
+    click(player, window(), "ssk_cell", "save")
+    local records = storage.production_cells.records
+    assert(records[first].name == "Split block" and records[first + 1].parent_id == first
+      and records[first + 2].parent_id == first, "Apply saves the whole cell and both subdivisions")
+    assert(table_size(records[first].members) == 5, "The whole cell keeps every selected machine")
+    storage.cell_test_split_first = first
+    storage.cell_test_phase = "capture-split-saved"
+  elseif stage == "capture-split-saved" then
+    assert(window().ssk_cell_panel, "Apply returns to the saved-cells list")
+    screenshot(player, "split-saved")
+    storage.cell_test_phase = "split-enter"
+  elseif stage == "split-enter" then
+    -- Inside a cell, the cell itself stays listed under the returns.
+    local first = storage.cell_test_split_first
+    if player.gui.screen.ssk_cells then Cells.close(player) end
+    UI.open(player)
+    cells_tab(player)
+    -- New cells have no measured history yet, so the bands are checked at full speed.
+    storage.ui[player.index].cells.mode = "capacity"
+    local function drill(element)
+      if element.tags.ssk_ui == "cell_drill" and element.tags.cell_id == first then return element end
+      for _, child in ipairs(element.children) do
+        local found = drill(child)
+        if found then return found end
+      end
+    end
+    local badge = assert(drill(cells_tab(player)), "The split block can be entered")
+    script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = badge}
+    local state = storage.ui[player.index].cells
+    assert(state.scope == first and state.selected == first, "Entering a cell shows it whole")
+    local rows = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+    assert(rows.items[1][1] == "production-flow.cells-return-all", "Return stays first")
+    assert(rows.items[2][1] == "production-flow.cells-whole-named" and rows.items[2][2] == "Split block",
+      "The entered cell is listed under Return")
+    assert(rows.selected_index == 2 and state.nav_rows[2].id == first and state.nav_rows[2].whole)
+    assert(cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_heading.caption == "Split block")
+    storage.cell_test_phase = "capture-split-inside"
+  elseif stage == "capture-split-inside" then
+    screenshot(player, "split-inside-whole")
+    storage.cell_test_phase = "split-step"
+  elseif stage == "split-step" then
+    local first = storage.cell_test_split_first
+    local state = storage.ui[player.index].cells
+    local index
+    for i, row in ipairs(state.nav_rows) do if row.id == first + 1 and not row.whole then index = i end end
+    local rows = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+    rows.selected_index = assert(index, "Subdivision row")
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = rows}
+    assert(state.selected == first + 1 and state.scope == first, "A subdivision opens inside its parent")
+    rows = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+    assert(rows.items[2][1] == "production-flow.cells-whole-named" and rows.selected_index == index)
+    storage.cell_test_phase = "capture-split-step"
+  elseif stage == "capture-split-step" then
+    screenshot(player, "split-inside-step")
+    storage.cell_test_phase = "split-whole-again"
+  elseif stage == "split-whole-again" then
+    local first = storage.cell_test_split_first
+    local state = storage.ui[player.index].cells
+    local rows = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+    rows.selected_index = 2
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = rows}
+    assert(state.selected == first and state.scope == first and #state.path == 1, "The whole cell is one click away")
+    assert(cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_heading.caption == "Split block")
+    assert(find(cells_tab(player).ssk_cell_views.ssk_cell_chart, "key", "recipe/cell-" .. (first + 2)),
+      "The whole cell shows its subdivision bands again")
+    storage.cell_test_phase = "capture-split-whole-again"
+  elseif stage == "capture-split-whole-again" then
+    screenshot(player, "split-inside-whole-again")
+    storage.cell_test_phase = "split-chart-open"
+  elseif stage == "split-chart-open" then
+    -- A subdivision's name in the chart opens it; the heading trail leads back up.
+    local first = storage.cell_test_split_first
+    local state = storage.ui[player.index].cells
+    local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+    local function tagged(element, ui, id)
+      if element.tags.ssk_ui == ui and element.tags.cell_id == id then return element end
+      for _, child in ipairs(element.children) do
+        local found = tagged(child, ui, id)
+        if found then return found end
+      end
+    end
+    local name = assert(tagged(chart, "cell_open", first + 1), "Subdivision names in the chart are clickable")
+    assert(name.style.name == "clickable_label")
+    -- The chart fills its plot: no strip is left on the right without a scrollbar.
+    local pane = chart.ssk_cell_body.ssk_cell_plot.ssk_sp
+    assert(pane.vertical_scroll_policy == "auto", "The cell chart reserves no scrollbar space")
+    assert(pane.ssk_canvas.style.minimal_width == pane.style.maximal_width,
+      "The chart canvas spans the plot: " .. pane.ssk_canvas.style.minimal_width .. " of " .. pane.style.maximal_width)
+    script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = name}
+    assert(state.selected == first + 1 and state.scope == first and #state.path == 1, "The chart name opens the subdivision")
+    chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+    local title = chart.ssk_cell_toolbar.ssk_cell_title
+    local trail = title.ssk_cell_trail
+    assert(trail.visible and #trail.children == 4, "The trail lists All cells and the parent")
+    assert(trail.children[1].caption[1] == "production-flow.cells-all-cells" and trail.children[1].tags.cell_id == 0)
+    assert(trail.children[3].caption == "Split block" and trail.children[3].tags.cell_id == first)
+    assert(title.ssk_cell_heading.caption ~= "Split block", "The heading names the opened subdivision")
+    storage.cell_test_phase = "capture-split-chart-open"
+  elseif stage == "capture-split-chart-open" then
+    screenshot(player, "split-chart-open")
+    storage.cell_test_phase = "split-trail-parent"
+  elseif stage == "split-trail-parent" then
+    local first = storage.cell_test_split_first
+    local state = storage.ui[player.index].cells
+    local trail = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_trail
+    script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = trail.children[3]}
+    assert(state.selected == first and state.scope == first, "The trail's parent shows it whole")
+    trail = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_trail
+    assert(#trail.children == 2 and trail.children[1].tags.cell_id == 0, "A top-level cell's trail is All cells")
+    script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = trail.children[1]}
+    assert(#state.path == 0 and state.scope == nil and state.selected == nil, "All cells leaves every cell")
+    assert(not cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_trail.visible)
+    storage.cell_test_phase = "capture-split-trail-all"
+  elseif stage == "capture-split-trail-all" then
+    screenshot(player, "split-trail-all")
+    storage.cell_test_phase = "split-chart-enter"
+  elseif stage == "split-chart-enter" then
+    -- From All, a cell with subdivisions is entered from its chart name.
+    local first = storage.cell_test_split_first
+    local state = storage.ui[player.index].cells
+    local name = assert(find(cells_tab(player).ssk_cell_views.ssk_cell_chart, "ssk_ui", "cell_open"), "Top-level chart name")
+    assert(name.tags.cell_id == first, "All charts the top-level cell")
+    script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = name}
+    assert(state.scope == first and state.selected == first and #state.path == 1, "The chart name enters the cell whole")
+    UI.close(player)
+    log("CELL NESTED NAVIGATION NATIVE PASS: entered cell listed under Return, subdivision, whole cell again, chart names open cells, heading trail returns")
+    storage.cell_test_phase = "split-cleanup"
+  elseif stage == "split-cleanup" then
+    -- Later phases expect no cells on this surface.
+    local first = storage.cell_test_split_first
+    for id = first, first + 2 do
+      storage.production_cells.records[id] = nil
+      Sampler.purge_cell(id)
+    end
+    Cells.reindex()
+    Cells.cancel(player)
+    for _, entity in ipairs(storage.cell_test_split) do entity.destroy() end
+    player.teleport({0, 3})
+    log("CELL SPLIT NATIVE PASS: Shift-drag process-step and final-product proposals, translated names, discard control and Apply")
     storage.cell_test_phase = "refinery-editor"
   elseif stage == "refinery-editor" then
     edit_refinery(player, UI)
@@ -1026,6 +1345,45 @@ function T.tick(UI)
     storage.cell_test_phase = "capture-refinery-overview"
   elseif stage == "capture-refinery-overview" then
     screenshot(player, "refinery-overview")
+    storage.cell_test_phase = "ratio"
+  elseif stage == "ratio" then
+    show_ratio(player, UI)
+    storage.cell_test_phase = "capture-ratio"
+  elseif stage == "capture-ratio" then
+    screenshot(player, "capacity-ratio")
+    storage.cell_test_phase = "ratio-refresh"
+  elseif stage == "ratio-refresh" then
+    local state = storage.ui[player.index].cells
+    local ratio = Flow.build(state.selected, CAPACITY).ratio
+    local cable = ratio.limiting
+    assert(cable.key == "item/copper-cable" and cable.change == 4)
+    cable.entity, cable.per_machine = "assembling-machine-3", 1.234
+    local body = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_body
+    local panel = body.ssk_cell_ratio
+    local scroll = panel.ssk_cell_ratio_scroll
+    CellsUI.render_ratio(body, ratio, panel.style.maximal_width, panel.style.maximal_height, state)
+    local grid = scroll.ssk_cell_ratio_content.ssk_cell_ratio_lines
+    local change = grid.children[10]
+    assert(change.caption:find("assembling-machine-3", 1, true) and change.tooltip[5] == "1.234")
+    assert(scroll.valid and panel.ssk_cell_ratio_scroll == scroll)
+    storage.cell_test_phase = "capture-ratio-refresh"
+  elseif stage == "capture-ratio-refresh" then
+    screenshot(player, "ratio-refresh")
+    storage.cell_test_phase = "ratio-help"
+  elseif stage == "ratio-help" then
+    local main = player.gui.screen.ssk_main
+    assert(not main.ssk_window_bar.ssk_period_picker.enabled)
+    assert(storage.ui[player.index].cells.chart.render_zoom == 0.8, "The wider chart fits this cell at 80%")
+    local body = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_body
+    click(player, body.ssk_cell_ratio, "ssk_ui", "cell_create_help")
+    local tabs = player.gui.screen.ssk_help.ssk_help_inner.ssk_help_tabs
+    assert(tabs.tabs[tabs.selected_tab_index].content.children[1].children[1].caption[1] == "production-flow.help-cells-ratio")
+    storage.cell_test_phase = "capture-ratio-help"
+  elseif stage == "capture-ratio-help" then
+    screenshot(player, "ratio-help")
+    storage.cell_test_phase = "close-ratio-help"
+  elseif stage == "close-ratio-help" then
+    click(player, player.gui.screen.ssk_help, "ssk_ui", "help_close")
     storage.cell_test_phase = script.active_mods["space-age"] and "bioflux" or "recipe-returns"
   elseif stage == "bioflux" then
     show_bioflux_fuel(player, UI)
@@ -1082,11 +1440,12 @@ function T.tick(UI)
     storage.cell_test_phase = "open-dense-chart"
   elseif stage == "open-dense-chart" then
     local ui_state = storage.ui[player.index]
-    ui_state.tab_id, ui_state.cells.view = "cells", nil
+    -- All keeps the full-width chart (no ratio list) for the synthetic graph.
+    ui_state.tab_id, ui_state.cells.view, ui_state.cells.selected = "cells", nil, nil
     UI.open(player)
     local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
     chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_heading.caption = "Synthetic dense Flow"
-    local plot = chart.ssk_cell_plot
+    local plot = chart.ssk_cell_body.ssk_cell_plot
     local state = storage.ui[player.index].cells.chart
     state.chart_fit, state.show_labels, state.split_raw = true, false, false
     Sankey.fill(player, plot, state, 1260, 730, true, false, dense_chart())
@@ -1103,7 +1462,7 @@ function T.tick(UI)
     storage.cell_test_phase = "dense-bypass"
   elseif stage == "dense-bypass" then
     settings.global["ssk-bypass-sankey-size-limit"] = { value = true }
-    local plot = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_plot
+    local plot = cells_tab(player).ssk_cell_views.ssk_cell_chart.ssk_cell_body.ssk_cell_plot
     local state = storage.ui[player.index].cells.chart
     Sankey.fill(player, plot, state, 1260, 730, false, false, dense_chart())
     assert(plot.ssk_size_notice.caption[1] == "production-flow.sankey-size-unlimited")
@@ -1115,6 +1474,124 @@ function T.tick(UI)
     log("CHART BUDGET NATIVE PASS")
     storage.cell_test_phase = "finish"
   elseif stage == "finish" then
+    local surface = player.surface
+    storage.team_machines = {}
+    for i, spec in ipairs({{"copper-cable", "copper-plate"}, {"iron-gear-wheel", "iron-plate"}}) do
+      local force = game.create_force("cells-test-team-" .. i)
+      local loc = assert(surface.find_non_colliding_position("assembling-machine-1", {i * 10, 23}, 64, 1))
+      local machine = assert(surface.create_entity{name = "assembling-machine-1", position = loc, force = force, raise_built = true})
+      machine.set_recipe(spec[1])
+      storage.team_machines[i] = machine
+      local chest_loc = assert(surface.find_non_colliding_position("steel-chest", loc, 16, 1))
+      local chest = assert(surface.create_entity{name = "steel-chest", position = chest_loc, force = force, raise_built = true})
+      assert(chest.insert{name = spec[2], count = 10 * i} == 10 * i)
+    end
+    player.force = storage.team_machines[1].force
+    storage.cell_test_phase = "team-a"
+  elseif stage == "team-a" then
+    exercise_team(player, UI, 1)
+    storage.cell_test_phase = "capture-team-a"
+  elseif stage == "capture-team-a" then
+    screenshot(player, "team-a")
+    storage.cell_test_phase = "switch-team-b"
+  elseif stage == "switch-team-b" then
+    player.force = storage.team_machines[2].force
+    storage.cell_test_phase = "team-b"
+  elseif stage == "team-b" then
+    exercise_team(player, UI, 2)
+    storage.cell_test_phase = "capture-team-b"
+  elseif stage == "capture-team-b" then
+    screenshot(player, "team-b")
+    storage.cell_test_phase = "team-stock"
+  elseif stage == "team-stock" then
+    for _, machine in ipairs(storage.team_machines) do
+      if not Scope.run(machine.force, Sampler.stock_known, player.surface.index) then return end
+    end
+    for i, machine in ipairs(storage.team_machines) do
+      local stock = Scope.run(machine.force, Sampler.stock, player.surface.index)
+      local own = i == 1 and "item/copper-plate" or "item/iron-plate"
+      local other = i == 1 and "item/iron-plate" or "item/copper-plate"
+      assert(stock[own].count == 10 * i and not stock[other], "Teams must have independent chest totals")
+    end
+    assert(not game.forces.spectator)
+    player.set_controller{type = defines.controllers.spectator}
+    storage.cell_test_phase = "native-spectator"
+  elseif stage == "native-spectator" then
+    assert(player.force == storage.team_machines[2].force)
+    UI.open(player)
+    cells_tab(player)
+    watch_team(player, 1)
+    screenshot(player, "native-spectator")
+    storage.cell_test_phase = "native-spectator-exit"
+  elseif stage == "native-spectator-exit" then
+    player.set_controller{type = defines.controllers.god}
+    assert(Scope.view(player) == player.force)
+    storage.cell_test_phase = "native-spectator-revoked"
+  elseif stage == "native-spectator-revoked" then
+    assert(not player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker, "Controller change must remove the picker")
+    player.set_controller{type = defines.controllers.spectator}
+    storage.cell_test_phase = "create-observer-force"
+  elseif stage == "create-observer-force" then
+    assert(player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker)
+    game.create_force("spectator")
+    storage.cell_test_phase = "scenario-observer-policy"
+  elseif stage == "scenario-observer-policy" then
+    assert(not Scope.spectator(player) and not player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker)
+    player.set_controller{type = defines.controllers.god}
+    player.force = game.forces.spectator
+    storage.cell_test_phase = "spectator-a"
+  elseif stage == "spectator-a" then
+    UI.open(player)
+    cells_tab(player)
+    watch_team(player, 1)
+    storage.cell_test_phase = "spectator-a-shot"
+  elseif stage == "spectator-a-shot" then
+    screenshot(player, "spectator-a")
+    storage.cell_test_phase = "spectator-b"
+  elseif stage == "spectator-b" then
+    watch_team(player, 2)
+    UI.refresh(player, true)
+    assert(Scope.view(player) == storage.team_machines[2].force)
+    storage.cell_test_phase = "spectator-b-shot"
+  elseif stage == "spectator-b-shot" then
+    screenshot(player, "spectator-b")
+    storage.cell_test_phase = "observer-help"
+  elseif stage == "observer-help" then
+    click(player, player.gui.screen.ssk_main, "ssk_ui", "help")
+    local tabs = player.gui.screen.ssk_help.ssk_help_inner.ssk_help_tabs
+    local page = tabs.tabs[tabs.selected_tab_index].content
+    assert(has_caption(page, "production-flow.help-observer-question") and has_caption(page, "production-flow.help-observer-access")
+      and has_caption(page, "production-flow.help-observer-choose"))
+    storage.cell_test_phase = "capture-observer-help"
+  elseif stage == "capture-observer-help" then
+    screenshot(player, "observer-help")
+    log("SPECTATOR HELP PASS")
+    storage.cell_test_phase = "spectator-exit"
+  elseif stage == "spectator-exit" then
+    player.force = storage.team_machines[1].force
+    storage.cell_test_phase = "team-return"
+  elseif stage == "team-return" then
+    UI.open(player)
+    assert(Scope.view(player) == player.force and not player.gui.screen.ssk_main.ssk_window_bar.ssk_force_picker)
+    log("SPECTATOR FORCE PICKER PASS")
+    local source = player.force
+    assert(Scope.team(source).production_cells.records[1].name == "Copper team")
+    storage.team_source_index = source.index
+    player.force = game.forces.spectator
+    storage.cell_test_phase = "observe-merge"
+  elseif stage == "observe-merge" then
+    UI.open(player)
+    cells_tab(player)
+    watch_team(player, 1)
+    game.merge_forces(storage.team_machines[1].force, storage.team_machines[2].force)
+    storage.cell_test_phase = "team-merged"
+  elseif stage == "team-merged" then
+    if game.forces["cells-test-team-1"] then return end
+    assert(player.force == game.forces.spectator and Scope.view(player) == storage.team_machines[2].force)
+    local records = Scope.team(Scope.view(player)).production_cells.records
+    assert(not storage.force_production[storage.team_source_index])
+    assert(records[1].name == "Gear team" and records[2].name == "Copper team")
+    log("TEAM CELLS NATIVE PASS")
     storage.cell_test_phase = "done"
     log("PRODUCTION CELLS NATIVE PASS")
   end

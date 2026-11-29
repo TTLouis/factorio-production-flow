@@ -38,17 +38,32 @@ return function(handlers)
   assert(total()==crafts+1,'Foreign interval was counted after returning to player ownership')
   e.products_finished=202;advance();assert(total()==crafts+2)
   e.valid=false;advance();assert(storage.machines[unit]==nil)
-  local original_print=p.print;local notice
-  p.print=function(value)notice=value end
+  local scope=TREQ('scripts.force_scope')
+  foreign.valid=true
+  game.forces[foreign.name]=foreign
   UI.open(p);p.force=foreign
   handlers.on_player_changed_force{player_index=p.index,force=canonical}
-  assert(not UI.is_open(p) and p.gui.top.ssk_toggle.enabled==false,
-    'Changing player force must close and disable the unsupported chart')
+  assert(not UI.is_open(p) and p.gui.top.ssk_toggle.enabled, 'Changing teams closes old charts and enables the new toolbar')
   UI.open(p)
-  assert(not UI.is_open(p) and notice[1]=='production-flow.ui-player-force-only',
-    'Commands must explain the supported force rather than showing mixed data')
+  assert(UI.is_open(p), 'Players on custom forces can open Production Flow')
+  scope.run(foreign,function()
+    assert(Sm.capacity(1)['iron-plate']==nil and scope.data().bins~=storage.bins)
+    e.force,e.valid,e.products_finished=foreign,true,0
+    Sm.add(e);e.products_finished=12;advance()
+    assert(Sm.capacity(1)['iron-plate']==1000 and Sm.machine_counts(1)['iron-plate']==1)
+    local count=0
+    for _,b in pairs(scope.data().bins) do
+      local sample=b.rec[1] and b.rec[1]['iron-plate']
+      count=count+(sample and sample.c or 0)
+    end
+    assert(count==12,'Custom force records only its own crafts')
+  end)
+  assert(total()==crafts+2 and Sm.capacity(1)['iron-plate']==base_capacity)
   p.force=canonical;handlers.on_player_changed_force{player_index=p.index,force=foreign}
-  assert(p.gui.top.ssk_toggle.enabled==true)
-  p.print=original_print;UI.open(p)
-  print('FORCE SCOPE OK: foreign candidates, both ownership transitions, capacity, crafts and player UI guard')
+  assert(not UI.is_open(p) and p.gui.top.ssk_toggle.enabled)
+  e.valid=false
+  scope.run(foreign,advance)
+  game.forces[foreign.name]=nil;storage.force_production[foreign.index]=nil
+  UI.open(p)
+  print('FORCE SCOPE OK: separate production and capacity, reset on ownership changes, team UI switch')
 end

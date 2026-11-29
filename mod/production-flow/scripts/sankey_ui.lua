@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 -- M4–M7 Sankey tab: toolbar (presets, scope, tiers, zoom, live), selection toolbar
 -- (▲/▼, hide, group/collapse), and the canvas drawn with stretched ribbon sprites.
@@ -25,11 +26,25 @@ local INSPECTOR_W = 328
 
 local function round(v) return math.floor(v + 0.5) end
 
--- Focus remembers the last few materials only; Last visits stays a short list.
+-- Last visits keeps six navigation entries. Older materials still anchor the Focus graph.
 local HISTORY_LIMIT = 6
+SK.MAX_WINDOW_WIDTH = 1840
+local VISIT_WIDTH = 56
+-- Even an otherwise empty toolbar cannot show more visits than this. Keep
+-- the root and the newest drawable icons when traversing a very long chain.
+local PREFIX_LIMIT = math.ceil(SK.MAX_WINDOW_WIDTH / VISIT_WIDTH)
 
-local function trim_history(list)
-  while list and #list > HISTORY_LIMIT do table.remove(list, 1) end
+local function trim_history(list, chart)
+  while list and #list > HISTORY_LIMIT do
+    local key = table.remove(list, 1)
+    if chart and chart.view == "focus" and not chart.neighborhood then
+      chart.focus_trail_prefix = chart.focus_trail_prefix or {}
+      table.insert(chart.focus_trail_prefix, key)
+      if #chart.focus_trail_prefix > PREFIX_LIMIT then table.remove(chart.focus_trail_prefix, 2) end
+      chart.earlier_focus_materials = chart.earlier_focus_materials or {}
+      chart.earlier_focus_materials[key] = true
+    end
+  end
 end
 
 function SK.defaults(us)
@@ -49,7 +64,7 @@ function SK.defaults(us)
   us.collapsed = us.collapsed or {}
   us.pos = us.pos or {}
   us.last_order = us.last_order or {}
-  trim_history(us.focus_hist)
+  trim_history(us.focus_hist, us)
   trim_history(us.focus_forward)
 end
 
@@ -156,7 +171,7 @@ local function recipe_name(key)
 end
 
 local function observed_recipe_icons(player, us)
-  local observations = Sampler.machine_status(us.sidx or player.surface.index, player.force_index) or {}
+  local observations = Sampler.machine_status(us.sidx or player.surface.index, ForceScope.view_index(player)) or {}
   local icons = {}
   return function(key)
     if not key then return end
@@ -536,7 +551,11 @@ end
 
 -- History after the item picker on the same line: Back/Forward, the Last visits
 -- list, the visited icons leading to the current material, and Clear.
-local function history_controls(row, us)
+local function separate_trail_row(us)
+  return us and us.view == "focus" and not us.neighborhood and (us.canvas_w or 900) < 1000
+end
+
+local function history_controls(row, us, trail_row)
   local divider = row.add { type = "line", direction = "vertical" }
   divider.style.height = ROW_H
   local back, forward = us.focus_hist or {}, us.focus_forward or {}
@@ -556,28 +575,51 @@ local function history_controls(row, us)
   end
   local recent = row.add { type = "drop-down", items = items, selected_index = 1,
     tags = { ssk_sk = "f_history", steps = steps }, tooltip = Loc("sankey-jump-to-a-material-you-viewed-earlier") }
-  recent.style.width = 160
+  local width = us.toolbar_width or us.canvas_w or 900
+  recent.style.width = width < 1200 and 104 or 160
   recent.enabled = #items > 1
-  -- visited icons are tool-button sized so the line keeps the toolbar height
-  local slots = math.max(0, math.min(HISTORY_LIMIT, math.floor(((us.toolbar_width or us.canvas_w or 900) - 900) / 56)))
-  local first = math.max(1, #back - slots + 1)
-  if first > 1 then small(row, "…") end
-  for i = first, #back do
-    local visit = row.add { type = "sprite-button", style = "slot_button", sprite = back[i],
-      tooltip = Loc("sankey-return-to", caption(back[i])), tags = { ssk_sk = "f_trail", steps = -(#back - i + 1) } }
-    visit.style.size = 28
-    local arrow = row.add { type = "sprite", sprite = "utility/right_arrow", resize_to_sprite = false }
-    arrow.style.width, arrow.style.height = 12, 12
-    arrow.style.stretch_image_to_widget_size = true
+  -- Pin both ends. Only the middle of the trail yields space to toolbar actions.
+  local prefix = us.focus_trail_prefix or {}
+  local available = width - (trail_row and 248 or width < 1200 and 908 or 964)
+  row = trail_row or row
+  local past_count = #prefix + #back
+  local first_recent = 2
+  if past_count * VISIT_WIDTH > available then
+    local recent_slots = math.max(0, math.floor((available - 24) / VISIT_WIDTH) - 1)
+    first_recent = math.max(2, past_count - recent_slots + 1)
   end
-  if us.focus then
-    local current = small(row, caption(us.focus))
-    current.style.maximal_width = 140
-    current.style.font = "default-bold"
-    current.style.single_line = true
-    current.tooltip = Loc("sankey-current-material", caption(us.focus))
+  local function visit(i)
+    local key = prefix[i] or back[i - #prefix]
+    local icon
+    if i <= #prefix then
+      icon = row.add { type = "sprite", sprite = key, tooltip = caption(key), resize_to_sprite = false }
+    else
+      icon = row.add { type = "sprite-button", style = "slot_button", sprite = key,
+        tooltip = Loc("sankey-return-to", caption(key)), tags = { ssk_sk = "f_trail", steps = i - past_count - 1 } }
+    end
+    icon.style.size = 28
   end
-  local clear = row.add { type = "sprite-button", style = "tool_button_red", sprite = "utility/trash",
+  local function arrow()
+    local label = row.add { type = "label", caption = "→", ignored_by_interaction = true }
+    label.style.font, label.style.font_color = "default-bold", {1, 1, 1}
+  end
+  if past_count > 0 then
+    visit(1)
+    if first_recent > 2 then small(row, "…") end
+    if first_recent <= past_count or us.focus then arrow() end
+  end
+  for i = first_recent, past_count do
+    visit(i)
+    if i < past_count or us.focus then
+      arrow()
+    end
+  end
+  if past_count > 0 and us.focus then
+    local current = row.add { type = "sprite", name = "ssk_trail_current", sprite = us.focus,
+      tooltip = caption(us.focus), resize_to_sprite = false }
+    current.style.size = 28
+  end
+  local clear = row.add { type = "button", style = "red_button", caption = Loc("focus-clear-selection-history"),
     tags = { ssk_sk = "f_clear_history" },
     tooltip = Loc("sankey-clear-selected-material-and-last-visits") }
   clear.enabled = us.focus ~= nil or #back + #forward > 0
@@ -585,11 +627,11 @@ end
 
 -- Every toolbar row sits in one subheader strip across the top of the chart panel,
 -- as vanilla panels put their controls.
-local function toolbar_strip(bar)
+local function toolbar_strip(bar, us)
   bar.clear()
   local strip = bar.add { type = "frame", name = "ssk_toolbar_strip", style = "subheader_frame",
     direction = "vertical", tags = { ssk_primary_controls = true } }
-  strip.style.height = SK.toolbar_height()
+  strip.style.height = SK.toolbar_height(us)
   strip.style.horizontally_stretchable = true
   strip.style.left_padding, strip.style.right_padding = STRIP_PAD_X, STRIP_PAD_X
   strip.style.top_padding, strip.style.bottom_padding = STRIP_PAD_Y, STRIP_PAD_Y
@@ -605,14 +647,15 @@ local function machine_action(parent, key)
 end
 
 local function focus_toolbar(bar, us, player)
-  local main = toolbar_strip(bar)
+  local main = toolbar_strip(bar, us)
   if us.neighborhood then
     local heading = MaterialPicker.add_heading(main, us.toolbar_width)
     MaterialPicker.update_heading(heading, us.focus)
   else
     small(main, Loc("material-picker-item-fluid"))
     MaterialPicker.button(main, us.focus, "focus")
-    history_controls(main, us)
+    local trail_row = separate_trail_row(us) and option_row(main.parent, "ssk_trail_row") or nil
+    history_controls(main, us, trail_row)
   end
   local actions = right_group(main, us)
   if us.neighborhood then
@@ -1281,13 +1324,18 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         stack(in_segs, "inputs", n.x)
         stack(n.fouts, "outputs", n.x + half)
         local label_w = L.label_w[n.ci]
+        -- The name opens the cell: entered whole when it has subdivisions.
+        local cell_id = tonumber(string.match(n.key, "^recipe/cell%-(%d+)$"))
         local compact_label = not detailed and us.keep_cell_labels and us.show_labels
         local label_y = compact_label and math.max(0, n.y - 13 / zoom) or n.top
         local label_h = compact_label and 12 / zoom or 18
         late[#late + 1] = { n.x + (n.width - label_w) / 2, label_y, label_w, label_h,
-          { type = "label", style = "caption_label", caption = n.cell_name, tooltip = tooltip,
-            tags = { ssk_label = n.key } }, align = "center", node_label = n.key,
-          keep = compact_label, font = compact_label and "default-tiny-bold" or nil }
+          { type = "label", style = cell_id and "clickable_label" or "caption_label", caption = cell_id and Loc.join("[img=utility/right_arrow] ", n.cell_name) or n.cell_name,
+            tooltip = cell_id and Loc.join(Loc("cells-open-node", n.cell_name), "\n\n", tooltip) or tooltip,
+            tags = { ssk_label = n.key, ssk_ui = cell_id and "cell_open" or nil, cell_id = cell_id } },
+          align = "center", node_label = n.key, font = compact_label and "default-tiny-bold" or cell_id and "default-bold" or nil,
+          -- Cell names stay clickable when zoomed out to find a cell.
+          keep = compact_label, always = cell_id ~= nil }
       else
         node_bar(n.x, n.y, View.NODE_W, n.h, n.color or n.ginfo.color, tooltip, bar_tags)
       local iy = n.y - View.NODE_W - View.ICON_GAP
@@ -1295,7 +1343,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if not detailed then
         local selected = n.key == st.selected
         local height = selected and 18 or 12
-        local width = math.min(W, selected and 116 or math.floor(label_w * zoom))
+        local width = math.min(W, selected and 260 or math.floor(label_w * zoom))
         local header = n.y - (n.top or (iy - 18))
         if selected or (us.show_labels and width >= 28 and header * zoom >= height + 1) then
           local x = math.min(n.x * zoom, W - width) / zoom
@@ -1321,7 +1369,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         or (us.view == "focus" and base_key(n.key) == us.focus)
       if detailed and L.label_above then
         late[#late + 1] = { n.x, n.top or (iy - 18), label_w, 16,
-          { type = "label", caption = localised_name(n), tooltip = details,
+          { type = "label", caption = localised_name(n), tooltip = Loc.join(localised_name(n), "\n", details),
             visible = show_label == true, tags = { ssk_label = n.key } },
           font = "default-small-bold", node_label=n.key }
         if usage or (n.kind ~= "recipe" and n.kind ~= "group") then
@@ -1359,11 +1407,11 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
 
   -- 5. deferred labels / buttons, each in a fixed-size wrapper
   for _, d in ipairs(late) do
-    if detailed or d.keep then
+    if detailed or d.keep or (d.always and d[3] * zoom >= 28) then
       local x, y, w, h = Geometry.box(d[1] * zoom, d[2] * zoom, d[3] * zoom, d[4] * zoom)
-      w, h = math.max(1, w), math.max(1, h)
+      w, h = math.max(1, w), math.max(d.always and 14 or 1, h)
       local e = wrapped(canvas, x, y, w, h, d[5])
-      if d.keep then e.parent.ignored_by_interaction = true end
+      if d.keep and not d.always then e.parent.ignored_by_interaction = true end
       if d.font then e.style.font = not d.keep and zoom < 1 and "default-tiny-bold" or zoom > 1.25 and "default-bold" or d.font end
       if d.color then e.style.font_color = d.color end
       if d.align then e.style.horizontal_align = d.align end
@@ -1616,7 +1664,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
       local header = summary.add{type="flow", direction="horizontal", style="frame_header_flow"}
       header.style.vertical_align = "center"
       local label = header.add{type="label", style="caption_label", caption=title, tooltip=title}
-      label.style.maximal_width = text_width - 16
+      label.style.single_line, label.style.maximal_width = false, text_width - 22
       header.add{type="empty-widget", ignored_by_interaction=true}.style.horizontally_stretchable = true
       header.add{type="sprite-button", style="frame_action_button", sprite="utility/close",
         tooltip=Loc("sankey-deselect"), tags={ssk_sk="deselect"}}
@@ -1715,8 +1763,8 @@ local function rstate(pi, view)
   return storage.sk_render[k]
 end
 
-function SK.toolbar_height()
-  return 2 * STRIP_PAD_Y + FIRST_ROW_H
+function SK.toolbar_height(us)
+  return 2 * STRIP_PAD_Y + FIRST_ROW_H + (separate_trail_row(us) and ROW_H + STRIP_PAD_Y or 0)
 end
 
 -- c: tab content (vertical flow). full=false keeps the scroll-pane (and its scroll position).
@@ -1754,6 +1802,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local detailed_ribbons = not full_chart or (ribbon_setting ~= nil and ribbon_setting.value == true)
   us.detailed_ribbons = detailed_ribbons
   local scalable_chart = full_chart or (source and source.chart_zoom)
+  -- A cell chart fills its plot; a scrollbar takes width only while one is needed.
+  local cell_chart = scalable_chart and not full_chart
   local inspector_w = math.min(INSPECTOR_W, W - 16)
   local sidebar_w = full_chart and W >= SIDEBAR_MIN_W and INSPECTOR_W or 0
   local chart_w = W - (sidebar_w > 0 and sidebar_w + 8 or 0)
@@ -1797,9 +1847,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   us.toolbar_width = W
   local pane = SK.scroll_pane(c)
   pane.style.height = viewH
-  pane.vertical_scroll_policy = managed_scroll and "never" or "auto-and-reserve-space"
+  pane.vertical_scroll_policy = managed_scroll and "never" or cell_chart and "auto" or "auto-and-reserve-space"
   if full_chart then pane.style.width = chart_w end
-  c.ssk_bar.style.height = SK.toolbar_height()
+  c.ssk_bar.style.height = SK.toolbar_height(us)
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
   if us.view == "focus" and not us.focus then
@@ -1814,7 +1864,10 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     place(l, 24, 40, math.max(100, W - 48), 60)
     return
   end
-  local L, model, unchanged = View.build(player, us, chart_w, viewH, source, only_auto and not full and #canvas.children > 0)
+  -- A cell chart lays out inside the width left beside a vertical scrollbar,
+  -- so the bar never forces horizontal scrolling; the backdrop still fills the plot.
+  local layout_w = cell_chart and chart_w - SCROLLBAR or chart_w
+  local L, model, unchanged = View.build(player, us, layout_w, viewH, source, only_auto and not full and #canvas.children > 0)
   local inspector = full_chart and (with_sidebar and c.ssk_body.ssk_sidebar or c)
   local function update_inspector(layout, read_balance, recipe_icons, fresh)
     local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
@@ -1851,11 +1904,14 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local zoom = 1
   if scalable_chart then
     zoom = us.chart_zoom or 1
-    if us.chart_fit then
+    local default_fit = source and source.fit_if_readable and us.chart_fit == nil and us.chart_zoom == nil
+    if us.chart_fit or default_fit then
       zoom = math.min(1, math.max(1, chart_w - 26) / math.max(1, L.content_w),
         math.max(1, viewH - 12) / math.max(1, L.content_h))
       local step = math.floor(zoom * 10) / 10
       if step > 0 then zoom = step end
+      -- Dense modded cells open at reading size. The Fit button still frames the entire network.
+      if default_fit and zoom < 0.7 then zoom = 1 end
     end
     us.render_zoom = zoom
   end
@@ -1888,7 +1944,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   canvas.clear()
   local width = math.ceil(L.content_w * zoom)
   local height = math.ceil(L.content_h * zoom)
-  local inner_w = managed_scroll and chart_w - SCROLLBAR or scalable_chart and chart_w - 18 or chart_w
+  local inner_w = managed_scroll and chart_w - SCROLLBAR
+    or cell_chart and chart_w - (height > viewH - 4 and SCROLLBAR or 0)
+    or scalable_chart and chart_w - 18 or chart_w
   local inner_h = managed_scroll and viewH - (width > inner_w and SCROLLBAR or 0) or viewH - 4
   local CW = math.max(inner_w, width)
   local CH = math.max(inner_h, height)
@@ -2034,7 +2092,7 @@ function SK.select_focus(us, key)
   if not key or key == us.focus then return false end
   us.focus_hist = us.focus_hist or {}
   if us.focus then table.insert(us.focus_hist, us.focus) end
-  trim_history(us.focus_hist)
+  trim_history(us.focus_hist, us)
   us.focus = key
   us.focus_forward = {}
   return true
@@ -2072,7 +2130,8 @@ function SK.on_click(e, us)
     SK.select_focus(us, k)
   elseif a == "f_clear_history" then
     us.focus, us.sel, us.pinned = nil, nil, nil
-    us.focus_hist, us.focus_forward = {}, {}
+    us.focus_hist, us.focus_forward, us.earlier_focus_materials = {}, {}, nil
+    us.focus_trail_prefix = nil
   elseif a == "f_back" or a == "f_forward" or a == "f_trail" then
     if not SK.step_history(us, a == "f_back" and -1 or a == "f_forward" and 1 or tags.steps) then return "none" end
   elseif a == "node" then

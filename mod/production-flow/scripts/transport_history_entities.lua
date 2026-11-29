@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Entity navigation for surface History. Nil selection means Total.
 local Loc=require("scripts.locale")
 local Panels=require("scripts.se_transfer_panels")
@@ -151,7 +152,7 @@ local function build(parent,width,height)
 end
 function N.render(parent,player,surface,period,state,width,height,data,endpoints,context)
   state.history=state.history or {};local hs=state.history
-  local entries,map=N.entries(data,surface,player.force,endpoints,hs.method)
+  local entries,map=N.entries(data,surface,ForceScope.view(player),endpoints,hs.method)
   if not map[hs.entity] then hs.entity=nil end
   hs._entity_keys,hs._entity_groups,hs._entity_counts={},{},{}
   for key,entry in pairs(map) do hs._entity_keys[key]=true;hs._entity_groups[key]=entry.group;hs._entity_counts[key]=entry.count end
@@ -234,7 +235,7 @@ function N.render(parent,player,surface,period,state,width,height,data,endpoints
   if hs.entity then
     filtered={};for k,v in pairs(data) do filtered[k]=v end
     filtered.records={}
-    for _,record in ipairs(data.records or {}) do if N.matches(record,hs.entity,surface,player.force) then filtered.records[#filtered.records+1]=record end end
+    for _,record in ipairs(data.records or {}) do if N.matches(record,hs.entity,surface,ForceScope.view(player)) then filtered.records[#filtered.records+1]=record end end
   end
   Panels.history(root.main,player,surface,period,state,width-root.tags.left-20,height-8,filtered)
   if context then

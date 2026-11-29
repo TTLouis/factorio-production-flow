@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- M2: entity registry + round-robin sampler (D6, D7)
 --
 -- Edge measurement : products_finished deltas per crafting machine, attributed to the
@@ -10,8 +11,9 @@ local ChestStock = require("scripts.chest_stock")
 local CANVAS_SURFACE = require("scripts.canvas").SURFACE
 
 local function empty_stats()
-  storage.empty_stat = storage.empty_stat or {}
-  return storage.empty_stat
+  local force_data = ForceScope.data()
+  force_data.empty_stat = force_data.empty_stat or {}
+  return force_data.empty_stat
 end
 
 local TYPES = { "assembling-machine", "furnace", "rocket-silo" }
@@ -42,7 +44,7 @@ end
 -- Material keys use "item/<name>" or "fluid/<name>"; recipe keys are bare names.
 ---@class ProductionFlowMachine
 ---@field e LuaEntity Tracked entity; validity is checked when sampled.
----@field u integer Unit number, also the key in storage.machines.
+---@field u integer Unit number, also the key in force_data.machines.
 ---@field s integer Surface index captured on registration.
 ---@field r string? Recipe observed at the previous sample.
 ---@field pf number Previous products_finished counter.
@@ -108,31 +110,33 @@ local function nbins()
 end
 
 local function init_machine_status()
-  if not storage.machine_status then
-    storage.machine_status = {} -- surface -> force -> recipe
-    storage.machine_status_partial_pass = storage.mcursor > 1 or nil
+  local force_data = ForceScope.data()
+  if not force_data.machine_status then
+    force_data.machine_status = {} -- surface -> force -> recipe
+    force_data.machine_status_partial_pass = force_data.mcursor > 1 or nil
   end
 end
 
 local init_rings
 
 function Sm.init()
+  local force_data = ForceScope.data()
   ChestStock.init()
   empty_stats()
-  storage.machines = storage.machines or {} -- unit_number -> {e, u, s, r, pf}
-  storage.mlist = storage.mlist or {}       -- array of unit_numbers (round-robin order)
-  storage.mcursor = storage.mcursor or 1
+  force_data.machines = force_data.machines or {} -- unit_number -> {e, u, s, r, pf}
+  force_data.mlist = force_data.mlist or {}       -- array of unit_numbers (round-robin order)
+  force_data.mcursor = force_data.mcursor or 1
   init_machine_status()
-  storage.stat_last = storage.stat_last or {} -- [surface][key] = cumulative {i, o}
-  storage.cycle = storage.cycle or { start = game.tick, last = 0 }
-  if storage.nbins ~= nbins() or not storage.bins then
-    local old = storage.bins or {}
-    storage.nbins = nbins()
-    storage.bins = {}
+  force_data.stat_last = force_data.stat_last or {} -- [surface][key] = cumulative {i, o}
+  force_data.cycle = force_data.cycle or { start = game.tick, last = 0 }
+  if force_data.nbins ~= nbins() or not force_data.bins then
+    local old = force_data.bins or {}
+    force_data.nbins = nbins()
+    force_data.bins = {}
     -- Preserve existing history when upgrading or changing the Live setting.
     for _, b in pairs(old) do
-      local slot = b.id % storage.nbins + 1
-      if not storage.bins[slot] or storage.bins[slot].id < b.id then storage.bins[slot] = b end
+      local slot = b.id % force_data.nbins + 1
+      if not force_data.bins[slot] or force_data.bins[slot].id < b.id then force_data.bins[slot] = b end
     end
   end
   init_rings()
@@ -232,12 +236,13 @@ local function add_coverage(coverage, stat, first, last)
 end
 
 local function legacy_coverage(bin, first, last, source_width)
+  local force_data = ForceScope.data()
   local coverage = {}
   if source_width == 1 then
     -- The active minute and ten-minute buckets fit in the fine ring. On the
     -- first append after an upgrade, recover each surface's observed runs.
     for second = first, last - 1 do
-      local fine = storage.bins[second % storage.nbins + 1]
+      local fine = force_data.bins[second % force_data.nbins + 1]
       if not fine or fine.id ~= second then
         coverage = {}
         add_coverage(coverage, bin.stat, first, last)
@@ -281,8 +286,9 @@ local function add_to_ring(ring, source, source_width)
 end
 
 init_rings = function()
-  local rings = storage.rings or {}
-  storage.rings = rings
+  local force_data = ForceScope.data()
+  local rings = force_data.rings or {}
+  force_data.rings = rings
   for i, spec in ipairs(RING_SPECS) do
     if not rings[i] then
       local ring = { secs = spec[1], n = spec[2], bins = {} }
@@ -291,7 +297,7 @@ init_rings = function()
       if previous then
         -- Seed upgrades from closed retained bins. The active bin will be
         -- sent onward by the normal rollup when its interval ends.
-        local active = math.floor((storage.last_bin_id or game.tick / BIN_TICKS) / previous.secs)
+        local active = math.floor((force_data.last_bin_id or game.tick / BIN_TICKS) / previous.secs)
         local completed = {}
         for _, bin in pairs(previous.bins) do
           if bin.id < active then completed[#completed + 1] = bin end
@@ -304,8 +310,9 @@ init_rings = function()
 end
 
 local function roll_up(b, next_id)
-  if not storage.rings or #storage.rings < #RING_SPECS then init_rings() end
-  local rings = storage.rings
+  local force_data = ForceScope.data()
+  if not force_data.rings or #force_data.rings < #RING_SPECS then init_rings() end
+  local rings = force_data.rings
   local seconds = BIN_TICKS / 60
   add_to_ring(rings[1], b, seconds)
   local bin = add_to_ring(rings[2], b, seconds)
@@ -319,19 +326,20 @@ local function roll_up(b, next_id)
 end
 
 local function cur_bin(tick)
+  local force_data = ForceScope.data()
   local id = math.floor(tick / BIN_TICKS)
-  local slot = id % storage.nbins + 1
-  local b = storage.bins[slot]
+  local slot = id % force_data.nbins + 1
+  local b = force_data.bins[slot]
   if not b or b.id ~= id then
     -- the previous 1 s bin is complete now: add it to the coarse history
-    local pid = storage.last_bin_id
+    local pid = force_data.last_bin_id
     if pid and pid < id then
-      local prev = storage.bins[pid % storage.nbins + 1]
+      local prev = force_data.bins[pid % force_data.nbins + 1]
       if prev and prev.id == pid then roll_up(prev, id) end
     end
     b = { id = id, rec = {}, stat = {} }
-    storage.bins[slot] = b
-    storage.last_bin_id = id
+    force_data.bins[slot] = b
+    force_data.last_bin_id = id
   end
   return b
 end
@@ -374,7 +382,7 @@ Sm.craft_productivity = craft_productivity
 local function player_machine(e, player_force, player_force_index)
   local force = player_force
   if not force then
-    force = game.forces and game.forces.player
+    force = game.forces and ForceScope.force()
     player_force_index = force and force.index
   end
   if not (force and e and e.valid) then return false end
@@ -386,7 +394,7 @@ local function player_machine(e, player_force, player_force_index)
 end
 
 local function player_scope()
-  local force = game.forces and game.forces.player
+  local force = game.forces and ForceScope.force()
   return force, force and force.index
 end
 
@@ -404,27 +412,30 @@ local function seed_machine(rec,e)
 end
 
 function Sm.add(e)
+  local force_data = ForceScope.data()
   ChestStock.add(e)
-  if not (e and e.valid and TYPESET[e.type]) then return end
+  if not (e and e.valid and TYPESET[e.type]) or (force_data.force and e.force ~= force_data.force) then return end
   local u = e.unit_number
-  if not u or storage.machines[u] then return end
+  if not u or force_data.machines[u] then return end
   -- Retain foreign entities only as budgeted ownership-change candidates: the
   -- runtime has no generic entity-force-changed event. Never sample their crafts.
   local rec = {e=e,u=u,s=e.surface.index,eligible=false}
   if player_machine(e) then seed_machine(rec,e) end
-  storage.machines[u] = rec
-  storage.mlist[#storage.mlist + 1] = u
+  force_data.machines[u] = rec
+  force_data.mlist[#force_data.mlist + 1] = u
 end
 
 function Sm.rescan()
+  local force_data = ForceScope.data()
   ChestStock.rescan()
-  storage.machines, storage.mlist, storage.mcursor = {}, {}, 1
-  storage.machine_status, storage.machine_status_ready, storage.machine_status_partial_pass = {}, nil, nil
+  force_data.machines, force_data.mlist, force_data.mcursor = {}, {}, 1
+  force_data.machine_status, force_data.machine_status_ready, force_data.machine_status_partial_pass = {}, nil, nil
+  local filter = { type = TYPES, force = force_data.force }
   for _, s in pairs(game.surfaces) do
-    for _, e in pairs(s.find_entities_filtered { type = TYPES }) do Sm.add(e) end
+    for _, e in pairs(s.find_entities_filtered(filter)) do Sm.add(e) end
   end
-  storage.cycle = { start = game.tick, last = 0 }
-  return #storage.mlist
+  force_data.cycle = { start = game.tick, last = 0 }
+  return #force_data.mlist
 end
 
 local function remove_issue(row, category, unit)
@@ -437,6 +448,7 @@ local function remove_issue(row, category, unit)
 end
 
 local function remove_observation(rec)
+  local force_data = ForceScope.data()
   local row = rec.status_row
   if not row then return end
   remove_issue(row, rec.issue, rec.u)
@@ -449,7 +461,7 @@ local function remove_observation(rec)
   end
   row.observed = row.observed - 1
   if row.observed == 0 then
-    local surfaces = storage.machine_status
+    local surfaces = force_data.machine_status
     local forces = surfaces[rec.status_surface]
     local recipes = forces[rec.status_force]
     recipes[rec.r] = nil
@@ -460,6 +472,7 @@ local function remove_observation(rec)
 end
 
 local function observe_status(rec, e, recipe, tick)
+  local force_data = ForceScope.data()
   rec.status_due = tick + STATUS_TICKS
   if not recipe then
     remove_observation(rec)
@@ -471,8 +484,8 @@ local function observe_status(rec, e, recipe, tick)
   end
   local row = rec.status_row
   if not row then
-    local forces = storage.machine_status[surface]
-    if not forces then forces = {}; storage.machine_status[surface] = forces end
+    local forces = force_data.machine_status[surface]
+    if not forces then forces = {}; force_data.machine_status[surface] = forces end
     local recipes = forces[force]
     if not recipes then recipes = {}; forces[force] = recipes end
     row = recipes[recipe]
@@ -526,6 +539,7 @@ local function normal_crafts_between(rec, total, productivity, crafting, bonus, 
 end
 
 local function sample_machine(rec, e, tick, bin, recipes, cell_units)
+  local force_data = ForceScope.data()
   local r, force_recipe = Sm.current_recipe(e)
   local recipe = recipes and recipes[r]
   local pf = e.products_finished
@@ -548,7 +562,7 @@ local function sample_machine(rec, e, tick, bin, recipes, cell_units)
       if cell_ids then
         local all = bin.cell
         if not all then all = {}; bin.cell = all end
-        local shared = storage.cell_shared_units and storage.cell_shared_units[rec.u]
+        local shared = force_data.cell_shared_units and force_data.cell_shared_units[rec.u]
         for i = 1, #cell_ids do
           local id = cell_ids[i]
           local cr = all[id]
@@ -586,13 +600,14 @@ end
 -- installing the new one. Use the same counters for surface and cell totals so
 -- neither loses or repeats crafts when a cell changes between sampler visits.
 function Sm.set_cell_membership(units, shared)
-  local old_units, old_shared = storage.cell_units or {}, storage.cell_shared_units or {}
-  if storage.nbins and storage.machines then
+  local force_data = ForceScope.data()
+  local old_units, old_shared = force_data.cell_units or {}, force_data.cell_shared_units or {}
+  if force_data.nbins and force_data.machines then
     local tick = game.tick
     local recipes = storage.graph and storage.graph.recipes
     local bin
     local function flush(unit)
-      local rec = storage.machines[unit]
+      local rec = force_data.machines[unit]
       if not (rec and player_machine(rec.e)) then return end
       if rec.eligible ~= true then
         remove_observation(rec)
@@ -612,20 +627,21 @@ function Sm.set_cell_membership(units, shared)
       if not old_units[unit] then flush(unit) end
     end
   end
-  storage.cell_units, storage.cell_shared_units = units, shared
+  force_data.cell_units, force_data.cell_shared_units = units, shared
 end
 
 function Sm.on_tick(tick)
+  local force_data = ForceScope.data()
   ChestStock.tick(tick)
-  local list = storage.mlist
+  local list = force_data.mlist
   if #list == 0 then return end
   init_machine_status() -- Also supports loading a save made before status sampling was added.
-  local per = settings.global["ssk-entities-per-tick"].value
+  local per = math.min(#list, settings.global["ssk-entities-per-tick"].value)
   local bin = cur_bin(tick)
-  local cur = storage.mcursor
-  local machines = storage.machines
+  local cur = force_data.mcursor
+  local machines = force_data.machines
   local recipes = storage.graph and storage.graph.recipes
-  local cell_units = storage.cell_units
+  local cell_units = force_data.cell_units
   local player_force, player_force_index = player_scope()
 
   for _ = 1, per do
@@ -633,24 +649,27 @@ function Sm.on_tick(tick)
     if n == 0 then break end
     if cur > n then
       cur = 1
-      storage.cycle.last = tick - storage.cycle.start
-      storage.cycle.start = tick
-      if storage.machine_status_partial_pass then
-        storage.machine_status_partial_pass = nil
-      elseif not storage.machine_status_ready then
-        storage.machine_status_ready = true
+      force_data.cycle.last = tick - force_data.cycle.start
+      force_data.cycle.start = tick
+      if force_data.machine_status_partial_pass then
+        force_data.machine_status_partial_pass = nil
+      elseif not force_data.machine_status_ready then
+        force_data.machine_status_ready = true
       end
     end
     local u = list[cur]
     local rec = machines[u]
     local e = rec and rec.e
-    if not (e and e.valid) then
+    local own = player_machine(e, player_force, player_force_index)
+    if not (e and e.valid) or (force_data.force and not own) then
       if rec then remove_observation(rec) end
       machines[u] = nil
       list[cur] = list[n]
       list[n] = nil
-    elseif not player_machine(e, player_force, player_force_index) then
+    elseif not own then
       remove_observation(rec)
+      local owner = storage.force_production and ForceScope.team(e.force)
+      if owner and owner.machines and not owner.machines[u] then ForceScope.run(e.force, Sm.add, e) end
       rec.eligible,rec.r,rec.pf=false,nil,nil
       cur=cur+1
     elseif rec.eligible~=true then
@@ -663,7 +682,7 @@ function Sm.on_tick(tick)
       cur = cur + 1
     end
   end
-  storage.mcursor = cur
+  force_data.mcursor = cur
 end
 
 -- cumulative-count deltas from force production statistics (once per bin)
@@ -675,15 +694,16 @@ local function num(v)
 end
 
 function Sm.on_stats(tick)
-  local force = game.forces["player"]
+  local force_data = ForceScope.data()
+  local force = ForceScope.force()
   if not force then return end
   local bin = cur_bin(tick)
   local empty = empty_stats()
   for _, s in pairs(game.surfaces) do
     if s.name ~= CANVAS_SURFACE then
-      local last = storage.stat_last[s.index]
+      local last = force_data.stat_last[s.index]
       local first = last == nil
-      if first then last = {}; storage.stat_last[s.index] = last end
+      if first then last = {}; force_data.stat_last[s.index] = last end
       -- An empty per-surface entry is a known-zero coverage marker. Keep it,
       -- but share the immutable map until this bin receives a positive delta.
       local out = bin.stat[s.index]
@@ -715,7 +735,8 @@ end
 -- Factorio may reuse surface indexes; no retained sample or alert may follow
 -- the removed surface into its replacement.
 function Sm.on_surface_deleted(index)
-  if storage.stat_last then storage.stat_last[index] = nil end
+  local force_data = ForceScope.data()
+  if force_data.stat_last then force_data.stat_last[index] = nil end
   local function purge(bin)
     if bin.rec then bin.rec[index] = nil end
     if bin.stat then bin.stat[index] = nil end
@@ -738,29 +759,29 @@ function Sm.on_surface_deleted(index)
       bin.coverage[0] = #union > 0 and union or nil
     end
   end
-  for _, bin in pairs(storage.bins or {}) do purge(bin) end
-  for _, ring in ipairs(storage.rings or {}) do
+  for _, bin in pairs(force_data.bins or {}) do purge(bin) end
+  for _, ring in ipairs(force_data.rings or {}) do
     for _, bin in pairs(ring.bins) do purge(bin) end
   end
   local removed = {}
-  for unit, rec in pairs(storage.machines or {}) do
+  for unit, rec in pairs(force_data.machines or {}) do
     if rec.s == index then
       remove_observation(rec)
-      removed[unit], storage.machines[unit] = true, nil
+      removed[unit], force_data.machines[unit] = true, nil
     elseif rec.status_surface == index then
       remove_observation(rec)
       rec.status_due = nil
     end
   end
-  if storage.machine_status then storage.machine_status[index] = nil end
+  if force_data.machine_status then force_data.machine_status[index] = nil end
   local list, cursor = {}, 1
-  for i, unit in ipairs(storage.mlist or {}) do
+  for i, unit in ipairs(force_data.mlist or {}) do
     if not removed[unit] then
       list[#list + 1] = unit
-      if i < (storage.mcursor or 1) then cursor = cursor + 1 end
+      if i < (force_data.mcursor or 1) then cursor = cursor + 1 end
     end
   end
-  storage.mlist, storage.mcursor = list, cursor
+  force_data.mlist, force_data.mcursor = list, cursor
   ChestStock.on_surface_deleted(index)
   -- Watch configuration belongs to each player's UI state. Purge only the
   -- deleted scope, preserving their favourites and other surfaces' thresholds.
@@ -859,9 +880,10 @@ local function merge_sources(fine, coarse, start_tick, coarse_totals)
 end
 
 local function select_sources(sidx, start_tick, end_tick, stats_only, coarse_totals, fine_only)
-  local sources = source_bins(storage.bins or {}, 1, sidx, start_tick, end_tick, stats_only, coarse_totals)
+  local force_data = ForceScope.data()
+  local sources = source_bins(force_data.bins or {}, 1, sidx, start_tick, end_tick, stats_only, coarse_totals)
   if not fine_only then
-    for _, ring in ipairs(storage.rings or {}) do
+    for _, ring in ipairs(force_data.rings or {}) do
       local coarse = source_bins(ring.bins, ring.secs, sidx, start_tick, end_tick, stats_only, coarse_totals)
       sources = merge_sources(sources, coarse, start_tick, coarse_totals)
     end
@@ -1001,6 +1023,7 @@ end
 
 -- A deleted cell's attribution is dropped from every resolution.
 function Sm.purge_cell(cell_id)
+  local force_data = ForceScope.data()
   local function purge(bin)
     if bin.cell then bin.cell[cell_id] = nil; if not next(bin.cell) then bin.cell = nil end end
     if bin.cell_shared then
@@ -1008,8 +1031,8 @@ function Sm.purge_cell(cell_id)
       if not next(bin.cell_shared) then bin.cell_shared = nil end
     end
   end
-  for _, bin in pairs(storage.bins or {}) do purge(bin) end
-  for _, ring in ipairs(storage.rings or {}) do
+  for _, bin in pairs(force_data.bins or {}) do purge(bin) end
+  for _, ring in ipairs(force_data.rings or {}) do
     for _, bin in pairs(ring.bins) do purge(bin) end
   end
 end
@@ -1017,8 +1040,9 @@ end
 Sm.rate_sources = rate_sources
 
 local function flush_unit_membership(unit, old_units, old_shared)
-  if not (storage.nbins and storage.machines) then return end
-  local rec = storage.machines[unit]
+  local force_data = ForceScope.data()
+  if not (force_data.nbins and force_data.machines) then return end
+  local rec = force_data.machines[unit]
   if not (rec and player_machine(rec.e)) then return end
   if rec.eligible ~= true then
     remove_observation(rec)
@@ -1033,8 +1057,9 @@ end
 
 -- Incremental update for machine slot replacement (avoids full Cells.reindex).
 function Sm.update_cell_units(affected_units, new_units, new_shared)
-  local old_units = storage.cell_units or {}
-  local old_shared = storage.cell_shared_units or {}
+  local force_data = ForceScope.data()
+  local old_units = force_data.cell_units or {}
+  local old_shared = force_data.cell_shared_units or {}
   local sorted = {}
   for unit in pairs(affected_units) do sorted[#sorted + 1] = unit end
   table.sort(sorted)
@@ -1045,17 +1070,18 @@ function Sm.update_cell_units(affected_units, new_units, new_shared)
     old_units[unit] = new_units[unit]
     old_shared[unit] = new_shared[unit]
   end
-  storage.cell_units = next(old_units) and old_units or nil
-  storage.cell_shared_units = next(old_shared) and old_shared or nil
+  force_data.cell_units = next(old_units) and old_units or nil
+  force_data.cell_shared_units = next(old_shared) and old_shared or nil
 end
 
 -- Machine validity and ownership can change between callbacks on the same tick.
 function Sm.machine_summary(sidx)
+  local force_data = ForceScope.data()
   local m, cap = {}, {}
   local g = storage.graph
   local recipes = g and g.recipes
   local player_force, player_force_index = player_scope()
-  for _, rec in pairs(storage.machines) do
+  for _, rec in pairs(force_data.machines) do
     if rec.r and (not sidx or rec.s == sidx) and player_machine(rec.e, player_force, player_force_index) then
       local rname = rec.r
       m[rname] = (m[rname] or 0) + 1
@@ -1070,9 +1096,10 @@ end
 ---@param sidx integer? Surface index; nil combines all registered surfaces.
 ---@return table<string, integer> counts Recipe name -> registered machine count.
 function Sm.machine_counts(sidx)
+  local force_data = ForceScope.data()
   local m = {}
   local player_force, player_force_index = player_scope()
-  for _, rec in pairs(storage.machines) do
+  for _, rec in pairs(force_data.machines) do
     if rec.r and (not sidx or rec.s == sidx) and player_machine(rec.e, player_force, player_force_index) then m[rec.r] = (m[rec.r] or 0) + 1 end
   end
   return m
@@ -1080,14 +1107,16 @@ end
 
 -- Read-only view of the latest staggered observations, with first-pass state.
 function Sm.machine_status(sidx, force)
-  local surfaces = storage.machine_status
+  local force_data = ForceScope.data()
+  local surfaces = force_data.machine_status
   local forces = surfaces and surfaces[sidx]
-  local warming = not storage.machine_status_ready and storage.mlist and #storage.mlist > 0
+  local warming = not force_data.machine_status_ready and force_data.mlist and #force_data.mlist > 0
   return forces and forces[force], warming
 end
 
 function Sm.status_machine(unit, sidx, force, recipe, category)
-  local rec = storage.machines[unit]
+  local force_data = ForceScope.data()
+  local rec = force_data.machines[unit]
   local e = rec and rec.e
   if e and e.valid and e.surface_index == sidx and e.force_index == force
      and status_categories[e.status] == category and Sm.current_recipe(e) == recipe then
@@ -1123,10 +1152,11 @@ end
 ---@param sidx integer? Surface index; nil combines all registered surfaces.
 ---@return table<string, number> capacity Recipe name -> normal crafts per second.
 function Sm.capacity(sidx)
+  local force_data = ForceScope.data()
   local g = storage.graph
   local cap = {}
   local player_force, player_force_index = player_scope()
-  for _, rec in pairs(storage.machines) do
+  for _, rec in pairs(force_data.machines) do
     if rec.r and (not sidx or rec.s == sidx) and player_machine(rec.e, player_force, player_force_index) then
       local r = g and g.recipes[rec.r]
       local energy = r and r.energy or 0
@@ -1144,7 +1174,8 @@ function Sm.stock_known(sidx) return ChestStock.known(sidx) end
 function Sm.stock_status() return ChestStock.status() end
 function Sm.on_stock_interval_changed() ChestStock.reschedule() end
 function Sm.stock_surfaces()
-  local h=storage.stock or {};local last=h[#h];local out={}
+  local force_data = ForceScope.data()
+  local h=force_data.stock or {};local last=h[#h];local out={}
   if last then for index,totals in pairs(last.s) do if next(totals) then out[index]=true end end end
   return out
 end
@@ -1153,7 +1184,8 @@ end
 ---@param sidx integer? Surface index; nil combines all scanned surfaces.
 ---@return table<string, ProductionFlowStockEntry> stock Indexed by material key.
 function Sm.stock(sidx)
-  local h = storage.stock or {}
+  local force_data = ForceScope.data()
+  local h = force_data.stock or {}
   local out = {}
   local last, first = h[#h], h[1]
   if not last then return out end
@@ -1178,11 +1210,12 @@ function Sm.stock(sidx)
 end
 
 function Sm.status()
+  local force_data = ForceScope.data()
   return {
-    tracked = #storage.mlist,
+    tracked = #force_data.mlist,
     per_tick = settings.global["ssk-entities-per-tick"].value,
-    cycle = storage.cycle.last,
-    window = storage.nbins,
+    cycle = force_data.cycle.last,
+    window = force_data.nbins,
   }
 end
 

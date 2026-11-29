@@ -49,9 +49,11 @@ local selection = require("shared.cell_selection")
 local shortcut = assert(data.raw.shortcut[selection.tool])
 assert(shortcut.action == "spawn-item" and shortcut.item_to_spawn == selection.tool)
 assert(not shortcut.technology_to_unlock)
+local tip = assert(data.raw["tips-and-tricks-item"]["production-flow-create-cell"])
+assert(tip.simulation and tip.category == "production-flow" and tip.starting_status == "unlocked" and data.raw["tips-and-tricks-item-category"][tip.category])
 """)
     control = target / "control.lua"
-    hook = "  Sampler.on_tick(e.tick)"
+    hook = "  ForceScope.each(tick_team, e.tick)"
     text = control.read_text(encoding="utf-8")
     assert text.count(hook) == 1
     control.write_text('local CellTest = require("scripts.cells_native")\n' +
@@ -92,12 +94,22 @@ assert(not shortcut.technology_to_unlock)
                     "inside.png", "inside-capacity.png", "flow-settings.png", "map.png", "help-cells.png", "delete.png",
                     "recipe-returns.png", "recipe-returns-markers.png",
                     "refinery-editor.png", "refinery-inside.png", "refinery-overview.png",
-                    "budget-limited.png", "budget-bypassed.png",
+                    "capacity-ratio.png", "ratio-help.png", "ratio-refresh.png", "split-discard.png",
+                    "budget-limited.png", "budget-bypassed.png", "team-a.png", "team-b.png", "spectator-a.png", "spectator-b.png", "native-spectator.png", "observer-help.png",
+                    "split-layout.png", "split-subdivision.png", "split-saved.png",
+                    "split-inside-whole.png", "split-inside-step.png", "split-inside-whole-again.png",
+                    "split-chart-open.png", "split-trail-all.png",
                 ]
                 markers = ["PRODUCTION CELLS NATIVE PASS", "CELL REPLACEMENT PASS", "CELL MEASURED PASS", "CELL CLONE PASS"]
                 markers.append("RECIPE RETURNS NATIVE PASS")
                 markers.append("CELL REFINERY BANDS PASS")
                 markers.append("CHART BUDGET NATIVE PASS")
+                markers.append("CELL SPLIT NATIVE PASS")
+                markers.append("CELL NESTED NAVIGATION NATIVE PASS")
+                markers.append("CELL RATIO NATIVE PASS")
+                markers.append("TEAM CELLS NATIVE PASS")
+                markers.append("SPECTATOR FORCE PICKER PASS")
+                markers.append("SPECTATOR HELP PASS")
                 if args.space_age:
                     names.extend(("bioflux-fuel.png", "bioflux-fuel-markers.png", "bioflux-editor.png", "bioflux-inputs.png"))
                     markers.append("CELL BIOFLUX FUEL PASS")

@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Cargo pod arrivals. A platform's movement does not itself move cargo between
 -- surfaces. The rocket up and the pod down are independent deliveries.
 local Sampler = require("scripts.sampler")
@@ -686,10 +687,11 @@ local function sum_weights(total, detail)
 end
 
 local function made_aboard(force, surface, seconds, material, materials, weights, exported)
+  local force_data = ForceScope.data()
   local made, items = measurement(), {}
   made.seconds = 0
-  -- The sampler records production for the player force only.
-  if surface and surface.valid and game and game.forces and game.forces["player"] == force and storage.bins then
+  -- Compare the platform with production observed for its owning force.
+  if surface and surface.valid and game and game.forces and ForceScope.force() == force and force_data.bins then
     local rates, duration = Sampler.rates(surface.index, seconds)
     made.seconds = duration
     for key, rate in pairs(rates.nodes) do

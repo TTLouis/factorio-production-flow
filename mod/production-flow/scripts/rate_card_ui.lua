@@ -6,6 +6,7 @@ local Cells = require("scripts.cells")
 local Flow = require("scripts.cell_flow")
 local History = require("scripts.history")
 local HistoryUI = require("scripts.history_ui")
+local ForceScope = require("scripts.force_scope")
 local Mining = require("scripts.mining_details")
 local Model = require("scripts.model")
 local RecipeDetails = require("scripts.recipe_details")
@@ -211,7 +212,7 @@ function R.render_body(body, sidx, key, period, width, options)
   local recipe_context = {rates = rates}
   local mined, mining_uses = {}, {}
   if not cell then
-    mined, mining_uses = Mining.sources_and_uses(sidx, key, options.player and options.player.force, options.fresh ~= false)
+    mined, mining_uses = Mining.sources_and_uses(sidx, key, options.player and ForceScope.view(options.player) or ForceScope.force(), options.fresh ~= false)
   end
   if options.recipe_tables or #mined + #mining_uses > 0 then
     local made_by = RecipeDetails.material_rows(recipe_context, key, false)
@@ -221,7 +222,7 @@ function R.render_body(body, sidx, key, period, width, options)
       if recipe_caption and #made_by + #used_by > 0 then
         body.add{type="label", caption=recipe_caption, style="grey_label"}
       end
-      local observed = options.player and not cell and Sampler.machine_status(sidx, options.player.force_index)
+      local observed = options.player and not cell and Sampler.machine_status(sidx, ForceScope.view_index(options.player))
       local preview_surface = options.player and sidx
       recipe_table(body, made_by, mined, width, false, options.recipe_icons, observed, preview_surface)
       recipe_table(body, used_by, mining_uses, width, true, options.recipe_icons, observed, preview_surface)
@@ -242,7 +243,7 @@ local function refresh_card(player, card, us, bring_forward, models, fresh)
   local tags = card.tags
   local cell = tags.cell and Flow.records()[tags.cell]
   local pinned = is_pinned(card)
-  if not game.surfaces[tags.surface] or not material(tags.key) or tags.force and tags.force ~= player.force_index
+  if not game.surfaces[tags.surface] or not material(tags.key) or tags.force and tags.force ~= ForceScope.view_index(player)
     or tags.cell and (not cell or cell.surface_index ~= tags.surface)
     or not pinned and (not us or us.sidx ~= tags.surface
       or tags.cell and (us.tab_id ~= "cells" or not us.cells or us.cells.selected ~= tags.cell)
@@ -339,7 +340,7 @@ function R.toggle(player, us, key)
     if not record or record.surface_index ~= surface or #Flow.ids(surface, cell) > 0 then return false end
   end
   local screen = player.gui.screen
-  local tags = {key=key, surface=surface, cell=cell, force=player.force_index}
+  local tags = {key=key, surface=surface, cell=cell, force=ForceScope.view_index(player)}
   local pinned = screen[pinned_name(tags)]
   if pinned then
     pinned.bring_to_front()

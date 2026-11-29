@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Budget = require("scripts.chart_budget")
 -- M4 view model + layout: turns the measured Model into a drawable Sankey.
@@ -387,9 +388,10 @@ local function apply_collapse(pi, nodes, links, collapsed)
   return nn, nl, map
 end
 
--- Focus view: one item plus N item-steps upstream and downstream (recipe nodes are free).
+-- Expand N material steps in each direction from the active trail. Recipes cost no steps.
 -- Everything else is dropped; its share of the flow shows up as grey stubs.
-local function apply_focus(nodes, links, focus, steps)
+local function apply_focus(nodes, links, us)
+  local focus, steps = us.focus, us.focus_steps or 2
   if not (focus and nodes[focus]) then
     -- An unrecorded selection is an empty Focus view, not an unfiltered chart.
     drop_nodes(nodes, links, function() return false end)
@@ -400,9 +402,20 @@ local function apply_focus(nodes, links, focus, steps)
     fwd[l.from] = fwd[l.from] or {}; table.insert(fwd[l.from], l.to)
     rev[l.to] = rev[l.to] or {};     table.insert(rev[l.to], l.from)
   end
-  local keep = { [focus] = true }
+  local roots = { [focus] = true }
+  for _, key in ipairs(us.focus_hist or {}) do
+    if nodes[key] then roots[key] = true end
+  end
+  for key in pairs(us.earlier_focus_materials or {}) do
+    if nodes[key] then roots[key] = true end
+  end
+  local keep = {}
   for _, adj in ipairs({ fwd, rev }) do
-    local dist, queue, head = { [focus] = 0 }, { focus }, 1
+    local dist, queue, head = {}, {}, 1
+    for key in pairs(roots) do
+      dist[key], keep[key] = 0, true
+      queue[#queue + 1] = key
+    end
     while queue[head] do
       local k = queue[head]; head = head + 1
       for _, nb in ipairs(adj[k] or {}) do
@@ -812,14 +825,14 @@ function V.build(player, us, W, viewH, source, automatic)
   else
     m = Model.build(sidx, us.period)
     nodes, links, reversing, recipes = build_graph(pi, m, us)
-    add_transport(nodes, links, Transport.query(player.force, game.surfaces[sidx], game.tick, us.period, { skip_events = true }))
+    add_transport(nodes, links, Transport.query(ForceScope.view(player), game.surfaces[sidx], game.tick, us.period, { skip_events = true }))
   end
   local ff = player.mod_settings["ssk-fluid-scale"].value
   local focused
   if us.neighborhood and us.focus then
     nodes, links = Neighborhood.build(nodes, links, m, us.focus, us.input_depth)
     focused = true
-  else focused = (us.view == "focus") and apply_focus(nodes, links, us.focus, us.focus_steps or 2) end
+  else focused = (us.view == "focus") and apply_focus(nodes, links, us) end
   if not focused then apply_preset(pi, nodes, links, us.preset) end
   drop_nodes(nodes, links, function(k)
     return k == us.focus or not us.hidden[k] and not (nodes[k].transport and us.hidden[nodes[k].transport.material])
@@ -1135,7 +1148,7 @@ function V.build(player, us, W, viewH, source, automatic)
       -- The chart shows only which machine types were observed per recipe (tooltip
       -- icons). Issue unit sets, latest_unit and sample_tick change on every status
       -- sample and the inspector refreshes separately, so keep them out.
-      local obs = Sampler.machine_status(sidx, player.force_index)
+      local obs = Sampler.machine_status(sidx, ForceScope.view_index(player))
       if obs then
         status_snap = {}
         local function add_obs(rname)

@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
 local Outlines = require("scripts.cell_outlines")
 local Flow = require("scripts.cell_flow")
@@ -8,14 +9,6 @@ local Su = require("scripts.surfaces")
 local RailUI = require("scripts.cell_rail_ui")
 
 local UI = {}
-local function roman(depth)
-  local values, symbols = { 10, 9, 5, 4, 1 }, { string.char(88), string.char(73, 88), string.char(86), string.char(73, 86), string.char(73) }
-  local parts = {}
-  for i, value in ipairs(values) do
-    while depth >= value do parts[#parts + 1] = symbols[i]; depth = depth - value end
-  end
-  return table.concat(parts)
-end
 -- Vanilla tab strip and its top content padding, as on the Balance tab.
 local TAB_HEADER = 48
 local VIEW_PADDING = 8
@@ -154,15 +147,246 @@ local function build_map(map, width, height)
   camera.style.width, camera.style.height = width, height - MAP_BAR
 end
 
+-- The compact grid reserves space for the limiting icon, material and machine adjustment.
+UI.RATIO_MIN = 328
+local RATIO_NUMBER_W, RATIO_CHANGE_W, RATIO_GAP, RATIO_LANE = 52, 84, 4, 12
+local RATIO_TOTAL_W = 72
+-- The Balance table's rate format and status colours, so values read the same.
+local SURPLUS, DEFICIT = "0.5,0.9,0.5", "1,0.45,0.4"
+
+local function ratio_fmt(x)
+  local a = math.abs(x)
+  if a >= 1000000 then return Loc("balance-m", string.format("%.2f", a / 1000000)) end
+  if a >= 10000 then return Loc("balance-k", string.format("%.1f", a / 1000)) end
+  if a >= 100 then return string.format("%.0f", a) end
+  if a >= 10 then return string.format("%.1f", a) end
+  if a >= 1 then return string.format("%.2f", a) end
+  if a > 0 and a < 0.001 then return "<0.001" end
+  return string.format("%.3f", a)
+end
+
+local function ratio_signed(x, exact)
+  local value = exact and string.format("%.3f", math.abs(x)) or ratio_fmt(x)
+  if x == 0 then return value end
+  return Loc("balance-formatted", x < 0 and DEFICIT or SURPLUS, Loc.join(x < 0 and "−" or "+", value))
+end
+
+local function material_name(key)
+  local kind, name = key:match("^(%a+)/(.+)$")
+  local prototype = kind and prototypes[kind] and prototypes[kind][name]
+  return Loc.join("[" .. kind .. "=" .. name .. "] ", prototype and prototype.localised_name or name)
+end
+
+local function prototype_name(kind, name)
+  local prototype = name and prototypes[kind][name]
+  local icon = name and "[" .. kind .. "=" .. name .. "]" or ""
+  return Loc.join(icon, " ", prototype and prototype.localised_name or name or "")
+end
+
+local function ratio_label(parent, caption, width, tooltip, style)
+  local label = parent.add { type = "label", caption = caption, tooltip = tooltip, style = style }
+  if width then
+    label.style.width = width
+    label.style.horizontal_align = "right"
+  end
+  return label
+end
+
+-- What the line's adjustment says, and the tooltip that explains it.
+local function ratio_change(line)
+  local exact = line.per_machine and string.format("%.3f", line.per_machine)
+  local machine, recipe = prototype_name("entity", line.entity), prototype_name("recipe", line.recipe)
+  local icons = (line.entity and "[entity=" .. line.entity .. "]" or "") .. (line.recipe and "[recipe=" .. line.recipe .. "]" or "")
+  if line.status == "balanced" then
+    return Loc("cells-ratio-balanced"), Loc("cells-ratio-balanced-tip")
+  elseif not line.change then
+    return "—", Loc("cells-ratio-no-maker-tip")
+  elseif line.change > 0 then
+    return Loc.join("+", tostring(line.change), " ", icons), Loc("cells-ratio-add-tip", line.change, machine, recipe, exact)
+  elseif line.change < 0 then
+    return Loc.join("−", tostring(-line.change), " ", icons), Loc("cells-ratio-remove-tip", -line.change, machine, recipe, exact)
+  end
+  return Loc("cells-ratio-under-one"), Loc("cells-ratio-under-one-tip", machine, recipe, exact)
+end
+
+-- Identifies what the list shows, so refreshes that change nothing keep its scroll.
+local function ratio_signature(ratio, width)
+  local parts = { tostring(width), tostring(ratio.limiting and ratio.limiting.key), tostring(ratio.limiting_fraction) }
+  for _, line in ipairs(ratio.lines) do
+    for _, field in ipairs({ "key", "made", "used", "net", "status", "entity", "recipe", "per_machine", "change", "limiting" }) do
+      parts[#parts + 1] = tostring(line[field])
+    end
+  end
+  for _, list in ipairs({ ratio.outputs, ratio.inputs }) do
+    parts[#parts + 1] = "|"
+    for _, entry in ipairs(list) do
+      parts[#parts + 1] = table.concat({ entry.key, tostring(entry.rate), tostring(entry.intermediate) }, ":")
+    end
+  end
+  return table.concat(parts, ",")
+end
+
+local function ratio_section(content, caption)
+  local heading = content.add { type = "label", style = "caption_label", caption = caption }
+  heading.style.top_margin = 4
+  return heading
+end
+
+-- The cell's net imports or exports at full speed.
+local function ratio_totals(content, entries, inner, output)
+  if #entries == 0 then
+    content.add { type = "label", style = "grey_label", caption = Loc("cells-ratio-none") }
+    return
+  end
+  local grid = content.add { type = "table", column_count = 2, style = "table" }
+  grid.style.horizontal_spacing, grid.style.vertical_spacing = RATIO_GAP, 2
+  for _, entry in ipairs(entries) do
+    local caption, tooltip = material_name(entry.key), nil
+    if entry.intermediate then
+      tooltip = Loc(output and "cells-ratio-surplus-export" or "cells-ratio-shortfall-import")
+      if not output then caption = Loc.join("[img=utility/warning_icon] ", caption) end
+    end
+    -- Rates line up under the intermediates' Net column.
+    local name = grid.add { type = "label", caption = caption, tooltip = tooltip }
+    name.style.width = math.max(80, inner - RATIO_CHANGE_W - RATIO_TOTAL_W - 2 * RATIO_GAP)
+    ratio_label(grid, Loc("rate-per-second", ratio_fmt(entry.rate)), RATIO_TOTAL_W,
+      Loc("rate-per-second", string.format("%.3f", entry.rate)))
+  end
+end
+
+function UI.render_ratio(body, ratio, width, height, state)
+  local signature = ratio_signature(ratio, width)
+  local panel = body.ssk_cell_ratio
+  if panel and state.ratio_signature == signature then
+    panel.style.height = height
+    return panel
+  end
+  if not panel then
+    panel = body.add { type = "frame", name = "ssk_cell_ratio", style = "inside_shallow_frame", direction = "vertical" }
+    local bar = panel.add { type = "frame", name = "ssk_cell_ratio_bar", style = "subheader_frame", direction = "horizontal" }
+    bar.style.horizontally_stretchable, bar.style.vertical_align = true, "center"
+    bar.add { type = "label", style = "subheader_caption_label", caption = Loc("cells-ratio-title"),
+      tooltip = Loc("cells-ratio-title-tip") }
+    bar.add { type = "empty-widget" }.style.horizontally_stretchable = true
+    bar.add { type = "sprite-button", name = "ssk_cell_ratio_help", style = "tool_button", sprite = "utility/questionmark",
+      tooltip = Loc("cells-ratio-help"), tags = { ssk_ui = "cell_create_help", section = "ratio" } }
+    local scroll = panel.add { type = "scroll-pane", name = "ssk_cell_ratio_scroll", style = "naked_scroll_pane",
+      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
+    scroll.style.horizontally_stretchable, scroll.style.vertically_stretchable = true, true
+    local content = scroll.add { type = "flow", name = "ssk_cell_ratio_content", direction = "vertical" }
+    -- The right edge keeps room for the scrollbar lane when the list scrolls.
+    content.style.padding = { 4, 8, 8, 8 }
+    content.style.vertical_spacing = 4
+  end
+  panel.style.width, panel.style.height = width, height
+  local scroll = panel.ssk_cell_ratio_scroll
+  scroll.horizontal_scroll_policy = width < UI.RATIO_MIN and "auto" or "never"
+  local content = scroll.ssk_cell_ratio_content
+  content.clear()
+  state.ratio_signature = signature
+  local inner = width - 16 - RATIO_LANE
+
+  if ratio.limiting then
+    local line = ratio.limiting
+    local note = content.add { type = "label", name = "ssk_cell_ratio_limiting",
+      caption = Loc("cells-ratio-limiting", material_name(line.key), Flow.percent(ratio.limiting_fraction)),
+      tooltip = Loc("cells-ratio-limiting-tip") }
+    note.style.single_line, note.style.maximal_width = false, inner
+  end
+
+  ratio_section(content, Loc("cells-ratio-intermediates"))
+  if #ratio.lines == 0 then
+    local none = content.add { type = "label", style = "grey_label", caption = Loc("cells-ratio-no-intermediates") }
+    none.style.single_line, none.style.maximal_width = false, inner
+  else
+    local name_w = inner - 3 * RATIO_NUMBER_W - RATIO_CHANGE_W - 4 * RATIO_GAP
+    local names = name_w >= 76
+    name_w = math.max(name_w, 44)
+    local grid = content.add { type = "table", name = "ssk_cell_ratio_lines", column_count = 5, style = "table" }
+    grid.style.horizontal_spacing, grid.style.vertical_spacing = RATIO_GAP, 2
+    ratio_label(grid, "", nil, nil, "grey_label").style.width = name_w
+    ratio_label(grid, Loc("balance-made-s"), RATIO_NUMBER_W, nil, "grey_label")
+    ratio_label(grid, Loc("balance-used-s"), RATIO_NUMBER_W, nil, "grey_label")
+    ratio_label(grid, Loc("balance-net-s"), RATIO_NUMBER_W, nil, "grey_label")
+    ratio_label(grid, Loc("cells-ratio-change"), RATIO_CHANGE_W, Loc("cells-ratio-change-tip"), "grey_label")
+    for _, line in ipairs(ratio.lines) do
+      local kind, item = line.key:match("^(%a+)/(.+)$")
+      local tip = Loc("cells-ratio-line-tip", material_name(line.key), string.format("%.3f", line.made),
+        string.format("%.3f", line.used), ratio_signed(line.net, true))
+      local caption = names and material_name(line.key) or "[" .. kind .. "=" .. item .. "]"
+      if line.limiting then caption = Loc.join("[img=utility/warning_icon] ", caption) end
+      local name = grid.add { type = "label", caption = caption, tooltip = tip,
+        tags = { ssk_cell_ratio = line.key } }
+      name.style.width = name_w
+      name.style.single_line = not names
+      ratio_label(grid, ratio_fmt(line.made), RATIO_NUMBER_W, tip)
+      ratio_label(grid, ratio_fmt(line.used), RATIO_NUMBER_W, tip)
+      ratio_label(grid, line.status == "balanced" and "0" or ratio_signed(line.net), RATIO_NUMBER_W, tip)
+      local change, change_tip = ratio_change(line)
+      ratio_label(grid, change, RATIO_CHANGE_W, change_tip, line.status == "balanced" and "grey_label" or nil)
+    end
+  end
+  ratio_section(content, Loc("cells-ratio-outputs"))
+  ratio_totals(content, ratio.outputs, inner, true)
+  ratio_section(content, Loc("cells-ratio-inputs"))
+  ratio_totals(content, ratio.inputs, inner, false)
+  return panel
+end
+
 -- Measured (default) shows what the cell's machines actually crafted over the
 -- selected period; Capacity shows every member running at full speed.
 function UI.mode(state) return state.mode == "capacity" and "capacity" or "measured" end
+
+-- Shows a cell from anywhere in the tree. A cell with subdivisions is entered
+-- and shown whole; any other cell is shown inside its parent. nil shows All.
+function UI.navigate(state, id)
+  local force_data = ForceScope.data()
+  local records = Flow.records()
+  local record = id and records[id]
+  local path = {}
+  if record then
+    local children = (force_data.production_cells and force_data.production_cells.children) or {}
+    local at = (children[id] and #children[id] > 0) and id or record.parent_id
+    while at and records[at] do
+      table.insert(path, 1, at)
+      at = records[at].parent_id
+    end
+  end
+  state.path, state.scope, state.selected = path, path[#path], record and id or nil
+  state.chart = {}
+  state.rail = { axis = state.rail and state.rail.axis }
+end
+
+-- The heading's trail: All cells, then each enclosing cell, all clickable.
+local function fill_trail(trail, state, records)
+  local ids = {}
+  if state.selected then
+    ids[1] = 0
+    for _, id in ipairs(state.path) do
+      if id ~= state.selected then ids[#ids + 1] = id end
+    end
+  end
+  local signature = table.concat(ids, ",")
+  for _, id in ipairs(ids) do signature = signature .. ":" .. (id > 0 and records[id].name or "") end
+  if trail.tags.signature == signature then return end
+  trail.clear()
+  trail.tags = { signature = signature }
+  for _, id in ipairs(ids) do
+    local name = id > 0 and records[id].name or Loc("cells-all-cells")
+    trail.add { type = "label", style = "clickable_label", caption = name,
+      tooltip = Loc("cells-trail-tip", name), tags = { ssk_ui = "cell_trail", cell_id = id } }
+    local separator = trail.add { type = "label", style = "subheader_caption_label", caption = "›", ignored_by_interaction = true }
+    separator.style.left_padding, separator.style.right_padding = 0, 0
+  end
+  trail.visible = #ids > 0
+end
 
 function UI.rail_view(state)
   return state and (state.view == "train_stops" or state.view == "train_history")
 end
 
 function UI.fill(player, container, state, width, height, full, only_auto)
+  local force_data = ForceScope.data()
   -- Like the other tabs, Cells shows the surface chosen in the window header.
   local records = Flow.records()
   -- A path may become stale when another player edits or deletes a cell.
@@ -177,6 +401,8 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   local record = state.selected and records[state.selected]
   if not record or (state.sidx and record.surface_index ~= state.sidx)
     or (record.parent_id ~= state.scope and record.id ~= state.scope) then state.selected = nil end
+  -- Inside a cell, nothing selected (older saves, a deleted subdivision) shows the cell whole.
+  if state.scope and not state.selected then state.selected = state.scope end
   local stops, rail_groups = RailUI.scope(records, ids, state.selected)
   local has_rail = next(stops) ~= nil
   if not has_rail and UI.rail_view(state) then state.view = nil end
@@ -201,7 +427,7 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     bar.add { type = "sprite-button", name = "ssk_cell_create_help", style = "tool_button",
       sprite = "utility/questionmark", tooltip = Loc("cells-create-help"), tags = { ssk_ui = "cell_create_help" } }
     bar.add { type = "sprite-button", name = "ssk_cell_new_button", style = "tool_button",
-      sprite = "utility/add", tooltip = Loc.join(Loc("cells-new"), "\n\n", Loc("cells-first-drag-tip")),
+      sprite = "utility/add", tooltip = Loc.join(Loc("cells-tool-description"), "\n", Loc("cells-tips-link")),
       tags = { ssk_ui = "cell_new" } }
     -- Flow charts the cells; Map shows where they are, like Balance's Flow and History.
     local views = split.add { type = "tabbed-pane", name = "ssk_cell_views", style = "tabbed_pane_with_no_side_padding",
@@ -237,6 +463,9 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     toolbar.style.horizontally_stretchable = true
     local title = toolbar.add { type = "flow", name = "ssk_cell_title", direction = "horizontal" }
     title.style.vertical_align = "center"
+    local trail = title.add { type = "flow", name = "ssk_cell_trail", direction = "horizontal", tags = {} }
+    trail.style.vertical_align, trail.style.horizontal_spacing = "center", 6
+    trail.style.left_padding = 8
     title.add { type = "label", name = "ssk_cell_heading", style = "subheader_caption_label" }
     title.add { type = "empty-widget" }.style.horizontally_stretchable = true
     title.add { type = "switch", name = "ssk_cell_mode", allow_none_state = false,
@@ -251,17 +480,28 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     SK.settings_button(title, state.chart)
     title.add { type = "empty-widget" }.style.width = 8
     cell_actions(title, "ssk_cell_edit_button", "ssk_cell_delete_button")
-    right.add { type = "flow", name = "ssk_cell_plot", direction = "vertical" }.style.horizontally_stretchable = true
+    -- Capacity adds the ratio list to the right of the chart.
+    local body = right.add { type = "flow", name = "ssk_cell_body", direction = "horizontal" }
+    body.style.horizontal_spacing = 8
+    body.add { type = "flow", name = "ssk_cell_plot", direction = "vertical" }.style.horizontally_stretchable = true
   end
+  local editable = not ForceScope.spectator(player)
   local sidebar = split.ssk_cell_sidebar
+  sidebar.ssk_cell_list_bar.ssk_cell_new_button.enabled = editable
   local actions = split.ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title
-  actions.ssk_cell_edit_button_subdivide.enabled = state.selected ~= nil
+  actions.ssk_cell_edit_button_subdivide.enabled = editable and state.selected ~= nil
   actions.ssk_cell_delete_button.enabled = state.selected ~= nil
-  local children = (storage.production_cells and storage.production_cells.children) or {}
+  local children = (force_data.production_cells and force_data.production_cells.children) or {}
   local items, nav, signature, expanded = { (#path > 0 and Loc("cells-return-all") or Loc("cells-all")) }, { { depth = 0, ancestor = #path > 0 } }, {}, false
   for i = 1, #path - 1 do
     items[#items + 1] = records[path[i]].name
     nav[#nav + 1] = { id = path[i], depth = i, ancestor = true }
+  end
+  -- Under the returns, the cell being shown stays selectable as a whole.
+  if state.scope then
+    items[#items + 1] = Loc("cells-whole-named", records[state.scope].name)
+    nav[#nav + 1] = { id = state.scope, whole = true }
+    signature[#signature + 1] = "whole" .. records[state.scope].name
   end
   for _, id in ipairs(ids) do
     local missing = Cells.missing(records[id])
@@ -290,16 +530,15 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     badges.style.vertical_spacing = 0
     badges.style.left_margin = -overlay_w
     for _, entry in ipairs(nav) do
-      if entry.id and not entry.ancestor then
+      if entry.id and not entry.ancestor and not entry.whole then
         local row_flow = badges.add { type = "flow", direction = "horizontal" }
         row_flow.style.horizontal_spacing, row_flow.style.vertical_align = 0, "center"
         row_flow.style.width, row_flow.style.height = overlay_w, 28
         if expanded then
           if entry.expandable then
-            local badge = row_flow.add { type = "label", style = "clickable_label", caption = roman(#path + 1),
+            local badge = row_flow.add { type = "sprite-button", style = "tool_button", sprite = "utility/right_arrow",
               tooltip = Loc("cells-drill"), tags = { ssk_ui = "cell_drill", cell_id = entry.id } }
             badge.style.width, badge.style.height = 28, 28
-            badge.style.horizontal_align, badge.style.vertical_align = "center", "center"
           else
             local spacer = row_flow.add { type = "empty-widget", ignored_by_interaction = true }
             spacer.style.width, spacer.style.height = 28, 28
@@ -307,6 +546,7 @@ function UI.fill(player, container, state, width, height, full, only_auto)
         end
         local edit_btn = row_flow.add { type = "sprite-button", style = "tool_button", sprite = "utility/rename_icon",
           tooltip = Loc("cells-edit"), tags = { ssk_ui = "cell_edit", cell_id = entry.id } }
+        edit_btn.enabled = editable
         edit_btn.style.width, edit_btn.style.height = 28, 28
       else
         local spacer = badges.add { type = "empty-widget", ignored_by_interaction = true }
@@ -345,8 +585,8 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     local bar = map.ssk_cell_map_bar
     bar.ssk_cell_map_heading.caption = state.selected and records[state.selected].name or Loc("cells-all")
     bar.ssk_cell_map_zoom.slider_value = view.zoom
-    bar.ssk_cell_map_edit_subdivide.enabled = state.selected ~= nil
-    bar.ssk_cell_map_delete.enabled = state.selected ~= nil
+    bar.ssk_cell_map_edit_subdivide.enabled = editable and state.selected ~= nil
+    bar.ssk_cell_map_delete.enabled = editable and state.selected ~= nil
     local camera = map.ssk_cell_camera
     camera.surface_index, camera.position, camera.zoom = view.surface, { view.x, view.y }, view.zoom
   end
@@ -365,6 +605,12 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   local right = views.ssk_cell_chart
   local bar = right.ssk_cell_toolbar
   bar.ssk_cell_title.ssk_cell_heading.caption = state.selected and records[state.selected].name or Loc("cells-all")
+  local trail = bar.ssk_cell_title.ssk_cell_trail
+  if trail then
+    if state.tutorial_preview then trail.visible = false else fill_trail(trail, state, records) end
+    -- After the trail's last separator the heading keeps the trail's spacing.
+    bar.ssk_cell_title.ssk_cell_heading.style.left_padding = trail.visible and 0 or 8
+  end
   bar.ssk_cell_title.ssk_cell_mode.switch_state = mode == "capacity" and "right" or "left"
   graph.empty = #ids == 0 and Loc("cells-empty-surface", Su.rich(state.sidx and game.surfaces[state.sidx] or player.surface))
     or graph.choose_outputs and Loc("cells-choose-outputs")
@@ -375,15 +621,33 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   chart.split_raw, chart.is_cell_chart = false, true
   local changed = state.rendered_selection ~= state.selected
   state.rendered_selection = state.selected
-  local plot = right.ssk_cell_plot
-  SK.fill(player, plot, chart, content_width - 20, math.max(100, content_height - 40),
-    full or changed, only_auto, graph)
+  local body = right.ssk_cell_body
+  local plot = body.ssk_cell_plot
+  local view_h = math.max(100, content_height - 40)
+  -- The ratio panel uses a quarter of the Flow area, with room for its columns on smaller windows.
+  -- The subdivision lesson uses the whole Tips and tricks pane for its chart.
+  local ratio = not state.tutorial_preview and mode == "capacity" and graph.ratio
+  if ratio and #ratio.lines + #ratio.outputs + #ratio.inputs == 0 then ratio = nil end
+  local plot_width = content_width
+  if ratio then
+    graph.fit_if_readable = true
+    local ratio_width = math.min(math.floor(content_width / 2), math.max(UI.RATIO_MIN, math.floor(content_width / 4)))
+    plot_width = content_width - ratio_width - 8
+    plot.style.horizontally_stretchable = false
+    plot.style.width = plot_width
+    UI.render_ratio(body, ratio, ratio_width, view_h, state)
+  elseif body.ssk_cell_ratio then
+    body.ssk_cell_ratio.destroy()
+    plot.style.minimal_width, plot.style.maximal_width = 0, content_width
+    plot.style.horizontally_stretchable = true
+  end
+  SK.fill(player, plot, chart, plot_width, view_h, full or changed, only_auto, graph)
   bar.ssk_cell_title.ssk_zoom.caption = SK.zoom_caption(chart)
   bar.ssk_cell_title.ssk_show_labels.state = chart.show_labels == true
   bar.ssk_cell_title.ssk_chart_settings.toggled = chart.settings_open == true
   bar.ssk_cell_title.ssk_cell_flow_jump.enabled = state.selected ~= nil
   -- Cap the viewport to the frame so content wider than the chart scrolls.
-  if plot.ssk_sp then plot.ssk_sp.style.maximal_width = content_width end
+  if plot.ssk_sp then plot.ssk_sp.style.maximal_width = plot_width end
 end
 
 return UI

@@ -1,14 +1,10 @@
 # Development and native validation
 
-Manufacturing rates, capacity, stock and charts currently support Factorio's
-default `player` force. Other-force players cannot open the window. Foreign
-machines remain only as candidates in the bounded round-robin registry, so an
-observed ownership change can reset the craft-counter baseline before sampling
-resumes. The engine exposes no generic entity-force-change event; a round trip
-between sampled visits cannot be distinguished from uninterrupted ownership.
-Existing historical craft bins have no force identity, so earlier mixed-force
-samples cannot be separated retroactively. They are preserved until they age
-out; this change does not reset production history.
+Each player force has its own measured production, capacity, chest stock and Cells. The default force keeps its existing save tables. Other forces are indexed when a player first joins, including players already assigned to custom forces when upgrading. Their records continue to accumulate while players are offline. The default registry also watches for machines and chests that change ownership without an engine event. An ownership round trip between sampler visits is indistinguishable from uninterrupted ownership.
+
+Factorio provides a spectator controller. A scenario that creates a force named `spectator` opts into membership-based access to the Force dropdown. On other maps, the spectator controller grants access, including remote view entered from that controller. Ordinary character and god controllers see only their own team. Leaving spectator access clears the selected team and open inspectors.
+
+Changing teams closes the old views and discards the player's draft. A force merge moves saved cell definitions and their hierarchy into the destination, preserving destination cell IDs. The destination retains its production history and begins measuring transferred machines from a fresh baseline. Source-only sampling history and rail visits expire with the dissolved force.
 
 Install `requirements-dev.txt`, then run `python tests/run_lua.py`.
 The offline suite uses synthetic data and does not need a Factorio installation.
@@ -108,6 +104,32 @@ slot index, edit keep/forget, replacement drags, shared slots and deletion.
 Use `python tests/cells_native.py --space-age` to also check the Bioflux
 production loop with real biochambers and capture its Capacity chart.
 
+The **+** tooltip links to **Tips and tricks → Production Flow → Create a production cell**.
+Shift-dragging with the cell tool proposes subdivisions for a new cell
+(`scripts/cell_split.lua`). It fills the same draft session as **+**, so Apply
+saves the whole cell and every proposal together. **Process steps**, the default,
+links recipes by the share of an item one makes and the other uses, by the share
+of an ingredient they both use, and by machines built within four tiles of each
+other. Recipes too small to stand alone first join their strongest link, then
+the groups with the strongest average link merge. That one merge order is cut at
+3, 5 and 8 groups (never fewer than two recipes per group on average), giving up
+to three nested levels; each proposal's `parent_draft` points at the coarser one
+holding it. Proposals are named after the main product of most of their machines.
+**Layout** joins machines whose
+boxes are within four tiles; lone machines join their nearest group and groups
+beyond twelve merge with their closest neighbour. **Final product** gives each
+material that no selected recipe uses the machines that lead only to it;
+co-products share a group, and shared, idle or single-machine work stays in the
+whole cell. Train stops and buffers stay on the whole cell. The grouping drop-down
+regenerates proposals until one is edited, and any subdivision can be discarded.
+Grouping sorts by unit number, so every client builds the same proposals.
+A proposal's ports are suggested when it is first opened or applied, not on the
+drag. `cell_port_suggestions.lua` reads each belt, pipe and logistic chest once
+per tick, so applying overlapping proposals does not repeat those reads; the
+cache holds only the current tick's state, so every peer builds the same one.
+`cells_split_test.lua` covers the rules and the editor offline; `cells_native.py`
+dispatches the alternate-selection event over two real blocks, switches grouping, discards and applies them.
+
 The Cells tab shows measured throughput by default: the sampler attributes each
 member's crafts to its cells from the moment a cell is created, and the chart
 uses the selected period, clipped to the cell's age. The Capacity switch shows
@@ -117,6 +139,22 @@ powers and feeds its machines, compares the measured cable crafts with the
 engine's `products_finished`, and captures the Capacity view. The offline
 `cells_measured_test.lua` covers attribution, ring roll-up, creation clipping,
 shared exclusion, membership changes, utilisation and purge on delete.
+
+In Capacity, a selected cell's ratio check (`scripts/cell_ratio.lua`) uses the
+right quarter of the Flow subtab. On smaller windows the panel reserves 328 px
+when available and gives the chart at least half the body, less the divider.
+It lists every intermediate, a material the cell both makes and uses, with made,
+used and net per second at full speed, then the cell's net outputs and inputs.
+Each line is balanced on its own by changing the recipe that makes the material:
+a shortfall adds `ceil(shortfall / per-machine net output)` machines, a surplus
+removes `floor(surplus / per-machine net output)`, so a removal never creates a
+shortfall. The per-machine output averages the cell's own machines on that
+recipe; with several making recipes the one with the most machines is used,
+ties by recipe name. Burner fuel counts as use. Lines within 0.1% are balanced,
+and the intermediate furthest short of its users is marked as limiting. The All
+view and Measured keep the full-width chart. `cells_ratio_test.lua` covers the
+rules and the split layout offline; `cells_native.py` checks an inserter cell
+and captures `capacity-ratio.png`.
 
 Sankey bar hover cards carry recipe details (`scripts/recipe_details.lua`). A
 recipe bar lists the recipe per craft, its rates summed over all machines
@@ -340,6 +378,17 @@ python -m unittest discover -s tests -p publish_test.py -v
 The **Publish Mod Portal** Actions workflow runs when a GitHub release is
 published, including beta pre-releases. Ordinary pushes do not publish. The
 release tag must be `v` followed by the exact version in `info.json`.
+
+For interactive publishing on Windows, use the dedicated Playwright CLI
+profile. Start from the workspace root. For the first sign-in, or when GitHub
+requests authentication again, append `--headed` to the open command. After
+sign-in, close the named session and run the same command headlessly.
+
+```powershell
+$publishProfile = Join-Path $env:LOCALAPPDATA 'FactorioModPublishing/playwright-profile'
+playwright-cli -s=factorio-publish open https://github.com/TTLouis/factorio-production-flow/releases --browser=msedge --profile="$publishProfile"
+playwright-cli -s=factorio-publish close
+```
 
 The workflow runs the tagged source's Lua suite and the publisher's offline
 tests. If the release already has its installable ZIP, every archive member must

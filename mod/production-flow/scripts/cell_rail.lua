@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Station visits belong to physical stops. Train schedules and reservations
 -- describe current game state and are never used to infer a fixed rail route.
 local Rail = {}
@@ -7,13 +8,14 @@ local TYPES = { container = true, ["logistic-container"] = true, ["storage-tank"
 Rail.roles = { "import", "export", "both" }
 
 local function state()
-  storage.cell_rail = storage.cell_rail or { stops = {}, buffers = {}, visits = {}, history = {}, serial = 0 }
-  return storage.cell_rail
+  local force_data = ForceScope.data()
+  force_data.cell_rail = force_data.cell_rail or { stops = {}, buffers = {}, visits = {}, history = {}, serial = 0 }
+  return force_data.cell_rail
 end
 
 local function eligible(entity, surface)
   return entity and entity.valid and entity.unit_number and entity.surface.index == surface
-    and entity.force == game.forces.player
+    and entity.force == ForceScope.force()
 end
 
 function Rail.live_stop(stop, surface)
@@ -22,7 +24,7 @@ function Rail.live_stop(stop, surface)
 end
 
 function Rail.name(stop)
-  return stop.entity.valid and stop.entity.backer_name or stop.name
+  return stop.entity.valid and stop.entity.force == ForceScope.force() and stop.entity.backer_name or stop.name
 end
 
 function Rail.copy(stops)
@@ -36,7 +38,8 @@ function Rail.copy(stops)
 end
 
 function Rail.reindex(records)
-  local s = storage.cell_rail
+  local force_data = ForceScope.data()
+  local s = force_data.cell_rail
   local stops, buffers = {}, {}
   for id, record in pairs(records) do
     for unit, stop in pairs(record.stops or {}) do
@@ -60,7 +63,8 @@ function Rail.reindex(records)
 end
 
 function Rail.conflict(cell, stops)
-  local s = storage.cell_rail
+  local force_data = ForceScope.data()
+  local s = force_data.cell_rail
   local buffers = {}
   for unit, stop in pairs(stops or {}) do
     local owner = s and s.stops[unit]
@@ -75,8 +79,9 @@ function Rail.conflict(cell, stops)
 end
 
 function Rail.select_stops(draft, entities)
+  local force_data = ForceScope.data()
   draft.stops = draft.stops or {}
-  local s, found = storage.cell_rail, false
+  local s, found = force_data.cell_rail, false
   for _, entity in ipairs(entities) do
     if eligible(entity, draft.surface_index) and entity.type == "train-stop" then
       local id = entity.unit_number
@@ -91,13 +96,14 @@ function Rail.select_stops(draft, entities)
 end
 
 function Rail.select_buffers(draft, unit, entities)
+  local force_data = ForceScope.data()
   local stop = draft.stops and draft.stops[unit]
   if not stop then return false end
   local other, buffers = {}, {}
   for id, candidate in pairs(draft.stops) do
     if id ~= unit then for buffer in pairs(candidate.buffers) do other[buffer] = true end end
   end
-  local s = storage.cell_rail
+  local s = force_data.cell_rail
   for _, entity in ipairs(entities) do
     if eligible(entity, draft.surface_index) and TYPES[entity.type] then
       local id = entity.unit_number
@@ -185,11 +191,12 @@ local function record(s, visit, finish, tick)
 end
 
 function Rail.on_state(e)
-  local s, train = storage.cell_rail, e.train
+  local force_data = ForceScope.data()
+  local s, train = force_data.cell_rail, e.train
   if not s or (not next(s.stops) and not next(s.visits)) or not train.valid then return end
   local id, station = train.id, train.station
   local visit = s.visits[id]
-  if train.manual_mode then s.visits[id] = nil; return end
+  if train.manual_mode or not train.front_stock or train.front_stock.force ~= ForceScope.force() then s.visits[id] = nil; return end
   if train.state == defines.train_state.wait_station and station then
     local unit = station.unit_number
     if visit and visit.stop ~= unit then
@@ -220,21 +227,23 @@ function Rail.on_state(e)
 end
 
 function Rail.on_train_created(e)
-  local s = storage.cell_rail
+  local force_data = ForceScope.data()
+  local s = force_data.cell_rail
   if not s then return end
   if e.old_train_id_1 then s.visits[e.old_train_id_1] = nil end
   if e.old_train_id_2 then s.visits[e.old_train_id_2] = nil end
 end
 
 function Rail.on_tick(tick)
-  local s = storage.cell_rail
+  local force_data = ForceScope.data()
+  local s = force_data.cell_rail
   if not s or tick % 10 ~= 0 or not next(s.visits) then return end
   for id, visit in pairs(s.visits) do
     local train, owner = visit.train, s.stops[visit.stop]
     local front = train.valid and train.front_stock
     local station = owner and Rail.live_stop(owner.stop, owner.surface)
     local origin = front and (visit.ends and visit.ends[front.unit_number] or visit.front == front.unit_number and visit.position)
-    if not origin or not station or front.surface ~= station.surface or train.manual_mode then
+    if not origin or front.force ~= ForceScope.force() or not station or front.surface ~= station.surface or train.manual_mode then
       s.visits[id] = nil
     elseif visit.exit and train.station ~= station and train.speed ~= 0 then
       local x, y = front.position.x - origin.x, front.position.y - origin.y
@@ -247,7 +256,8 @@ function Rail.on_tick(tick)
 end
 
 function Rail.read_history(stops, from_tick)
-  local s, rows, truncated = storage.cell_rail, {}, false
+  local force_data = ForceScope.data()
+  local s, rows, truncated = force_data.cell_rail, {}, false
   if not s then return rows, truncated end
   for unit in pairs(stops) do
     local history = s.history[unit]

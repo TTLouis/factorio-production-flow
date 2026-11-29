@@ -51,12 +51,13 @@ local first_main = player.gui.screen.ssk_main
 local first_clear = action(first_main, "f_clear_history")
 assert(first_clear.enabled, "a first selected root must be clearable before any navigation")
 fresh_focus.sel, fresh_focus.pinned = "item/wood", "item/wood"
+fresh_focus.earlier_focus_materials = { ["item/copper-plate"] = true }
 local bins, preferences = storage.bins, {}
 for _, field in ipairs({ "focus_steps", "renderer", "heights", "lines", "zoom", "live", "show_labels", "hidden", "collapsed", "pos" }) do
   preferences[field] = fresh_focus[field]
 end
 UI.on_click { element = first_clear, player_index = 1 }
-assert(not fresh_focus.focus and not fresh_focus.sel and not fresh_focus.pinned and storage.bins == bins,
+assert(not fresh_focus.earlier_focus_materials and not fresh_focus.focus and not fresh_focus.sel and not fresh_focus.pinned and storage.bins == bins,
   "Clear must remove the first root and its highlights without resetting production data")
 for field, value in pairs(preferences) do assert(fresh_focus[field] == value, "Clear reset chart preference " .. field) end
 assert(not action(first_main, "f_clear_history").enabled and not action(first_main, "f_history").enabled)
@@ -72,6 +73,7 @@ SK.select_focus(fresh_focus, "item/wood")
 SK.select_focus(fresh_focus, "fluid/water")
 SK.select_focus(fresh_focus, "item/wood")
 SK.step_history(fresh_focus, -1)
+fresh_focus.earlier_focus_materials = { ["item/copper-plate"] = true }
 assert(#fresh_focus.focus_hist == 1 and #fresh_focus.focus_forward == 1,
   "same-root picker fixture must begin with both navigation directions populated")
 fresh_focus.sel, fresh_focus.pinned = "fluid/water", "fluid/water"
@@ -79,7 +81,7 @@ UI.refresh(player, false, false, true)
 UI.on_click { element = find(player.gui.screen.ssk_main, function(e) return e.tags.ssk_picker == "open" end), player_index = 1 }
 fresh_dialog = player.gui.screen.ssk_material_picker
 UI.on_click { element = assert(find(fresh_dialog, function(e) return e.tags.ssk_picker == "pick" and e.tags.key == "fluid/water" end)), player_index = 1 }
-assert(fresh_focus.focus == "fluid/water" and #fresh_focus.focus_hist == 0 and #fresh_focus.focus_forward == 0
+assert(fresh_focus.focus == "fluid/water" and not fresh_focus.earlier_focus_materials and #fresh_focus.focus_hist == 0 and #fresh_focus.focus_forward == 0
   and not fresh_focus.sel and not fresh_focus.pinned, "choosing the same Focus root must clear navigation and highlights")
 setmetatable(prototypes, nil)
 
@@ -186,6 +188,18 @@ for _, tab in ipairs({ "balance", "focus" }) do
     fx.focus = "item/iron-plate"
     SK.select_focus(fx, "fluid/water")
     UI.refresh(player, false, false, true)
+    local visit = action(main, "f_trail")
+    local current = visit.parent.ssk_trail_current
+    assert(visit.sprite == "item/iron-plate" and current and current.sprite == "fluid/water",
+      "The trail must end with the selected fluid after the previous material")
+    -- A mod removal can invalidate the selected prototype while earlier visits remain valid.
+    fx.focus = nil
+    UI.refresh(player, false, false, true)
+    visit = action(main, "f_trail")
+    assert(visit and not find(visit.parent, function(e) return e.caption == "→" end),
+      "A lone surviving visit must not point to a missing material")
+    fx.focus = "fluid/water"
+    UI.refresh(player, false, false, true)
     local history = action(main, "f_history")
     history.selected_index = 2
     UI.on_selection { element = history, player_index = 1 }
@@ -200,6 +214,7 @@ for _, tab in ipairs({ "balance", "focus" }) do
     assert(#fx.focus_hist == 0 and #fx.focus_forward == 0 and not fx.focus and not fx.sel and not fx.pinned
       and storage.bins == bins and fx.zoom == zoom and fx.live == live and fx.hidden == hidden and fx.pos == pos,
       "Clear must remove root/navigation/highlights while preserving production data and chart preferences")
+    assert(not find(main, function(e) return e.name == "ssk_trail_current" end), "Clear must remove the endpoint")
     assert(not action(main, "f_clear_history").enabled, "empty history clear must be disabled")
     assert(not action(main, "f_history").enabled and not action(main, "f_back").enabled
       and not action(main, "f_forward").enabled, "cleared history still navigates")
@@ -212,6 +227,11 @@ for _, tab in ipairs({ "balance", "focus" }) do
     assert(#fx.focus_forward == 0, "a new branch must discard the abandoned forward path")
     for i = 1, 30 do SK.select_focus(fx, i % 2 == 0 and "item/wood" or "fluid/water") end
     assert(#fx.focus_hist == 6, "view history must keep only the last six materials")
+    assert(fx.focus_trail_prefix[1] == focus, "The original root must outlive the six recent visits")
+    UI.refresh(player, false, false, true)
+    local endpoint = assert(find(main, function(e) return e.name == "ssk_trail_current" end))
+    assert(find(endpoint.parent, function(e) return e.type == "sprite" and e.sprite == focus end),
+      "The toolbar must show the original root after Back history rolls over")
     UI.on_click { element = find(main, function(e) return e.tags.ssk_picker == "open" end), player_index = 1 }
     dialog = player.gui.screen.ssk_material_picker
     assert(UI.on_closed { element = main, player_index = 1 } and player.opened == main and not dialog.valid

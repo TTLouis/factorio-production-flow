@@ -58,8 +58,11 @@ function Capacity.rates(members, shared, inputs, estimate_fuel)
       if recipe and recipe.energy > 0 then
         local normal = machine.crafting_speed / recipe.energy
         local bonus = Sampler.craft_productivity(machine, name, force_recipe, recipe)
-        local rate = rates[name] or { normal = 0, bonus = 0 }
+        local rate = rates[name] or { normal = 0, bonus = 0, machines = 0, entities = {} }
         rate.normal, rate.bonus = rate.normal + normal, rate.bonus + normal * bonus
+        -- The ratio check sizes machine changes from these counts.
+        rate.machines = rate.machines + 1
+        rate.entities[machine.name] = (rate.entities[machine.name] or 0) + 1
         rates[name] = rate
 
         local burner = index and index[machine.name]

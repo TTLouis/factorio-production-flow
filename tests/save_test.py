@@ -111,7 +111,7 @@ def install_hook(stage, phase):
     shutil.copyfile(ROOT / 'tests/development/diag.lua', target / 'scripts/diag.lua')
     (target / 'scripts/save_test_mode.lua').write_text(f'return "{phase}"\n', encoding='utf-8')
     control = (source / 'control.lua').read_text(encoding='utf-8')
-    needle = '  Sampler.on_tick(e.tick)'
+    needle = '  ForceScope.each(tick_team, e.tick)'
     assert control.count(needle) == 1
     control = 'local SaveTest = require("scripts.save_test")\n' + control.replace(
         needle, needle + '\n  SaveTest.tick(UI, Sampler)')

@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Model = require("scripts.model")
 
 local PortSuggestions = {}
@@ -15,13 +16,6 @@ local function inside(area, pos)
   return pos.x >= x1 and pos.x <= x2 and pos.y >= y1 and pos.y <= y2
 end
 
-local function has_outside(list, area)
-  for _, neighbour in ipairs(list or {}) do
-    if neighbour and neighbour.valid and not inside(area, neighbour.position) then return true end
-  end
-  return false
-end
-
 -- Unit vector for cardinal pump directions (Factorio 2.0/2.1 defines.direction uses 16 steps).
 local function direction_vector(dir)
   local d = defines and defines.direction
@@ -33,41 +27,130 @@ local function direction_vector(dir)
   return 0, 0
 end
 
+local function has_outside(list, area)
+  for _, position in ipairs(list) do
+    if not inside(area, position) then return true end
+  end
+  return false
+end
+
+-- Applying several proposals scans overlapping areas in one tick. Each belt,
+-- pipe or chest is read once per tick; the cache holds only that tick's game
+-- state, so every peer builds the same one.
+local cache_tick, cache = nil, {}
+local function cached(entity, read)
+  local tick = game and game.tick
+  local unit = entity.unit_number
+  if not (tick and unit) then return read(entity) end
+  if tick ~= cache_tick then cache_tick, cache = tick, {} end
+  local facts = cache[unit]
+  if not facts then
+    facts = read(entity)
+    cache[unit] = facts
+  end
+  return facts
+end
+
+local function positions(list)
+  local out = {}
+  for _, neighbour in ipairs(list or {}) do
+    if neighbour and neighbour.valid then out[#out + 1] = neighbour.position end
+  end
+  return out
+end
+
+local function belt_facts(entity)
+  local bn = entity.belt_neighbours
+  local facts = { inputs = positions(bn and bn.inputs), outputs = positions(bn and bn.outputs) }
+  if entity.type == "underground-belt" then
+    local pair = entity.underground_belt_neighbour
+    if pair and pair.valid then facts.pair, facts.pair_type = pair.position, entity.belt_to_ground_type end
+  end
+  return facts
+end
+
+local function belt_contents(entity)
+  local items = {}
+  local max_lines = entity.get_max_transport_line_index and entity.get_max_transport_line_index() or 0
+  for i = 1, max_lines do
+    local line = entity.get_transport_line(i)
+    if line and line.valid then
+      for _, stack in ipairs(line.get_contents() or {}) do
+        if (stack.count or 0) > 0 then items["item/" .. stack.name] = true end
+      end
+    end
+  end
+  return items
+end
+
+local function chest_facts(entity)
+  local facts = { requests = {}, provides = {} }
+  local mode = entity.prototype and entity.prototype.logistic_mode
+  if mode == "requester" or mode == "buffer" then
+    local sections = entity.get_logistic_sections and entity.get_logistic_sections()
+    if sections and sections.valid then
+      for _, section in ipairs(sections.sections or {}) do
+        if section.valid and section.active then
+          for _, filter in ipairs(section.filters or {}) do
+            local val = filter.value
+            if val and val.name and (val.type == nil or val.type == "item") and (filter.min or 0) > 0 then
+              facts.requests["item/" .. val.name] = true
+            end
+          end
+        end
+      end
+    end
+  elseif mode == "active-provider" or mode == "passive-provider" then
+    local inv = entity.get_inventory and entity.get_inventory(defines.inventory.chest)
+    if inv then
+      for _, stack in ipairs(inv.get_contents() or {}) do
+        if (stack.count or 0) > 0 then facts.provides["item/" .. stack.name] = true end
+      end
+    end
+  end
+  return facts
+end
+
+local function pipe_facts(entity)
+  local facts = { neighbours = {}, contents = {}, position = entity.position, type = entity.type }
+  for _, group in ipairs(entity.fluidbox_neighbours or {}) do
+    for _, neighbour in ipairs(group or {}) do
+      if neighbour and neighbour.valid then facts.neighbours[#facts.neighbours + 1] = neighbour.position end
+    end
+  end
+  if #facts.neighbours > 0 then
+    for fluid, amount in pairs(entity.get_fluid_contents and entity.get_fluid_contents() or {}) do
+      if amount > 0 then facts.contents["fluid/" .. fluid] = true end
+    end
+    if entity.type == "pump" then facts.dx, facts.dy = direction_vector(entity.direction) end
+  end
+  return facts
+end
+
 local function scan_boundary(surface, area, relevant, net)
   local boundary_in, boundary_out, pipe_boundary = {}, {}, {}
   if not (surface and area and surface.find_entities_filtered and next(relevant)) then
     return boundary_in, boundary_out, pipe_boundary
   end
-  local force = game and game.forces and game.forces.player
+  local force = game and game.forces and ForceScope.force()
   if not force then return boundary_in, boundary_out, pipe_boundary end
 
   -- 1. Transport belts, undergrounds, splitters and loaders crossing the selection border.
   for _, entity in ipairs(surface.find_entities_filtered { area = area, type = BELT_TYPES, force = force }) do
     if entity.valid then
-      local bn = entity.belt_neighbours
-      local from_outside = bn and has_outside(bn.inputs, area) or false
-      local to_outside = bn and has_outside(bn.outputs, area) or false
-      if entity.type == "underground-belt" then
-        local pair = entity.underground_belt_neighbour
-        if pair and pair.valid and not inside(area, pair.position) then
-          if entity.belt_to_ground_type == "output" then from_outside = true
-          elseif entity.belt_to_ground_type == "input" then to_outside = true end
-        end
+      local facts = cached(entity, belt_facts)
+      local from_outside = has_outside(facts.inputs, area)
+      local to_outside = has_outside(facts.outputs, area)
+      if facts.pair and not inside(area, facts.pair) then
+        if facts.pair_type == "output" then from_outside = true
+        elseif facts.pair_type == "input" then to_outside = true end
       end
       if from_outside or to_outside then
-        local max_lines = entity.get_max_transport_line_index and entity.get_max_transport_line_index() or 0
-        for i = 1, max_lines do
-          local line = entity.get_transport_line(i)
-          if line and line.valid then
-            for _, stack in ipairs(line.get_contents() or {}) do
-              if (stack.count or 0) > 0 then
-                local key = "item/" .. stack.name
-                if relevant[key] then
-                  if from_outside then boundary_in[key] = true end
-                  if to_outside then boundary_out[key] = true end
-                end
-              end
-            end
+        facts.items = facts.items or belt_contents(entity)
+        for key in pairs(facts.items) do
+          if relevant[key] then
+            if from_outside then boundary_in[key] = true end
+            if to_outside then boundary_out[key] = true end
           end
         end
       end
@@ -77,64 +160,31 @@ local function scan_boundary(surface, area, relevant, net)
   -- 2. Logistic containers inside the selection (requester/buffer -> input, provider -> output).
   for _, entity in ipairs(surface.find_entities_filtered { area = area, type = "logistic-container", force = force }) do
     if entity.valid then
-      local mode = entity.prototype and entity.prototype.logistic_mode
-      if mode == "requester" or mode == "buffer" then
-        local sections = entity.get_logistic_sections and entity.get_logistic_sections()
-        if sections and sections.valid then
-          for _, section in ipairs(sections.sections or {}) do
-            if section.valid and section.active then
-              for _, filter in ipairs(section.filters or {}) do
-                local val = filter.value
-                if val and val.name and (val.type == nil or val.type == "item") and (filter.min or 0) > 0 then
-                  local key = "item/" .. val.name
-                  if relevant[key] then boundary_in[key] = true end
-                end
-              end
-            end
-          end
-        end
-      elseif mode == "active-provider" or mode == "passive-provider" then
-        local inv = entity.get_inventory and entity.get_inventory(defines.inventory.chest)
-        if inv then
-          for _, stack in ipairs(inv.get_contents() or {}) do
-            if (stack.count or 0) > 0 then
-              local key = "item/" .. stack.name
-              if relevant[key] then boundary_out[key] = true end
-            end
-          end
-        end
-      end
+      local facts = cached(entity, chest_facts)
+      for key in pairs(facts.requests) do if relevant[key] then boundary_in[key] = true end end
+      for key in pairs(facts.provides) do if relevant[key] then boundary_out[key] = true end end
     end
   end
 
   -- 3. Pipes, underground pipes and pumps crossing the selection border.
   for _, entity in ipairs(surface.find_entities_filtered { area = area, type = FLUID_TYPES, force = force }) do
     if entity.valid then
-      local fbn = entity.fluidbox_neighbours
-      if fbn then
-        local outside_conns = {}
-        for _, group in ipairs(fbn) do
-          for _, neighbour in ipairs(group or {}) do
-            if neighbour and neighbour.valid and not inside(area, neighbour.position) then
-              outside_conns[#outside_conns + 1] = neighbour
-            end
-          end
-        end
-        if #outside_conns > 0 then
-          local contents = entity.get_fluid_contents and entity.get_fluid_contents() or {}
-          for fluid, amount in pairs(contents) do
-            local key = "fluid/" .. fluid
-            if amount > 0 and relevant[key] then
-              if entity.type == "pump" then
-                local dx, dy = direction_vector(entity.direction)
-                for _, conn in ipairs(outside_conns) do
-                  local dot = (conn.position.x - entity.position.x) * dx + (conn.position.y - entity.position.y) * dy
-                  if dot > 0 then boundary_out[key] = true
-                  elseif dot < 0 then boundary_in[key] = true end
-                end
-              else
-                pipe_boundary[key] = true
+      local facts = cached(entity, pipe_facts)
+      local outside = {}
+      for _, position in ipairs(facts.neighbours) do
+        if not inside(area, position) then outside[#outside + 1] = position end
+      end
+      if #outside > 0 then
+        for key in pairs(facts.contents) do
+          if relevant[key] then
+            if facts.type == "pump" then
+              for _, position in ipairs(outside) do
+                local dot = (position.x - facts.position.x) * facts.dx + (position.y - facts.position.y) * facts.dy
+                if dot > 0 then boundary_out[key] = true
+                elseif dot < 0 then boundary_in[key] = true end
               end
+            else
+              pipe_boundary[key] = true
             end
           end
         end

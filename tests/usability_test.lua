@@ -39,6 +39,25 @@ UI.on_click({element=help,player_index=1});h=player.gui.screen.ssk_help
 local close=find(h,function(e)return e.tags.ssk_ui=="help_close" end)
 UI.on_click({element=close,player_index=1})
 assert(not player.gui.screen.ssk_help and player.opened==root,"closing help must return to the chart")
+-- Help must follow the same provider precedence as the Transfers screen.
+local help_ui = TREQ("scripts.help_ui")
+local space_age, exploration = TREQ("scripts.transfers"), TREQ("scripts.se_rockets")
+local old_age, old_exploration = space_age.available, exploration.available
+for _, case in ipairs({
+  {true, false, "help-flow"}, {false, true, "se-logistics"}, {true, true, "help-flow"}, {false, false, "help-transfers"},
+}) do
+  space_age.available = function() return case[1] end
+  exploration.available = function() return case[2] end
+  local tabs = help_ui.open(player, "transfers").ssk_help_inner.ssk_help_tabs
+  local section = tabs["ssk_help_topic_" .. tabs.selected_tab_index].children[1]
+  assert(section.children[1].caption[1] == "production-flow." .. case[3], "Transfers Help must match the active provider")
+  for _, label in ipairs(section.children) do
+    if case[1] then assert(label.caption[1] ~= "production-flow.se-help") end
+    if not case[1] then assert(label.caption[1] ~= "production-flow.help-history") end
+  end
+  help_ui.close(player)
+end
+space_age.available, exploration.available = old_age, old_exploration
 local fx=SK.balance_state(us);local focus=fx.focus
 local list=root.ssk_inner.ssk_tabs.content_balance.ssk_balance_split.ssk_balance_table.ssk_bal_root
 local update=find(root,function(e)return e.tags.ssk_ui=="bal_update" end)

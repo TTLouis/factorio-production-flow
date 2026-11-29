@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
 local Loc = require("scripts.locale")
 local Selection = require("shared.cell_selection")
@@ -5,7 +6,7 @@ local Selection = require("shared.cell_selection")
 local T = { interface = "production-flow-cell-tips" }
 local CIRCUIT, CABLE = "electronic-circuit", "copper-cable"
 local SCIENCE, BELT, INSERTER, GEAR = "logistic-science-pack", "transport-belt", "inserter", "iron-gear-wheel"
-local VIEWPORT = { width = 872, height = 440, mode = "capacity", chart_fit = true }
+local VIEWPORT = { width = 872, height = 440, mode = "capacity", chart_fit = true, tutorial_preview = true }
 local EDITOR_WIDTH = 480
 local DOCK = { 8, 8 }
 local CIRCUIT_CELL = { first = { -7.25, -6.25 }, last = { 1.75, 5.5 }, name = CIRCUIT }
@@ -164,8 +165,9 @@ local function seed_draft(player, cell)
 end
 
 local function seed_parent(player)
+  local force_data = ForceScope.data()
   seed_draft(player, SCIENCE_CELL)
-  local cells = storage.production_cells
+  local cells = force_data.production_cells
   -- Give the example parent the boundaries of the whole science line.
   cells.drafts[player.index].ports = {
     inputs = { ["item/copper-plate"] = true, ["item/iron-plate"] = true },

@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Shipment-manifest membership with Balance's native table and History inspector.
 local Loc=require("scripts.locale")
 local Balance=require("scripts.balance")
@@ -170,7 +171,7 @@ function I.fill(parent,player,surface,period,state,width,height,data,endpoints)
     local translated=state.items_names and state.items_names[name] or name:gsub("%-"," ")
     if query=="" or translated:lower():find(query,1,true) or name:lower():find(query,1,true) then visible[#visible+1]=name end
   end
-  local trusted=player.force==game.forces.player and (not state.quality or state.quality=="all")
+  local trusted=ForceScope.view(player)==ForceScope.force() and (not state.quality or state.quality=="all")
   local rows,seconds,stock,known={},0,{},false
   if trusted then rows,seconds,stock,known=Balance.rows(surface.index,period) end
   local by_key={};for _,r in ipairs(rows) do by_key[r.key]=r end

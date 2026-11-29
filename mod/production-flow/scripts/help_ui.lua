@@ -1,3 +1,5 @@
+local Transfers = require("scripts.transfers")
+local SERockets = require("scripts.se_rockets")
 local Loc = require("scripts.locale")
 -- Stable, player-local help; sampling and automatic refresh do not rebuild it.
 local H={}
@@ -5,6 +7,7 @@ local NAME="ssk_help"
 local topics={
   {name=Loc("help-start-here"),sections={
     {Loc("help-open-and-inspect"), Loc("help-open-production-flow-with-its-flow-chart")},
+    {Loc("help-observer-question"), Loc("help-observer-access"), Loc("help-observer-choose")},
     {Loc("help-periods-and-updates"), Loc("help-choose-1m-10m-1h-10h-50h-250h")},
     {Loc("help-material-selection-and-navigation"), Loc("help-in-balance-and-focus-click-the-material")},
     {Loc("help-a-stable-item-list"), Loc("help-rows-stay-in-place-while-values-change")},
@@ -32,16 +35,16 @@ local topics={
     {Loc("help-scope"), Loc("help-balance-focus-and-full-sankey-each-cover")},
   }},
   {id="cells",name=Loc("cells-tab"),sections={
-    {Loc("help-cells-create"), Loc("help-cells-create-text"), Loc("cells-first-drag-tip"),
-      Loc("help-cells-create-rail"), Loc("help-cells-edit-text")},
+    {Loc("help-cells-create"), Loc("help-cells-create-text"), Loc("cells-tips-link"), Loc("cells-first-drag-tip"),
+      Loc("help-cells-split-text"), Loc("help-cells-create-rail"), Loc("help-cells-edit-text")},
     {Loc("help-cells-what"), Loc("help-cells-what-text")},
     {Loc("help-cells-boundary"), Loc("help-cells-boundary-text")},
     {Loc("help-cells-rates"), Loc("help-cells-rates-text")},
+    {Loc("help-cells-ratio"), Loc("help-cells-ratio-text"), id="ratio"},
     {Loc("help-cells-replacements"), Loc("help-cells-replacements-text")},
     {Loc("help-cells-scope"), Loc("help-cells-scope-text")},
   }},
-  {name=Loc("help-transfers"),sections={
-    {Loc("se-logistics"), Loc("se-help")},
+  {id="transfers",name=Loc("help-transfers"),sections={
     {Loc("help-flow"), Loc("help-select-a-space-platform-to-see-where")},
     {Loc("help-history"), Loc("help-the-upper-lane-shows-pods-delivered-to")},
     {Loc("help-recording-limits"), Loc("help-transfers-retains-observed-deliveries-for-up-to")},
@@ -51,7 +54,7 @@ function H.close(player)
   local f=player.gui.screen[NAME]
   if f then f.destroy() end
 end
-function H.open(player, topic_id)
+function H.open(player, topic_id, section_id)
   H.close(player)
   local res,scale=player.display_resolution,player.display_scale
   local W=math.min(900,math.floor(res.width/scale)-60)
@@ -78,7 +81,18 @@ function H.open(player, topic_id)
     scroll.style.width=W-36;scroll.style.height=height-110
     local body=scroll.add{type="flow",direction="vertical"}
     body.style.vertical_spacing=10
-    for _,section in ipairs(topic.sections) do
+    local sections = topic.sections
+    if topic.id == "transfers" and not Transfers.available() then
+      sections = SERockets.available() and {{Loc("se-logistics"), Loc("se-help")}}
+        or {{Loc("help-transfers"), Loc("transfers-providers")}}
+    elseif topic.id == topic_id and section_id then
+      sections = {}
+      for _, section in ipairs(topic.sections) do
+        if section.id == section_id then table.insert(sections, 1, section)
+        else sections[#sections + 1] = section end
+      end
+    end
+    for _,section in ipairs(sections) do
       body.add{type="label",caption=section[1],style="caption_label"}
       for paragraph=2,#section do
         local text=body.add{type="label",caption=section[paragraph]}

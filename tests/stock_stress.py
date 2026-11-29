@@ -30,7 +30,7 @@ def install(stage,mode,count=0,baseline=False,opened=False):
     (target/'scripts/stock_stress_config.lua').write_text(
         f'return {{mode="{mode}",count={count},open={str(opened).lower()}}}\n')
     control=(target/'control.lua').read_text()
-    needle='  Sampler.on_tick(e.tick)'
+    needle='  ForceScope.each(tick_team, e.tick)'
     assert control.count(needle)==1
     (target/'control.lua').write_text('local StockTest=require("scripts.stock_stress")\n'+control.replace(
         needle,needle+'\n  StockTest.tick(UI,Sampler)'))

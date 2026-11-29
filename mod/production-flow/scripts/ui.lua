@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Cells = require("scripts.cells")
 local CellsUI = require("scripts.cells_ui")
@@ -119,9 +120,8 @@ end
 function UI.ensure_button(player)
   local flow = mod_gui.get_button_flow(player)
   if flow.ssk_toggle then flow.ssk_toggle.destroy() end
-  local supported=player.force==game.forces.player
-  flow.add { type = "sprite-button", name = "ssk_toggle", sprite = "ssk-icon",enabled=supported,
-             style = mod_gui.button_style, tooltip = supported and Loc("ui-production-flow") or Loc("ui-player-force-only") }
+  flow.add { type = "sprite-button", name = "ssk_toggle", sprite = "ssk-icon", enabled = true,
+             style = mod_gui.button_style, tooltip = Loc("ui-production-flow") }
 end
 
 ---------------------------------------------------------------------------
@@ -156,8 +156,11 @@ end
 
 -- Surfaces with crafting activity or measured chest stock, busiest machines first.
 local function surface_choices(selected, force)
+  local force_data = ForceScope.data()
   local n = {}
-  for _, rec in pairs(storage.machines or {}) do n[rec.s] = (n[rec.s] or 0) + 1 end
+  for _, rec in pairs(force_data.machines or {}) do
+    if rec.e.valid and rec.e.force == force then n[rec.s] = (n[rec.s] or 0) + 1 end
+  end
   for index in pairs(Sampler.stock_surfaces()) do n[index]=n[index] or 0 end
   if SERockets.available() then
     for index in pairs(SERockets.surfaces(force)) do n[index]=n[index] or 0 end
@@ -288,6 +291,9 @@ local function update_header(player,us)
   local periodic = us.tab_id ~= "cells" or rail_view or CellsUI.mode(us.cells or {}) == "measured"
   bar.ssk_period_label.visible = true
   bar.ssk_period_picker.visible = true
+  bar.ssk_period_picker.enabled = periodic
+  bar.ssk_period_picker.tooltip = Loc(periodic and "ui-how-far-back-rates-and-transfers-are" or "cells-capacity-no-period")
+  bar.ssk_period_label.tooltip = bar.ssk_period_picker.tooltip
   bar.ssk_surface_label.visible = scoped
   bar.ssk_surface_picker.visible = scoped
   local label=bar.ssk_history
@@ -312,6 +318,9 @@ end
 
 -- full = rebuild the Sankey tab from scratch (otherwise its scroll position is kept)
 function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
+  if ForceScope.view(player) ~= ForceScope.force() then
+    return ForceScope.run(ForceScope.view(player), UI.refresh, player, only_auto, full, keep_balance_rows, refresh_graph)
+  end
   local us = ustate(player.index)
   local id = us.tab_id
   if id ~= "sankey" then clear_scroll_thumbs(player) end
@@ -390,14 +399,14 @@ function UI.sanitize_saved_states()
   end
 end
 
-function UI.on_player_removed(index)
+local function clear_view(index)
   MachineStatus.on_player_removed(index)
   if storage.chart_wheel_zoom then storage.chart_wheel_zoom[index] = nil end
   CellOutlines.clear(index)
   HistoryUI.clear_hover(index)
   SK.clear_hover(index)
   if storage.canvas and storage.canvas[index] then Canvas.clear(index) end
-  for _,field in ipairs({"ui","pgroups","canvas","material_picker"}) do
+  for _,field in ipairs({"ui","canvas","material_picker"}) do
     if storage[field] then storage[field][index]=nil end
   end
   if storage.sk_render then
@@ -406,10 +415,15 @@ function UI.on_player_removed(index)
   end
 end
 
+function UI.on_player_removed(index)
+  clear_view(index)
+  if storage.pgroups then storage.pgroups[index] = nil end
+end
+
 function UI.open(player, size)
+  if ForceScope.view(player) ~= ForceScope.force() then return ForceScope.run(ForceScope.view(player), UI.open, player, size) end
   Cells.cancel(player)
   UI.close(player)
-  if player.force~=game.forces.player then player.print(Loc("ui-player-force-only"));return end
   local res, sc = player.display_resolution, player.display_scale
   local W, H = UI.dimensions(res, sc)
   local compact_window = player.mod_settings["ssk-allow-small-window"]
@@ -422,6 +436,7 @@ function UI.open(player, size)
   end
 
   local us = ustate(player.index)
+  us.spectator_access = ForceScope.spectator(player)
   close_chart_settings(us)
   local f = player.gui.screen.add { type = "frame", name = WIN, direction = "vertical" }
   f.style.width, f.style.height = W, H
@@ -435,16 +450,24 @@ function UI.open(player, size)
   drag.style.horizontally_stretchable = true
   drag.style.height = 24
   local function action_button(sprite, tooltip, tag)
-    tb.add { type = "sprite-button", style = "frame_action_button", sprite = sprite,
+    tb.add { type = "sprite-button", style = "frame_action_button", enabled = tag ~= "cells" or not ForceScope.spectator(player), sprite = sprite,
       tooltip = tooltip, tags = { ssk_ui = tag } }
   end
   tb.style.vertical_align = "center"
   -- Vanilla title bars (frame_header_flow) space their controls 8 px apart.
   tb.style.horizontal_spacing = 8
+  if ForceScope.spectator(player) then
+    local names, selected = ForceScope.choices(), 1
+    for i, name in ipairs(names) do if name == ForceScope.force().name then selected = i end end
+    tb.add { type = "label", caption = Loc("ui-observed-force") }
+    local picker = tb.add { type = "drop-down", name = "ssk_force_picker", items = names,
+      selected_index = selected, tags = { ssk_ui = "observed_force" }, tooltip = Loc("ui-observed-force-help") }
+    picker.style.width = math.min(150, math.floor(W * 0.13))
+  end
   tb.add { type = "label", name = "ssk_surface_label", caption = Loc("ui-surface") }
   local sitems, ssel = { Loc("ui-where-i-am", Su.rich(player.surface)) }, 1
   us.surface_names = {}
-  for i, x in ipairs(surface_choices(us.surface,player.force)) do
+  for i, x in ipairs(surface_choices(us.surface,ForceScope.view(player))) do
     sitems[#sitems + 1] = x.label
     us.surface_names[i + 1] = x.name
     if us.surface == x.name then ssel = i + 1 end
@@ -499,7 +522,7 @@ end
 
 function UI.dimensions(res, scale)
   local width, height = math.floor(res.width / scale) - 40, math.floor(res.height / scale) - 64
-  local W = math.min(1840, width, math.floor(height * 16 / 9))
+  local W = math.min(SK.MAX_WINDOW_WIDTH, width, math.floor(height * 16 / 9))
   return W, math.min(height, math.ceil(W * 9 / 16))
 end
 
@@ -671,17 +694,23 @@ end
 -- Opens the Cells tab on a saved cell, switching the header's surface to the
 -- cell's surface the way choosing it from the surface picker would.
 function UI.show_cell(player, id, size)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local record = cells and cells.records[id]
   local surface = record and game.surfaces[record.surface_index]
-  if not surface or player.force ~= game.forces.player then return end
+  if not surface or ForceScope.view(player) ~= ForceScope.force() then return end
   local us = ustate(player.index)
   if sidx_for(player, us) ~= surface.index then
     us.surface = surface ~= player.surface and surface.name or nil
   end
   us.tab_id = "cells"
   us.cells = us.cells or {}
-  us.cells.selected, us.cells.chart = id, { chart_fit = size and size.chart_fit, keep_cell_labels = size and size.chart_fit }
+  CellsUI.navigate(us.cells, id)
+  us.cells.tutorial_preview = size and size.tutorial_preview
+  if size then
+    us.cells.view = "flow"
+    us.cells.chart.chart_fit, us.cells.chart.keep_cell_labels = size.chart_fit, size.chart_fit
+  end
   if size and size.mode then us.cells.mode = size.mode end
   Cells.close(player)
   UI.open(player, size)
@@ -689,7 +718,8 @@ end
 
 -- Closes the window and opens remote view where the Map tab is looking.
 local function jump_to_map(player, state)
-  if player.force ~= game.forces.player then return end
+  local force_data = ForceScope.data()
+  if player.force ~= ForceScope.force() then return end
   local view = CellsUI.jump_target(player, state)
   if not view then return end
   -- The map's outlines stay visible in remote view until the player leaves it.
@@ -699,7 +729,7 @@ local function jump_to_map(player, state)
     surface = view.surface, position = { view.x, view.y } })
   if ok then return end
   CellOutlines.clear(player.index, "map")
-  local record = state.selected and storage.production_cells.records[state.selected]
+  local record = state.selected and force_data.production_cells.records[state.selected]
   local best_unit, best_entity
   for unit, entity in pairs(record and record.members or {}) do
     if entity.valid and (not best_unit or unit < best_unit) then best_unit, best_entity = unit, entity end
@@ -792,6 +822,8 @@ function UI.on_click(e)
     return true
   end
   local a = el.tags and el.tags.ssk_ui
+  if ForceScope.spectator(player) and (a == "cells" or a == "cell_new" or a == "cell_edit"
+    or a == "cell_subdivide" or a == "cell_delete") then return true end
   if not a then return false end
   if a == "close" then UI.close(player)
   elseif a == "rate_card" then RateCard.toggle(player, us, chart.focus)
@@ -814,8 +846,13 @@ function UI.on_click(e)
     local state = us.cells
     state.path = state.path or {}
     state.path[#state.path + 1] = el.tags.cell_id
-    state.scope, state.selected, state.chart = el.tags.cell_id, nil, {}
+    -- Entering a cell shows it whole; its row stays under the returns.
+    state.scope, state.selected, state.chart = el.tags.cell_id, el.tags.cell_id, {}
     state.rail = { axis = state.rail and state.rail.axis }
+    UI.refresh(player)
+  elseif (a == "cell_open" or a == "cell_trail") and us.tab_id == "cells" then
+    -- A cell's name in the chart, or a cell in the heading's trail.
+    CellsUI.navigate(us.cells, el.tags.cell_id ~= 0 and el.tags.cell_id or nil)
     UI.refresh(player)
   elseif a == "cell_subdivide" and us.tab_id == "cells" and us.cells.selected then
     local id = us.cells.selected
@@ -844,9 +881,9 @@ function UI.on_click(e)
     UI.refresh(player)
   elseif a == "cell_delete" and us.tab_id == "cells" and us.cells.selected then
     Cells.prompt_delete(player, us.cells.selected, true, UI.close)
-  elseif a == "help" or (a == "cell_create_help" and us.tab_id == "cells") then
+  elseif a == "help" or a == "transfer_help" or (a == "cell_create_help" and us.tab_id == "cells") then
     close_inspectors(player)
-    Help.open(player, a == "cell_create_help" and "cells" or nil)
+    Help.open(player, a == "cell_create_help" and "cells" or us.tab_id == "transfers" and "transfers" or nil, el.tags.section)
   elseif a == "help_close" then Help.close(player);player.opened=player.gui.screen[WIN]
   elseif a == "watch" or a == "machine_status" then
     local material = chart.focus
@@ -914,17 +951,76 @@ function UI.on_click(e)
   return true
 end
 
+function UI.change_observed_force(player, force)
+  local open = UI.is_open(player)
+  local old = ustate(player.index)
+  local tab, period, surface = old.tab_id, old.period, old.surface
+  UI.close(player)
+  RateCard.close_scoped(player)
+  clear_view(player.index)
+  local us = ustate(player.index)
+  us.observed_force, us.tab_id, us.period = force, tab, period
+  us.spectator_access = ForceScope.spectator(player)
+  if surface then
+    for _, choice in ipairs(ForceScope.run(force or player.force, surface_choices, nil, force or player.force)) do
+      if choice.name == surface then us.surface = surface; break end
+    end
+  end
+  if open then UI.open(player) end
+end
+
+function UI.sync_spectator_access(player)
+  local us = storage.ui and storage.ui[player.index]
+  local allowed = ForceScope.spectator(player)
+  if allowed == (us and us.spectator_access == true or false) then return false end
+  ForceScope.run(player.force, Cells.cancel, player)
+  UI.change_observed_force(player, allowed and game.forces.player or nil)
+  return true
+end
+
+-- Rebuild an open spectator header when the set of tracked teams changes.
+function UI.on_teams_changed(destination)
+  for _, player in pairs(game.players) do
+    if not UI.sync_spectator_access(player) and ForceScope.spectator(player) then
+      local us = storage.ui and storage.ui[player.index]
+      if us and us.observed_force and not ForceScope.selectable(us.observed_force) then
+        UI.change_observed_force(player, ForceScope.selectable(destination) and destination or game.forces.player)
+      elseif UI.is_open(player) then
+        UI.open(player)
+      end
+    end
+  end
+end
+
 function UI.on_selection(e)
   local el = e.element
   if not el or el.valid == false then return false end
   local tags = el.tags
   if not tags or next(tags) == nil then return false end
+  if tags.ssk_ui == "observed_force" then
+    local player = game.get_player(e.player_index)
+    if not ForceScope.spectator(player) then return true end
+    local name = el.items[el.selected_index]
+    local force = name and game.forces[name]
+    if not ForceScope.selectable(force) then
+      UI.open(player)
+      return true
+    end
+    if force ~= ForceScope.view(player) then
+      UI.change_observed_force(player, force)
+    end
+    return true
+  end
   if tags.ssk_cell_list_surface then
     Cells.on_list_surface(game.get_player(e.player_index), el)
     return true
   end
   if tags.ssk_rail_role then
     Cells.on_rail_role(game.get_player(e.player_index), el)
+    return true
+  end
+  if tags.ssk_cell_split_mode then
+    Cells.on_split_mode(game.get_player(e.player_index), el)
     return true
   end
   local handled, key, target = MaterialPicker.selection(e)
@@ -941,7 +1037,8 @@ function UI.on_selection(e)
         local previous = chart.focus
         if target == "focus" then
           chart.focus, chart.sel, chart.pinned = key, nil, nil
-          chart.focus_hist, chart.focus_forward = {}, {}
+          chart.focus_hist, chart.focus_forward, chart.earlier_focus_materials = {}, {}, nil
+          chart.focus_trail_prefix = nil
         else
           SK.select_focus(chart, key)
         end
@@ -1290,10 +1387,9 @@ end
 
 function UI.on_force_changed(player)
   UI.ensure_button(player)
-  if player.force~=game.forces.player then
-    UI.close(player)
-    RateCard.close_scoped(player)
-  elseif UI.is_open(player) then UI.open(player) end
+  UI.close(player)
+  RateCard.close_scoped(player)
+  clear_view(player.index)
 end
 
 function UI.on_chart_surface_deleted(index)

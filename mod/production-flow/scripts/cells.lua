@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Selection = require("shared.cell_selection")
 local Outlines = require("scripts.cell_outlines")
@@ -10,20 +11,33 @@ local Rail = require("scripts.cell_rail")
 local RailSuggestions = require("scripts.cell_rail_suggestions")
 local BufferSuggestions = require("scripts.cell_rail_buffer_suggestions")
 local PortSuggestions = require("scripts.cell_port_suggestions")
+local Split = require("scripts.cell_split")
 
 local Cells = { NAME = "ssk_cells", DELETE_NAME = "ssk_cell_delete" }
 local selection_modes = { select = true, add = true, remove = true }
+-- Clicks that change a proposed subdivision. Machine drags and picked
+-- materials are marked where they are applied.
+local edit_tags = { port = true, port_suggestion = true, forget = true, unlink_stop = true, clear_buffers = true }
+
+-- A proposed subdivision counts as edited once the player changes it or its name.
+local function split_edited(session)
+  for _, child in ipairs(session.staged) do
+    if not child.proposed or child.touched or child.name ~= child.suggested_name then return true end
+  end
+  return false
+end
 local supported = {}
 for _, kind in ipairs(Selection.types) do supported[kind] = true end
 
 local function state()
-  storage.production_cells = storage.production_cells or { next_id = 1, records = {}, drafts = {} }
-  return storage.production_cells
+  local force_data = ForceScope.data()
+  force_data.production_cells = force_data.production_cells or { next_id = 1, records = {}, drafts = {} }
+  return force_data.production_cells
 end
 
 local function eligible(entity, surface_index)
   return entity.valid and supported[entity.type] and entity.unit_number
-    and (entity.surface_index or entity.surface.index) == surface_index and entity.force == game.forces.player
+    and (entity.surface_index or entity.surface.index) == surface_index and entity.force == ForceScope.force()
 end
 
 local function live_members(entities, surface_index)
@@ -148,6 +162,24 @@ function Cells.reindex()
   Rail.reindex(cells.records)
 end
 
+-- Destination ids can already exist, including the same parent and child ids.
+function Cells.import_records(source)
+  if not source or not next(source.records) then return end
+  local cells, ids, remap = state(), {}, {}
+  for id in pairs(source.records) do ids[#ids + 1] = id end
+  table.sort(ids)
+  for _, id in ipairs(ids) do
+    remap[id] = cells.next_id
+    cells.next_id = cells.next_id + 1
+  end
+  for _, id in ipairs(ids) do
+    local record = source.records[id]
+    record.id, record.parent_id, record.since = remap[id], remap[record.parent_id], game.tick
+    cells.records[record.id] = record
+  end
+  Cells.reindex()
+end
+
 -- Validate inclusive membership, including vacant replacement slots.
 function Cells.valid_hierarchy(records, record)
   local parent = record.parent_id and records[record.parent_id]
@@ -181,7 +213,8 @@ end
 -- Called for every built or revived crafting machine. Re-attaches it to each cell
 -- whose member at the same position is gone. Valid members are never replaced.
 function Cells.on_built(entity)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   if not (cells and next(cells.records) and entity and entity.valid and supported[entity.type]) then return end
   if not cells.slots then Cells.reindex() end
   local surface_index = entity.surface_index or entity.surface.index
@@ -240,7 +273,8 @@ end
 local CLONE_GRACE_TICKS = 600
 
 function Cells.on_cloned(source, destination)
-  local units = storage.cell_units
+  local force_data = ForceScope.data()
+  local units = force_data.cell_units
   local ids = units and source and source.valid and source.unit_number and units[source.unit_number]
   if not (ids and destination and destination.valid and destination.unit_number) then return end
   local cells = state()
@@ -272,7 +306,8 @@ end
 
 ---@param final boolean? Decide now (the source surface is being deleted).
 function Cells.resolve_clones(final)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local pending = cells and cells.clones
   if not pending then return end
   local changed = false
@@ -501,6 +536,23 @@ local function copy_ports(ports)
   return out
 end
 
+-- Default boundary from the recipes and the belts, pipes and chests crossing
+-- the drag area. Burner fuel made inside the cell is not an output.
+local function initial_ports(draft, net, produced, consumed, rates, fuels)
+  local ports = copy_ports(PortSuggestions.suggest(net, produced, consumed, rates, fuels,
+    game.surfaces[draft.surface_index], draft.selection_area))
+  for fuel in pairs(fuels) do ports.outputs[fuel] = nil end
+  return ports
+end
+
+-- Proposed subdivisions get their ports when first opened or applied, so an
+-- Shift-drag does not scan the boundary of every proposal at once.
+local function ensure_ports(draft, members)
+  if draft.ports then return end
+  local net, produced, rates, fuels, consumed = boundary_flows(members, {})
+  draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels)
+end
+
 local function port_prototype(key)
   local kind, name = key:match("^(%a+)/(.+)$")
   return kind == "item" and prototypes.item[name] or kind == "fluid" and prototypes.fluid[name] or nil
@@ -547,12 +599,13 @@ function Cells.display_item(record, members)
 end
 
 function Cells.close(player)
+  local force_data = ForceScope.data()
   local picker = player.gui.screen.ssk_material_picker
   if picker and (picker.tags.target or ""):sub(1, 4) == "cell" then Picker.close(player) end
   local window = player.gui.screen[Cells.NAME]
   if window then
     -- The window reopens where the player left it while they edit.
-    local cells = storage.production_cells
+    local cells = force_data.production_cells
     if cells then
       cells.places = cells.places or {}
       cells.places[player.index] = { x = window.location.x, y = window.location.y }
@@ -562,7 +615,8 @@ function Cells.close(player)
 end
 
 local function clear_confirmation(player)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   if cells and cells.deletions then cells.deletions[player.index] = nil end
   local confirmation = player.gui.screen[Cells.DELETE_NAME]
   if confirmation then confirmation.destroy() end
@@ -575,9 +629,10 @@ local function holding_tool(player)
 end
 
 local function sync_cursor_outlines(player)
+  local force_data = ForceScope.data()
   if not player then return end
-  local cells = storage.production_cells
-  if player.force == game.forces.player and holding_tool(player) and cells and next(cells.records) then
+  local cells = force_data.production_cells
+  if ForceScope.can_edit_cells(player) and holding_tool(player) and cells and next(cells.records) then
     local draft = cells.drafts and cells.drafts[player.index]
     Outlines.show_surface(player, cells.records, player.surface.index, draft and draft.id)
   else
@@ -586,8 +641,9 @@ local function sync_cursor_outlines(player)
 end
 
 function Cells.cancel(player)
+  local force_data = ForceScope.data()
   clear_confirmation(player)
-  if storage.production_cells then state().drafts[player.index] = nil end
+  if force_data.production_cells then state().drafts[player.index] = nil end
   Outlines.clear(player.index, "draft")
   Outlines.clear(player.index, "cursor")
   local cursor = player.cursor_stack
@@ -626,7 +682,7 @@ local function rail_editor(panel, draft)
       selected_index = index, tags = { ssk_rail_role = unit } }.style.width = 96
     local count, missing = 0, 0
     for _, entity in pairs(stop.buffers) do
-      if entity.valid and entity.surface.index == draft.surface_index and entity.force == game.forces.player then count = count + 1
+      if entity.valid and entity.surface.index == draft.surface_index and entity.force == ForceScope.force() then count = count + 1
       else missing = missing + 1 end
     end
     action(row, "pick_buffers", "utility/cross_select", Loc("rail-pick-buffers"), nil, unit).enabled = live ~= nil
@@ -645,12 +701,15 @@ function Cells.on_rail_role(player, element)
   local draft = state().drafts[player.index]
   local stop = draft and draft.stops and draft.stops[element.tags.ssk_rail_role]
   local role = Rail.roles[element.selected_index]
-  if player.force == game.forces.player and stop and role then stop.role = role end
+  if ForceScope.can_edit_cells(player) and stop and role then
+    stop.role = role
+    if draft.proposed then draft.touched = true end
+  end
 end
 
 function Cells.open(player, focus_side, focus_key)
   Cells.close(player)
-  if player.force ~= game.forces.player then return end
+  if not ForceScope.can_edit_cells(player) then return end
   local cells = state()
   local draft = cells.drafts[player.index]
   local vacant = draft and draft_vacancies(draft)
@@ -686,28 +745,55 @@ function Cells.open(player, focus_side, focus_key)
     if missing > 0 then action(bar, "forget", "utility/trash", Loc("cells-forget-missing"), "tool_button_red") end
     do
       local session = draft.session
-      local group = panel.add { type = "flow", direction = "vertical" }
+      local group = panel.add { type = "flow", name = "ssk_cell_drafts", direction = "vertical" }
       group.style.padding = 8
       group.style.horizontally_stretchable = true
       group.add { type = "label", caption = Loc("cells-draft-bounds", session and session.active > 0
         and ((session.staged[draft.parent_draft] or session.root).name) or Loc("cells-whole")) }
+      if session and session.split_mode then
+        local row = group.add { type = "flow", name = "split", direction = "horizontal" }
+        row.style.vertical_align = "center"
+        row.add { type = "label", caption = Loc("cells-split-by") }
+        local edited = split_edited(session)
+        local mode_index = 1
+        for i, mode in ipairs(Split.modes) do if mode == session.split_mode then mode_index = i end end
+        local modes = row.add { type = "drop-down", name = "mode", selected_index = mode_index,
+          items = { Loc("cells-split-flow"), Loc("cells-split-layout"), Loc("cells-split-product") },
+          tooltip = edited and Loc("cells-split-locked") or Loc("cells-split-tip"),
+          tags = { ssk_cell_split_mode = true } }
+        modes.enabled = not edited
+        row.add { type = "label", name = "result", style = #session.staged > 0 and "label" or "grey_label",
+          caption = #session.staged > 0 and Loc("cells-split-count", #session.staged) or Loc("cells-split-none") }
+      end
       if session then
-        local nav = group.add { type = "scroll-pane", style = "naked_scroll_pane",
+        local nav = group.add { type = "scroll-pane", name = "nav", style = "naked_scroll_pane",
           horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
         nav.style.horizontally_stretchable = true
-        nav.style.maximal_height = 120
-        nav = nav.add { type = "flow", direction = "vertical" }
+        nav.style.maximal_height = 220
+        nav = nav.add { type = "flow", name = "list", direction = "vertical" }
         nav.style.horizontally_stretchable = true
-        local root_button = nav.add { type = "button", style = "tool_button", caption = session.root.name ~= "" and session.root.name or Loc("cells-whole"), tags = { ssk_cell = "draft_switch", draft_index = 0 } }
+        local root_button = nav.add { type = "button", name = "ssk_cell_draft_0", style = "tool_button", caption = session.root.name ~= "" and Loc("cells-whole-named", session.root.name) or Loc("cells-whole"), tags = { ssk_cell = "draft_switch", draft_index = 0 } }
         root_button.toggled = session.active == 0
         for i, child in ipairs(session.staged) do
-          local button = nav.add { type = "button", style = "tool_button", caption = child.name ~= "" and child.name or Loc("cells-subdivision"), tags = { ssk_cell = "draft_switch", draft_index = i } }
+          local button = nav.add { type = "button", name = "ssk_cell_draft_" .. i, style = "tool_button", caption = child.name ~= "" and child.name or Loc("cells-subdivision"), tags = { ssk_cell = "draft_switch", draft_index = i } }
           button.toggled = session.active == i
+          -- Nested subdivisions are indented under the one that contains them.
+          local depth, parent = 0, child.parent_draft or 0
+          while parent > 0 and parent < i and depth < 8 do
+            depth = depth + 1
+            parent = session.staged[parent].parent_draft or 0
+          end
+          button.style.left_margin = 16 * depth
         end
       end
-      local add = group.add { type = "sprite-button", style = "tool_button", sprite = "utility/add",
+      local actions = group.add { type = "flow", name = "actions", direction = "horizontal" }
+      local add = actions.add { type = "sprite-button", style = "tool_button", sprite = "utility/add",
         tooltip = Loc("cells-add-subdivision"), tags = { ssk_cell = "draft_add" } }
       add.enabled = count > 0
+      if session and session.active > 0 then
+        actions.add { type = "sprite-button", name = "discard", style = "tool_button_red", sprite = "utility/trash",
+          tooltip = Loc("cells-discard-subdivision"), tags = { ssk_cell = "draft_discard" } }
+      end
     end
     local form = panel.add { type = "flow", name = "ssk_cell_form", direction = "horizontal" }
     form.style.padding = 8
@@ -723,10 +809,7 @@ function Cells.open(player, focus_side, focus_key)
     local net, produced, rates, fuels, consumed = boundary_flows(members, draft.ports and draft.ports.inputs or {})
     local candidates = net_ports(net)
     local order = material_order(net, produced, rates, fuels)
-    if not draft.ports then
-      draft.ports = copy_ports(PortSuggestions.suggest(net, produced, consumed, rates, fuels, game.surfaces[draft.surface_index], draft.selection_area))
-      for fuel in pairs(fuels) do draft.ports.outputs[fuel] = nil end
-    end
+    if not draft.ports then draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels) end
     -- Offer internal ingredients and products as excluded choices as well.
     for key in pairs(consumed) do candidates.inputs[key] = true end
     for key in pairs(produced) do candidates.outputs[key] = true end
@@ -820,7 +903,7 @@ function Cells.open(player, focus_side, focus_key)
       selected_index = selected, tooltip = Loc("cells-list-surface-tip"),
       tags = { ssk_cell_list_surface = true, surfaces = listed } }
     surfaces.style.width = 180
-    action(bar, "select", "utility/add", Loc.join(Loc("cells-new"), "\n\n", Loc("cells-first-drag-tip")))
+    action(bar, "select", "utility/add", Loc.join(Loc("cells-tool-description"), "\n", Loc("cells-tips-link")))
     local rows = panel.add { type = "scroll-pane", style = "naked_scroll_pane", direction = "vertical", horizontal_scroll_policy = "never" }
     rows.style.maximal_height = 350
     rows.style.padding = 8
@@ -837,7 +920,10 @@ function Cells.open(player, focus_side, focus_key)
       empty.style.single_line = false
       empty.style.maximal_width = 340
     end
-    for _, id in ipairs(ids) do
+    local shown = {}
+    local function show_row(id, depth)
+      if shown[id] then return end
+      shown[id] = true
       local record = cells.records[id]
       local _, count = live_members(record.members, record.surface_index)
       local missing = Cells.missing(record)
@@ -849,7 +935,9 @@ function Cells.open(player, focus_side, focus_key)
         or Loc("cells-row", record.name, where, count)
       local label = row.add { type = "label", caption = caption }
       label.style.single_line = false
-      label.style.maximal_width = 290
+      local indent = math.min(depth, 5) * 14
+      row.style.left_padding = indent
+      label.style.maximal_width = 290 - indent
       row.style.horizontally_stretchable = true
       row.style.vertical_align = "center"
       local space = row.add { type = "empty-widget" }
@@ -858,7 +946,12 @@ function Cells.open(player, focus_side, focus_key)
       action(row, "edit", "utility/rename_icon", Loc("cells-edit"), nil, id)
       row.add { type = "sprite-button", style = "tool_button_red", sprite = "utility/trash",
         tooltip = Loc("cells-delete"), tags = { ssk_cell_delete_request = id } }
+      for _, child in ipairs((cells.children and cells.children[id]) or {}) do show_row(child, depth + 1) end
     end
+    for _, id in ipairs(ids) do
+      if not cells.records[id].parent_id then show_row(id, 0) end
+    end
+    for _, id in ipairs(ids) do show_row(id, 0) end
   end
   -- The editor and the saved-cells list dock at the left edge, below the top-left
   -- buttons, so the cells stay in view. A window the player moved stays there.
@@ -875,10 +968,11 @@ end
 -- A click anywhere outside the saved-cells list closes it; the editor (a draft)
 -- stays open until it is saved or cancelled.
 function Cells.on_click_anywhere(e)
+  local force_data = ForceScope.data()
   local player = game.get_player(e.player_index)
   local window = player and player.gui.screen[Cells.NAME]
   if not window then return end
-  local cells = storage.production_cells
+  local cells = force_data.production_cells
   if cells and cells.drafts[player.index] then return end
   local element = e.element
   while element do
@@ -924,9 +1018,10 @@ function Cells.apply_composite(player, root)
         buffer_units[buffer] = true
       end
     end
+    ensure_ports(draft, members)
     local locked = { inputs = {}, outputs = {} }
     for _, side in ipairs(SIDES) do
-      for port in pairs(draft.ports and draft.ports[side] or {}) do
+      for port in pairs(draft.ports[side]) do
         if port_prototype(port) then locked[side][port] = true end
       end
     end
@@ -958,7 +1053,7 @@ function Cells.apply_composite(player, root)
 end
 
 function Cells.prompt_delete(player, id, from_tab, close_origin)
-  if player.force ~= game.forces.player then return end
+  if not ForceScope.can_edit_cells(player) then return end
   local cells = state()
   local record = cells.records[id]
   if not record then return end
@@ -995,11 +1090,12 @@ function Cells.prompt_delete(player, id, from_tab, close_origin)
 end
 
 function Cells.finish_delete(player, confirm)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local pending = cells and cells.deletions and cells.deletions[player.index]
   if not pending then return end
   clear_confirmation(player)
-  if confirm and player.force == game.forces.player then
+  if confirm and ForceScope.can_edit_cells(player) then
     if cells.records[pending.id] == pending.record then
       if cells.children and cells.children[pending.id] and #cells.children[pending.id] > 0 then
         player.print(Loc("cells-has-children")); return pending
@@ -1017,9 +1113,10 @@ end
 function Cells.on_click(player, element)
   local tag = element.tags.ssk_cell
   if not tag then return false end
-  if player.force ~= game.forces.player then Cells.cancel(player); return true end
+  if not ForceScope.can_edit_cells(player) then Cells.cancel(player); return true end
   local cells = state()
   local draft = cells.drafts[player.index]
+  if draft and draft.proposed and edit_tags[tag] then draft.touched = true end
   if tag == "close" then
     Cells.cancel(player)
   elseif tag == "list" then
@@ -1041,6 +1138,20 @@ function Cells.on_click(player, element)
     local session, index = draft.session, element.tags.draft_index
     local target = index == 0 and session.root or session.staged[index]
     if target then session.active = index; cells.drafts[player.index] = target; Cells.open(player) end
+  elseif tag == "draft_discard" and draft and draft.session and draft.session.active > 0 then
+    -- Nested subdivisions of the discarded draft move up to its parent, which
+    -- already contains their machines.
+    local session = draft.session
+    local index = session.active
+    local parent = draft.parent_draft or 0
+    table.remove(session.staged, index)
+    for _, child in ipairs(session.staged) do
+      if child.parent_draft == index then child.parent_draft = parent
+      elseif child.parent_draft > index then child.parent_draft = child.parent_draft - 1 end
+    end
+    session.active = parent
+    cells.drafts[player.index] = parent == 0 and session.root or session.staged[parent]
+    Cells.open(player)
   elseif tag == "draft_add" and draft then
     remember_name(player, draft)
     local session = draft.session
@@ -1167,7 +1278,7 @@ end
 function Cells.start_child(player, id)
   local cells = state()
   local parent = cells.records[id]
-  if not parent or player.force ~= game.forces.player then return end
+  if not parent or not ForceScope.can_edit_cells(player) then return end
   cells.drafts[player.index] = { name = "", surface_index = parent.surface_index, members = {},
     parent_id = id, parent_original = parent, selection_mode = "select" }
   Cells.on_click(player, { tags = { ssk_cell = "select" } })
@@ -1266,13 +1377,12 @@ end
 
 local function refresh_suggested_ports(draft, members, surface)
   local net, produced, rates, fuels, consumed = boundary_flows(members, {})
-  local suggested = PortSuggestions.suggest(net, produced, consumed, rates, fuels, surface, draft.selection_area)
   if not draft.ports then
-    draft.ports = copy_ports(suggested)
-    for fuel in pairs(fuels) do draft.ports.outputs[fuel] = nil end
+    draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels)
     return
   end
   if draft.id then return end
+  local suggested = PortSuggestions.suggest(net, produced, consumed, rates, fuels, surface, draft.selection_area)
   local overrides = draft.port_overrides or {}
   local off = draft.off_ports or { inputs = {}, outputs = {} }
   local all = {}
@@ -1288,10 +1398,93 @@ local function refresh_suggested_ports(draft, members, surface)
   end
 end
 
-function Cells.on_selected(e)
+local function machine_box(entity)
+  local box = entity.bounding_box
+  local lt, rb = box and (box.left_top or box[1]), box and (box.right_bottom or box[2])
+  if lt and rb then return { lt.x or lt[1], lt.y or lt[2], rb.x or rb[1], rb.y or rb[2] } end
+  local p = entity.position
+  return { p.x - 1.5, p.y - 1.5, p.x + 1.5, p.y + 1.5 }
+end
+
+local function area_of(boxes, margin)
+  local x1, y1, x2, y2 = math.huge, math.huge, -math.huge, -math.huge
+  for _, box in ipairs(boxes) do
+    x1, y1 = math.min(x1, box[1]), math.min(y1, box[2])
+    x2, y2 = math.max(x2, box[3]), math.max(y2, box[4])
+  end
+  return { left_top = { x = x1 - margin, y = y1 - margin }, right_bottom = { x = x2 + margin, y = y2 + margin } }
+end
+
+local function plain_name(proto)
+  return (proto.name:gsub("-", " "):gsub("^%l", string.upper))
+end
+
+-- Replaces the session's subdivisions with groups proposed from the whole
+-- draft's machines. Train stops and buffers stay on the whole draft.
+local function propose_split(player, root, mode)
+  local cells = state()
+  local session = root.session
+  if not session then
+    session = { root = root, staged = {}, active = 0 }
+    root.session, root.staged = session, session.staged
+  end
+  local staged = session.staged
+  for i = #staged, 1, -1 do staged[i] = nil end
+  local members = live_members(root.members or {}, root.surface_index)
+  local entries, boxes = {}, {}
+  for unit, entity in pairs(members) do
+    boxes[unit] = machine_box(entity)
+    local recipe = Sampler.current_recipe(entity)
+    entries[#entries + 1] = { unit = unit, box = boxes[unit], recipe = recipe,
+      speed = recipe and entity.crafting_speed or nil }
+  end
+  local recipes = storage.graph and storage.graph.recipes or {}
+  local groups = Split.groups(mode, entries, recipes)
+  session.split_mode, session.active = mode, 0
+  local protos, uses = {}, {}
+  for index, units in ipairs(groups) do
+    local child_members, child_boxes = {}, {}
+    for _, unit in ipairs(units) do
+      child_members[unit] = members[unit]
+      child_boxes[#child_boxes + 1] = boxes[unit]
+    end
+    local child = { name = "", surface_index = root.surface_index, members = child_members,
+      parent_draft = units.parent or 0,
+      session = session, selection_area = area_of(child_boxes, Split.GAP / 2),
+      initial_selection_completed = true, proposed = true }
+    local key = display_key(Split.main_product(units, entries, recipes))
+      or display_key(suggested_item(child_members))
+    if key then child.display_item, child.display_chosen = key, true end
+    local proto = key and display_prototype(key)
+    protos[index] = proto or false
+    if proto then uses[proto.name] = (uses[proto.name] or 0) + 1 end
+    staged[index] = child
+  end
+  -- Subdivisions making the same product are numbered in their listed order.
+  local counted = {}
+  for index, child in ipairs(staged) do
+    local proto = protos[index]
+    if proto then
+      if uses[proto.name] > 1 then
+        counted[proto.name] = (counted[proto.name] or 0) + 1
+        child.name_suffix = " " .. counted[proto.name]
+      end
+      child.suggested_name = plain_name(proto) .. (child.name_suffix or "")
+      child.translation = player.request_translation(proto.localised_name)
+    else
+      -- Idle machines have no product to name them after.
+      child.suggested_name = (root.name ~= "" and root.name:sub(1, 110) .. " " or "") .. index
+    end
+    child.name = child.suggested_name
+  end
+  cells.drafts[player.index] = root
+end
+
+-- `proposing` is set by Shift-drag, which opens the editor once its proposals exist.
+function Cells.on_selected(e, proposing)
   if e.item ~= Selection.tool and e.item ~= Selection.stop_tool and e.item ~= Selection.buffer_tool then return end
   local player = game.get_player(e.player_index)
-  if not player or player.force ~= game.forces.player or player.surface ~= e.surface then return end
+  if not player or not ForceScope.can_edit_cells(player) or player.surface ~= e.surface then return end
   local cursor = player.cursor_stack
   if not (cursor and cursor.valid_for_read and cursor.name == e.item) then return end
   local cells = state()
@@ -1384,6 +1577,7 @@ function Cells.on_selected(e)
   -- Add and Remove keep vacancies. Replace starts from the dragged machines.
   draft.vacant = (mode == "add" or mode == "remove") and draft_vacancies(draft) or nil
   draft.members, draft.selection_mode = members, nil
+  if draft.proposed then draft.touched = true end
   if first_selection then
     draft.initial_selection_completed = true
     local claimed_stops = staged_claims(draft)
@@ -1419,50 +1613,114 @@ function Cells.on_selected(e)
     draft.translation = proto and player.request_translation(proto.localised_name)
   end
   cells.drafts[player.index] = draft
-  Cells.open(player)
+  if not proposing then Cells.open(player) end
   cursor.clear()
   Outlines.clear(player.index, "cursor")
+  return true
+end
+
+-- Shift-drag with the cell tool selects machines for a new cell and proposes
+-- subdivisions for them. It starts only a new draft; editing keeps the normal drag.
+function Cells.on_alt_selected(e)
+  if e.item ~= Selection.tool then return end
+  local player = game.get_player(e.player_index)
+  if not player or not ForceScope.can_edit_cells(player) or player.surface ~= e.surface then return end
+  local cursor = player.cursor_stack
+  if not (cursor and cursor.valid_for_read and cursor.name == e.item) then return end
+  local cells = state()
+  local draft = cells.drafts[player.index]
+  if draft and (draft.id or draft.parent_id or draft.session or draft.initial_selection_completed) then
+    player.print(Loc("cells-split-new-only"))
+    return
+  end
+  if not Cells.on_selected(e, true) then return end
+  draft = cells.drafts[player.index]
+  if draft.initial_selection_completed and not draft.session then propose_split(player, draft, Split.modes[1]) end
+  Cells.open(player)
+end
+
+-- The grouping drop-down regenerates proposals while none has been edited.
+function Cells.on_split_mode(player, element)
+  local draft = state().drafts[player.index]
+  local session = draft and draft.session
+  local mode = Split.modes[element.selected_index]
+  if not ForceScope.can_edit_cells(player) or not (session and session.split_mode and mode) then return end
+  remember_name(player, draft)
+  if split_edited(session) then Cells.open(player); return end
+  if mode ~= session.split_mode then propose_split(player, session.root, mode) end
+  Cells.open(player)
 end
 
 function Cells.on_string_translated(e)
-  local cells = storage.production_cells
-  local draft = cells and cells.drafts[e.player_index]
-  if not draft or draft.translation ~= e.id then return end
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
+  local current = cells and cells.drafts[e.player_index]
+  if not current then return end
+  -- Proposed subdivisions wait for their own names while another draft is shown.
+  local draft, index
+  if current.translation == e.id then
+    draft = current
+  elseif current.session then
+    local session = current.session
+    if session.root.translation == e.id then draft, index = session.root, 0 end
+    for i, child in ipairs(session.staged) do
+      if child.translation == e.id then draft, index = child, i end
+    end
+  end
+  if not draft then return end
   draft.translation = nil
   if not e.translated or #e.result > 120 then return end
+  local name = e.result .. (draft.name_suffix or "")
+  if #name > 120 then return end
   local window = game.get_player(e.player_index).gui.screen[Cells.NAME]
-  local field = window and window.ssk_cell_panel.ssk_cell_form.ssk_cell_name_column.ssk_cell_name
-  if field and field.text == draft.suggested_name then
-    field.text = e.result
-    draft.suggested_name, draft.name = e.result, e.result
+  local panel = window and window.ssk_cell_panel
+  if draft == current then
+    local field = panel and panel.ssk_cell_form.ssk_cell_name_column.ssk_cell_name
+    if not (field and field.text == draft.suggested_name) then return end
+    field.text = name
+    draft.suggested_name, draft.name = name, name
+  elseif draft.name == draft.suggested_name then
+    draft.suggested_name, draft.name = name, name
+  else
+    return
   end
+  local drafts = panel and panel.ssk_cell_drafts
+  local list = drafts and drafts.nav and drafts.nav.list
+  index = index or (current.session and current.session.active)
+  local button = list and index and list["ssk_cell_draft_" .. index]
+  if button then button.caption = index == 0 and Loc("cells-whole-named", name) or name end
 end
 
 function Cells.open_display_picker(player)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local draft = cells and cells.drafts[player.index]
   if not (draft and player.gui.screen[Cells.NAME]) then return end
   Picker.open(player, "cell", display_key(draft.display_item))
 end
 
 function Cells.pick_display_item(player, key)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local draft = cells and cells.drafts[player.index]
   local window = player.gui.screen[Cells.NAME]
   if not (window and draft and display_prototype(key)) then return end
   -- Items keep the plain name older cells use; fluids and recipes keep their typed key.
   draft.display_item = key:sub(1, 5) == "item/" and key:sub(6) or key
   draft.display_chosen = true
+  if draft.proposed then draft.touched = true end
   local button = window.ssk_cell_panel.ssk_cell_form.ssk_cell_item_column.ssk_cell_display_item
   Picker.update_button(button, key, "cell")
 end
 
 -- Adds an item or fluid the player chose to a boundary side.
 function Cells.pick_port(player, side, key)
-  local cells = storage.production_cells
+  local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local draft = cells and cells.drafts[player.index]
   if not (draft and (side == "inputs" or side == "outputs") and port_prototype(key)) then return end
   remember_name(player, draft)
+  if draft.proposed then draft.touched = true end
   draft.ports = draft.ports or copy_ports()
   draft.ports[side][key] = true
   draft.port_overrides = draft.port_overrides or {}
@@ -1473,10 +1731,11 @@ function Cells.pick_port(player, side, key)
 end
 
 function Cells.on_cursor_changed(player)
+  local force_data = ForceScope.data()
   sync_cursor_outlines(player)
   if player.gui.screen[Cells.NAME] then return end
   if holding_tool(player) then return end
-  local cells = storage.production_cells
+  local cells = force_data.production_cells
   local draft = cells and cells.drafts[player.index]
   if draft and draft.selection_mode then
     draft.selection_mode, draft.buffer_stop = nil, nil
@@ -1494,8 +1753,9 @@ function Cells.on_list_surface(player, element)
 end
 
 function Cells.on_player_removed(index)
+  local force_data = ForceScope.data()
   Outlines.clear(index)
-  local cells = storage.production_cells
+  local cells = force_data.production_cells
   if not cells then return end
   cells.drafts[index] = nil
   if cells.deletions then cells.deletions[index] = nil end
@@ -1504,7 +1764,8 @@ function Cells.on_player_removed(index)
 end
 
 function Cells.on_surface_deleted(index)
-  if not storage.production_cells then return end
+  local force_data = ForceScope.data()
+  if not force_data.production_cells then return end
   -- A spaceship's old surface is deleted after the move; let its cells follow first.
   Cells.resolve_clones(true)
   local cells = state()

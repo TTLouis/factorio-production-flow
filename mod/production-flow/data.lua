@@ -157,12 +157,14 @@ data.raw["gui-style"].default.ssk_rate_card_scroll = {
 }
 
 local cell_selection = require("shared.cell_selection")
+local cell_description = {"", {"production-flow.cells-tool-description"}, "\n", {"production-flow.cells-tips-link"}}
 data:extend {{
   type = "selection-tool",
   name = cell_selection.tool,
   icon = "__production-flow__/graphics/icon.png",
   icon_size = 64,
   localised_name = {"production-flow.cells-title"},
+  localised_description = cell_description,
   flags = {"only-in-cursor", "not-stackable", "spawnable"},
   hidden = true,
   stack_size = 1,
@@ -172,11 +174,18 @@ data:extend {{
     cursor_box_type = "copy",
     entity_type_filters = cell_selection.initial_types,
   },
-  alt_select = {border_color = {0.3, 0.8, 1}, mode = {"nothing"}, cursor_box_type = "copy"},
+  -- Shift-drag proposes subdivisions for a new cell.
+  alt_select = {
+    border_color = {1, 0.75, 0.2},
+    mode = {"any-entity"},
+    cursor_box_type = "copy",
+    entity_type_filters = cell_selection.initial_types,
+  },
 }, {
   type = "shortcut",
   name = cell_selection.tool,
   localised_name = {"production-flow.cells-new"},
+  localised_description = cell_description,
   order = "d[wires]-z[production-cell]",
   action = "spawn-item",
   item_to_spawn = cell_selection.tool,

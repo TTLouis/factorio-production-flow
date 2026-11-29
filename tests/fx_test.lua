@@ -23,6 +23,20 @@ assert(live > 10, "polygon renderer drew nothing")
 -- A picker can select a material outside the recorded recipe graph. It must
 -- not turn Focus into an unfiltered factory chart or retain old polygons.
 local View = TREQ("scripts.view")
+local SK = TREQ("scripts.sankey_ui")
+local trail = { view = "focus", focus_steps = 1, period = fx.period, focus = "item/copper-plate" }
+SK.defaults(trail)
+local function includes(key)
+  return View.build(player, trail, 1000, 600).nodes[key] ~= nil
+end
+SK.select_focus(trail, "item/copper-cable")
+SK.select_focus(trail, "item/electronic-circuit")
+assert(includes("item/copper-ore") and includes("item/inserter"), "Steps extend from both ends of the trail")
+assert(SK.step_history(trail, -2) and not includes("item/inserter"), "Forward visits do not expand the active trail")
+assert(SK.step_history(trail, 2) and includes("item/inserter"), "Forward restores the visited materials")
+for i = 1, 8 do SK.select_focus(trail, i % 2 == 0 and "item/inserter" or "item/iron-plate") end
+assert(#trail.focus_hist == 6 and includes("item/copper-ore"), "An older material still anchors the traversed chain")
+
 for _, pick in ipairs({ {"f_item", "wood"}, {"f_fluid", "unrecorded-fluid"} }) do
   UI.on_elem_changed({ element = { valid = true, tags = { ssk_sk = pick[1] }, elem_value = pick[2] }, player_index = 1 })
   local L = View.build(player, fx, 1000, 600)

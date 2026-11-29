@@ -1,5 +1,7 @@
+local ForceScope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
 local Capacity = require("scripts.cell_capacity")
+local Ratio = require("scripts.cell_ratio")
 local Sampler = require("scripts.sampler")
 local Loc = require("scripts.locale")
 
@@ -13,7 +15,8 @@ local function sorted_keys(map)
 end
 
 function Flow.records()
-  return storage.production_cells and storage.production_cells.records or {}
+  local force_data = ForceScope.data()
+  return force_data.production_cells and force_data.production_cells.records or {}
 end
 
 -- Production order. A cell is in stage 1 unless another cell on its surface
@@ -327,7 +330,11 @@ function Flow.build(selected, opts)
     Capacity.flows(rates,
       function(recipe, key, rate) connect(graph, key, "recipe/" .. recipe, rate) end,
       function(recipe, key, rate) connect(graph, "recipe/" .. recipe, key, rate) end)
-    if not measured_mode then add_fuel(graph, fuels) end
+    if not measured_mode then
+      add_fuel(graph, fuels)
+      -- The Capacity view lists the cell's full-speed ratios beside the chart.
+      graph.ratio = Ratio.compute(rates, storage.graph.recipes, fuels)
+    end
     if record.ports then
       graph.choose_outputs = not next(record.ports.outputs)
       trace_boundary(graph, record.ports)
@@ -379,6 +386,11 @@ function Flow.build(selected, opts)
       end
     end
     parent_capacity, parent_fuels = Capacity.rates(parent_members, assigned, parent.ports and parent.ports.inputs, not measured_mode)
+    if not measured_mode then
+      -- The ratio check covers every machine of the parent, subdivisions included.
+      local whole, whole_fuels = Capacity.rates(parent_members, nil, parent.ports and parent.ports.inputs, true)
+      graph.ratio = Ratio.compute(whole, storage.graph.recipes, whole_fuels)
+    end
     if measured_mode then
       local seconds, requested
       local psrcs, pstart = rate_sources_for(parent.surface_index)

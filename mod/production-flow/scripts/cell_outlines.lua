@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Outlines cell machines, linked train stops and associated buffers for one player.
 -- Two independent slots:
 --   map   - the Cells tab's Map, kept after Jump while the player stays in remote view;
@@ -34,22 +35,26 @@ end
 
 -- What the outlines depend on: the cells, their names and surfaces, which
 -- members are present, and their linked stops and storage buffers.
-local function signature(entries)
+local function owned(entity, force)
+  return entity and entity.valid and entity.force == force
+end
+
+local function signature(entries, force)
   local parts = {}
   for _, entry in ipairs(entries) do
     local record = entry.record
     parts[#parts + 1] = tostring(entry.id) .. "@" .. record.surface_index .. "=" .. tostring(record.name)
     for _, unit in ipairs(sorted_keys(record.positions)) do
       local entity = record.members[unit]
-      parts[#parts + 1] = unit .. ((entity and entity.valid) and "+" or "-")
+      parts[#parts + 1] = unit .. (owned(entity, force) and "+" or "-")
     end
     for _, unit in ipairs(sorted_keys(record.stops)) do
       local stop = record.stops[unit]
-      local live = stop and stop.entity and stop.entity.valid
+      local live = stop and owned(stop.entity, force)
       parts[#parts + 1] = "stop:" .. unit .. (live and "+" or "-")
       for _, buf_unit in ipairs(sorted_keys(stop and stop.buffers)) do
         local buf = stop.buffers[buf_unit]
-        parts[#parts + 1] = "buf:" .. buf_unit .. ((buf and buf.valid) and "+" or "-")
+        parts[#parts + 1] = "buf:" .. buf_unit .. (owned(buf, force) and "+" or "-")
       end
     end
   end
@@ -89,8 +94,8 @@ local function draw(player, entry, objects)
   local top, left, right
   for _, unit in ipairs(sorted_keys(record.positions)) do
     local entity = record.members[unit]
-    local live = entity and entity.valid
-    local lt, rb = box_of(entity, record.positions[unit])
+    local live = owned(entity, ForceScope.view(player))
+    local lt, rb = box_of(live and entity, record.positions[unit])
     if lt and rb then
       draw_box(surface, player, lt, rb, color, fill, chart_fill, 4, live, objects)
       top = math.min(top or lt.y, lt.y)
@@ -100,7 +105,7 @@ local function draw(player, entry, objects)
   for _, unit in ipairs(sorted_keys(record.stops)) do
     local stop = record.stops[unit]
     local entity = stop and stop.entity
-    if entity and entity.valid then
+    if owned(entity, ForceScope.view(player)) then
       local lt, rb = box_of(entity)
       if lt and rb then
         draw_box(surface, player, lt, rb, color, fill, chart_fill, 4, true, objects)
@@ -108,7 +113,7 @@ local function draw(player, entry, objects)
     end
     for _, buf_unit in ipairs(sorted_keys(stop and stop.buffers)) do
       local buf = stop.buffers[buf_unit]
-      if buf and buf.valid then
+      if owned(buf, ForceScope.view(player)) then
         local lt, rb = box_of(buf)
         if lt and rb then
           draw_box(surface, player, lt, rb, color, fill, chart_fill, 2.5, true, objects)
@@ -149,7 +154,7 @@ end
 
 -- entries: { { id = cell id (colour), record = { surface_index, name, members, positions, stops } } }
 local function show(player, slot, entries)
-  local sig = signature(entries)
+  local sig = signature(entries, ForceScope.view(player))
   local shown = O.current(player.index, slot)
   if shown and shown.sig == sig then return shown end
   O.clear(player.index, slot)
@@ -185,7 +190,7 @@ end
 function O.show_draft(player, draft, next_id, vacant)
   local positions = {}
   for unit, entity in pairs(draft.members or {}) do
-    if entity.valid then
+    if owned(entity, ForceScope.view(player)) then
       positions[unit] = { x = entity.position.x, y = entity.position.y, w = entity.tile_width, h = entity.tile_height }
     end
   end

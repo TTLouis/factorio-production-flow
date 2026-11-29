@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Native SE Transfers shell and grouped Sankey. Dispatch is not receipt.
 local Loc=require("scripts.locale")
 local Data=require("scripts.se_transfer_data")
@@ -249,9 +250,10 @@ local function build(content,width,height)
   panel.tags={version=VERSION,width=width,height=height};return panel
 end
 local function choices(base,player,surface,state)
+  local force_data = ForceScope.data()
   local set={};for _,name in ipairs(base.materials or {}) do set[name]=true end
-  if player.force==game.forces.player then
-    local snapshots=storage.stock or {};local last=snapshots[#snapshots]
+  if ForceScope.view(player)==ForceScope.force() then
+    local snapshots=force_data.stock or {};local last=snapshots[#snapshots]
     for key in pairs(last and last.s[surface.index] or {}) do local name=key:match("^item/(.+)$");if name then set[name]=true end end
   end
   for _,entry in ipairs((state.endpoints or {}).cannons or {}) do for _,item in ipairs(entry.ready_payload or {}) do set[item.name]=true end end
@@ -531,9 +533,9 @@ end
 
 function UI.render(content,player,surface,period,state,width,height)
   if not (surface and surface.valid) then content.clear();return end
-  if state.scope_surface~=surface or state.scope_force~=player.force then
+  if state.scope_surface~=surface or state.scope_force~=ForceScope.view(player) then
     state.scope_revision=(state.scope_revision or 0)+1
-    state.scope_surface,state.scope_force=surface,player.force
+    state.scope_surface,state.scope_force=surface,ForceScope.view(player)
     state.history={axis=state.history and state.history.axis};state.route=nil
     state.imports_page,state.exports_page=1,1;state.endpoints=nil
   end
@@ -543,8 +545,8 @@ function UI.render(content,player,surface,period,state,width,height)
     state.period=period
   end
   state.view=state.view or "flow";state.history=state.history or {}
-  if not state.endpoints or state.rescan_endpoints then state.endpoints=Cannons.discover(surface,player.force);state.rescan_endpoints=nil end
-  local base=Data.query(player.force,surface,game.tick,period,{timing="either",_skip_groups=true})
+  if not state.endpoints or state.rescan_endpoints then state.endpoints=Cannons.discover(surface,ForceScope.view(player));state.rescan_endpoints=nil end
+  local base=Data.query(ForceScope.view(player),surface,game.tick,period,{timing="either",_skip_groups=true})
   state.cannon_shots=#(base.unpaired or {})
   local materials=choices(base,player,surface,state)
   if not state.material and state.view=="items" then state.material=materials[1] end
@@ -610,8 +612,8 @@ function UI.on_click(e,state,close_all)
     state[t.side.."_page"]=math.max(1,math.min((state[t.side.."_page"] or 1)+t.delta,state[t.side.."_pages"] or 1))
   elseif t.se_logistics=="surface-jump" then
     local player=game.get_player(e.player_index);local endpoint
-    for _,r in ipairs(Data.query(player.force,state.scope_surface,game.tick,state.period or 600,{}).records or {}) do
-      for _,candidate in pairs({r.sender,r.receiver}) do if candidate.surface==state.scope_surface and Endpoints.resolve(candidate,player.force) then endpoint=candidate;break end end
+    for _,r in ipairs(Data.query(ForceScope.view(player),state.scope_surface,game.tick,state.period or 600,{}).records or {}) do
+      for _,candidate in pairs({r.sender,r.receiver}) do if candidate.surface==state.scope_surface and Endpoints.resolve(candidate,ForceScope.view(player)) then endpoint=candidate;break end end
       if endpoint then break end
     end
     if endpoint then Endpoints.jump(player,endpoint,close_all) end

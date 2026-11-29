@@ -59,7 +59,10 @@ function P.sanitize_state(s)
     if (kind=="item" or kind=="fluid" or kind=="recipe")
       and not (prototypes[kind] and prototypes[kind][name]) then s.sel=nil end
   end
-  for _, field in ipairs({ "focus_hist", "focus_forward" }) do
+  for key in pairs(s.earlier_focus_materials or {}) do
+    if not valid_material(key) then s.earlier_focus_materials[key] = nil end
+  end
+  for _, field in ipairs({ "focus_hist", "focus_forward", "focus_trail_prefix" }) do
     local list = s[field]
     if type(list) == "table" then
       local kept = {}

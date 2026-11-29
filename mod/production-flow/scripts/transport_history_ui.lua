@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- A material/surface History handoff shared by Space Age and Space Exploration.
 -- The caller's chart state remains in place while this temporary view is open.
 local Loc=require("scripts.locale")
@@ -31,7 +32,7 @@ function H.open(player,us,tags)
   if not (surface and surface.valid and (tags.provider=="sa" or tags.provider=="se")
     and type(tags.material)=="string" and prototypes.item[tags.material]
     and (tags.direction=="imports" or tags.direction=="exports")) then return false end
-  local available=Flows.history(player.force,surface,game.tick,us.period,{material=tags.material,direction=tags.direction,method=tags.method})
+  local available=Flows.history(ForceScope.view(player),surface,game.tick,us.period,{material=tags.material,direction=tags.direction,method=tags.method})
   if available.provider~=tags.provider then return false end
   local previous=us.transport_history
   local origin=previous and previous.origin or {tab=us.tab_id,surface=us.surface,
@@ -96,7 +97,7 @@ function H.render(content,player,us,width,height)
   if state.surface_index~=surface.index or state.period~=us.period then
     clear_time(state);state.surface_index,state.period=surface.index,us.period
   end
-  local data=Flows.history(player.force,surface,game.tick,us.period,{
+  local data=Flows.history(ForceScope.view(player),surface,game.tick,us.period,{
     material=state.history.material,quality=state.history.quality,method=state.history.method,
     direction=state.history.direction,route=state.history.route,timing="either"})
   -- Reconfiguration must not relabel another provider's ledger as this handoff.

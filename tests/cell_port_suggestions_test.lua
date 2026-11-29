@@ -135,6 +135,38 @@ do
   local oil_cons = { ["fluid/crude-oil"] = true, ["fluid/water"] = true, ["fluid/heavy-oil"] = true }
   ports = PortSuggestions.suggest(oil_net, oil_prod, oil_cons, oil_rates, {}, surface_pump, area)
   assert(ports.outputs["fluid/heavy-oil"], "Outgoing pump promotes heavy-oil to output")
+
+  -- Overlapping scans in one tick read each belt once; a later tick reads it again.
+  local reads, items = 0, { { name = "copper-cable", count = 4 } }
+  local fields = {
+    valid = true, type = "transport-belt", position = { x = 10, y = 5 }, unit_number = 77,
+    get_max_transport_line_index = function() return 1 end,
+    get_transport_line = function() return belt_line(items) end,
+  }
+  local counted = setmetatable({}, { __index = function(_, key)
+    if key == "belt_neighbours" then
+      reads = reads + 1
+      return { inputs = { { valid = true, position = { x = 9, y = 5 } } }, outputs = { { valid = true, position = { x = 11, y = 5 } } } }
+    end
+    return fields[key]
+  end })
+  local surface_cached = {
+    find_entities_filtered = function(filter)
+      if type(filter.type) == "table" and filter.type[1] == "transport-belt" then return { counted } end
+      return {}
+    end,
+  }
+  local saved_tick = game.tick
+  game.tick = 5
+  local wide = { left_top = { x = -1, y = -1 }, right_bottom = { x = 10.5, y = 10 } }
+  assert(PortSuggestions.suggest(net, produced, consumed, rates, {}, surface_cached, area).outputs["item/copper-cable"])
+  assert(PortSuggestions.suggest(net, produced, consumed, rates, {}, surface_cached, wide).outputs["item/copper-cable"])
+  assert(reads == 1, "A belt is read once per tick, got " .. reads)
+  items = {}
+  game.tick = 6
+  ports = PortSuggestions.suggest(net, produced, consumed, rates, {}, surface_cached, area)
+  assert(reads == 2 and not ports.outputs["item/copper-cable"], "A new tick reads the belt's current contents")
+  game.tick = saved_tick
 end
 
 -- 4. Outlines draw paired game + chart objects for machines, stops and buffers.

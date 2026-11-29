@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- Native Items and History bodies for the surface-centred SE Transfers view.
 -- Dispatch witnesses and measured receipts deliberately remain separate.
 local Loc=require("scripts.locale")
@@ -149,7 +150,7 @@ function P.items(parent,player,surface,period,state,width,height,data)
   local legend=label(heading,Loc("history-measured-estimated","[color=#b5cbde]■[/color]","[color=#436a7e]■[/color]"),"grey_label")
   label(heading,Loc("transfer-import-marker","[color=#8bd49c]■[/color]"),"grey_label").tooltip=Loc("transfer-import-marker-help")
   local first,last=window(period,data)
-  local trusted=state.material and (not state.quality or state.quality=="all") and player.force==game.forces.player
+  local trusted=state.material and (not state.quality or state.quality=="all") and ForceScope.view(player)==ForceScope.force()
   local samples,stock_incomplete={},false
   if trusted then
     local h=History.build(surface.index,period,"item/"..state.material)
@@ -648,9 +649,10 @@ end
 -- Stock scans are all-quality and player-force only. Return nil for a scope
 -- the sampler cannot represent; callers must not display an invented zero.
 function P.stock_value(player,surface,state)
-  if (state.quality and state.quality~="all") or player.force~=game.forces.player
-    or storage.stock_basis~="physical-storage-v2" then return nil end
-  local scans=storage.stock or {};local latest=scans[#scans]
+  local force_data = ForceScope.data()
+  if (state.quality and state.quality~="all") or ForceScope.view(player)~=ForceScope.force()
+    or force_data.stock_basis~="physical-storage-v2" then return nil end
+  local scans=force_data.stock or {};local latest=scans[#scans]
   local values=latest and latest.s and latest.s[surface.index]
   if values then
     if state.material then return values["item/"..state.material] or 0,latest.tick end

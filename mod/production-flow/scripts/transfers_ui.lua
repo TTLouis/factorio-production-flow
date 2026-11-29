@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Canvas = require("scripts.canvas")
 local Graph = require("scripts.graph")
@@ -64,6 +65,19 @@ end
 local function action(parent, name, icon, tooltip, tags)
   return parent.add { type = "sprite-button", name = name, sprite = Loc.join("utility/", icon),
     style = "tool_button", tooltip = tooltip, tags = tags }
+end
+
+local function empty_message(parent, heading, guidance, name)
+  local box = parent.add { type = "flow", name = name or "empty", direction = "vertical" }
+  box.style.padding = 8
+  local title = row(box, "title")
+  label(title, "heading", heading, "caption_label")
+  action(title, "help", "questionmark", Loc("help-transfers"), { ssk_ui = "transfer_help" })
+  if guidance then
+    local step = label(box, nil, guidance)
+    step.style.single_line = false
+    step.style.maximal_width = 460
+  end
 end
 
 local function strip(parent, name, height)
@@ -559,7 +573,18 @@ end
 
 local function render_flow(player, body, result, note)
   local width, height = body.tags.transfer_width, body.tags.transfer_height
-  local graph_height = height - 30
+  local missing_load, missing_unload = #result.loading == 0, #result.unloading == 0
+  local missing = missing_load or missing_unload
+  local message = missing_load and missing_unload and Loc("transfers-no-confirmed-deliveries-in-this-range")
+    or missing_load and Loc("transfers-no-recorded-loads") or Loc("transfers-no-recorded-unloads")
+  if not body.flow_hint then
+    if body.graph then body.clear() end
+    empty_message(body, message, Loc("transfers-wait-arrival"), "flow_hint")
+    body.flow_hint.style.height = 76
+  end
+  body.flow_hint.visible = missing
+  if missing then body.flow_hint.title.heading.caption = message end
+  local graph_height = height - 30 - (missing and 80 or 0)
   if not body.graph then
     local pane = scroll(body, "graph", width, graph_height)
     pane.vertical_scroll_policy = "auto"
@@ -575,6 +600,7 @@ local function render_flow(player, body, result, note)
     spacer(legend)
     label(legend, "note", "", "grey_label", math.max(40, width - 300)).style.horizontal_align = "right"
   end
+  body.graph.style.height = graph_height
   body.legend.note.caption = note or Loc("transfers-ribbon-width-shows-known-cargo-mass")
   body.legend.note.tooltip = note or Loc("transfers-mass-uses-each-item-s-space-age")
   flow_graph(player, body.graph.canvas, result, width, graph_height)
@@ -737,7 +763,7 @@ local function render_log(body, result, state, width)
   pane.tags = { log = signature }
   pane.clear()
   if #result.arrivals == 0 then
-    label(pane, nil, Loc("transfers-no-confirmed-deliveries-in-this-range"), "grey_label").style.left_margin = 8
+    empty_message(pane, Loc("transfers-no-confirmed-deliveries-in-this-range"), Loc("transfers-wait-arrival"))
     return
   end
   local columns = log_widths(width - 24)
@@ -829,7 +855,7 @@ local function reset_log(state)
 end
 
 function UI.render(content, player, period, state, width, height)
-  local force = player.force
+  local force = ForceScope.view(player)
   if state.force ~= force then
     state.force, state.platform = force, nil
     reset_log(state)
@@ -876,11 +902,11 @@ function UI.render(content, player, period, state, width, height)
   if not result.platform then
     state.platform = nil
     Canvas.clear(player.index)
-    if not body.empty then
+    if not body.empty or body.empty.type ~= "flow" then
       body.clear()
-      label(body, "empty", "", "grey_label").style.left_margin = 8
+      empty_message(body, available and Loc("transfers-no-space-platforms-on-this-force") or Loc("help-transfers"),
+        available and Loc("transfers-create-platform") or Loc("transfers-providers"))
     end
-    body.empty.caption = available and Loc("transfers-no-space-platforms-on-this-force") or Loc("transfers-transfers-are-available-with-space-age-enabled")
     return result.covered_seconds
   end
   state.platform = result.platform.id
@@ -927,7 +953,7 @@ function UI.on_click(event, state, close_all)
   local tags = el.tags
   if tags.transfer_jump then
     local player = game.get_player(event.player_index)
-    local hub = state.platform == tags.transfer_jump and platform_hub(player.force, tags.transfer_jump)
+    local hub = state.platform == tags.transfer_jump and platform_hub(ForceScope.view(player), tags.transfer_jump)
     if hub then
       close_all(player)
       player.centered_on = hub

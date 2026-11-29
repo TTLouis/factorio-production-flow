@@ -90,7 +90,7 @@ for _, tool in ipairs({selection.tool, selection.stop_tool}) do
 end
 """)
     control=target/'control.lua';code=control.read_text(encoding='utf-8')
-    needle='  Sampler.on_tick(e.tick)';assert code.count(needle)==1
+    needle='  ForceScope.each(tick_team, e.tick)';assert code.count(needle)==1
     code='local ModdedGui=require("scripts.modded_gui")\n'+code.replace(needle,needle+'\n  ModdedGui.tick(UI,Sampler)')
     init='script.on_init(function() setup(true) end)';assert code.count(init)==1
     code=code.replace(init,'script.on_init(function() setup(true); ModdedGui.init() end)')

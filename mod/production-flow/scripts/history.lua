@@ -1,3 +1,4 @@
+local ForceScope = require("scripts.force_scope")
 -- History reads completed sampler bins and chest scans without changing them.
 local Sampler = require("scripts.sampler")
 local Graph = require("scripts.graph")
@@ -429,7 +430,7 @@ end
 
 local function stock_events(result,scans,sidx,key,first,last)
   if not result.stock_supported then return {} end
-  local force=game.forces and game.forces.player
+  local force=game.forces and ForceScope.force()
   if not (force and force.valid and game.surfaces) then return {} end
   local scopes={}
   if sidx then scopes[sidx]=true else for _,scan in ipairs(scans) do for index in pairs(scan.s) do scopes[index]=true end end end
@@ -497,12 +498,13 @@ end
 ---ticks; made, used, net and usage bands are rates per second. A missing rate is
 ---a gap. Stock comes from scans or rate-based estimates, including after the latest scan.
 function H.build(sidx, period, key)
+  local force_data = ForceScope.data()
   local requested = period and period > 0 and period or settings.global["ssk-window-seconds"].value
   local now = game.tick
   local result = { start_tick = now - requested * TICKS_PER_SECOND, end_tick = now, seconds = 0,
     bucket_seconds = math.ceil(requested / MAX_BUCKETS), points = {}, usage_keys = {}, stock = {},
     stock_supported = key:sub(1, 5) == "item/" }
-  local scans = result.stock_supported and storage.stock_basis == "physical-storage-v2" and storage.stock or {}
+  local scans = result.stock_supported and force_data.stock_basis == "physical-storage-v2" and force_data.stock or {}
   local rate_start_tick = result.start_tick
   if requested >= ROLLING_MIN_PERIOD then
     result.rolling_seconds = result.bucket_seconds * ROLLING_BUCKETS
