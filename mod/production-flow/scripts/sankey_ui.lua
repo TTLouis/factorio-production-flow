@@ -362,6 +362,7 @@ end
 -- below and between rows. The first row is slot height (the material slot);
 -- later rows are tool-button height.
 local STRIP_PAD_X, STRIP_PAD_Y, FIRST_ROW_H, ROW_H = 12, 8, 40, 28
+local COMPACT_TOOLBAR_W = 1280
 
 local function option_row(bar, name)
   local row = bar.add { type = "flow", name = name, direction = "horizontal" }
@@ -750,13 +751,18 @@ end
 local function build_toolbar(bar, us, player)
   if us.view == "focus" then return focus_toolbar(bar, us, player) end
   local r1 = toolbar_strip(bar)
-  local compact_filters = us.oversized and us.toolbar_width < 1000
+  local compact = us.toolbar_width < COMPACT_TOOLBAR_W
+  local controls = r1
+  if compact then
+    r1.parent.style.vertical_spacing = 0
+    controls = option_row(r1.parent, "ssk_toolbar_compact")
+  end
 
   small(r1, Loc("sankey-view"))
   local view_picker = r1.add { type = "drop-down", items = { Loc("sankey-grouped-unfinished"), Loc("sankey-item-fluid-names") },
     selected_index = us.view == "overview" and 1 or 2, tags = { ssk_sk = "view" },
     tooltip = Loc("sankey-individual-item-and-fluid-names-are-the") }
-  view_picker.style.width = compact_filters and 88 or 160
+  view_picker.style.width = 176
   local presets = View.presets()
   local items, sel = {}, 1
   for i, p in ipairs(presets) do
@@ -766,10 +772,11 @@ local function build_toolbar(bar, us, player)
   us.preset_ids = {}
   for i, p in ipairs(presets) do us.preset_ids[i] = p.id end
   small(r1, Loc("sankey-preset"))
-  local preset_picker = r1.add { type = "drop-down", items = items, selected_index = sel, tags = { ssk_sk = "preset" } }
-  preset_picker.style.width = compact_filters and 104 or 190
+  local preset_picker = r1.add { type = "drop-down", items = items, selected_index = sel,
+    tooltip = items[sel], tags = { ssk_sk = "preset" } }
+  preset_picker.style.width = compact and 125 or 190
 
-  local middle = r1.add { type = "flow", name = "ssk_toolbar_middle", direction = "horizontal" }
+  local middle = controls.add { type = "flow", name = "ssk_toolbar_middle", direction = "horizontal" }
   middle.style.minimal_width = 16
   middle.style.horizontal_align = "center"
   middle.style.horizontally_stretchable = true
@@ -778,7 +785,8 @@ local function build_toolbar(bar, us, player)
   notice.style.single_line = true
   notice.style.horizontally_squashable = true
 
-  local actions = right_group(r1, us, true)
+  local actions = right_group(controls, us, true)
+  if compact then actions.style.horizontal_spacing = 6 end
   if us.view == "overview" then button(actions, Loc("sankey-collapse-overview"), "overview_reset", Loc("sankey-unfinished-grouping-return-expanded-groups-to-the")) end
   local nh = 0
   for _ in pairs(us.hidden) do nh = nh + 1 end
@@ -786,7 +794,7 @@ local function build_toolbar(bar, us, player)
   zoom_buttons(actions, false, us.render_zoom or 1)
   label_toggle(actions, us)
   settings_button(actions, us)
-  return r1
+  return controls
 end
 
 local function update_size_notice(notice, budget)
@@ -1798,6 +1806,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   SK.defaults(us)
   local keep_controls = (only_auto or refresh_graph) and not full
   local full_chart = not source and us.view ~= "focus" and not us.neighborhood
+  local compact_toolbar = full_chart and W < COMPACT_TOOLBAR_W
+  local layout_height = viewH
+  if compact_toolbar then viewH = math.max(100, viewH - ROW_H) end
   local ribbon_setting = player.mod_settings["ssk-detailed-sankey-ribbons"]
   local detailed_ribbons = not full_chart or (ribbon_setting ~= nil and ribbon_setting.value == true)
   us.detailed_ribbons = detailed_ribbons
@@ -1818,6 +1829,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     or (body and (body.ssk_viewport ~= nil) ~= managed_scroll) then
     c.clear()
     c.add { type = "scroll-pane", name = "ssk_bar", style = "naked_scroll_pane", horizontal_scroll_policy = "auto", vertical_scroll_policy = "auto" }
+    c.ssk_bar.style.height = SK.toolbar_height()
     local body = c
     if with_sidebar then
       body = c.add{type="flow", name="ssk_body", direction="horizontal"}
@@ -1849,7 +1861,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   pane.style.height = viewH
   pane.vertical_scroll_policy = managed_scroll and "never" or cell_chart and "auto" or "auto-and-reserve-space"
   if full_chart then pane.style.width = chart_w end
-  c.ssk_bar.style.height = SK.toolbar_height(us)
+  if not full_chart then c.ssk_bar.style.height = SK.toolbar_height(us) end
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
   if us.view == "focus" and not us.focus then
@@ -1867,7 +1879,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   -- A cell chart lays out inside the width left beside a vertical scrollbar,
   -- so the bar never forces horizontal scrolling; the backdrop still fills the plot.
   local layout_w = cell_chart and chart_w - SCROLLBAR or chart_w
-  local L, model, unchanged = View.build(player, us, layout_w, viewH, source, only_auto and not full and #canvas.children > 0)
+  local L, model, unchanged = View.build(player, us, layout_w, layout_height, source, only_auto and not full and #canvas.children > 0)
   local inspector = full_chart and (with_sidebar and c.ssk_body.ssk_sidebar or c)
   local function update_inspector(layout, read_balance, recipe_icons, fresh)
     local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
@@ -1917,25 +1929,29 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   end
   local strip = c.ssk_bar.ssk_toolbar_strip
   local rows = strip and strip.ssk_toolbar_rows
-  local toolbar = rows and rows.ssk_toolbar_main
-  if not source and (not keep_controls or size_changed or not toolbar or full_chart and not toolbar.ssk_toolbar_middle) then
-    toolbar = build_toolbar(c.ssk_bar, us, player)
+  local compact = rows and rows.ssk_toolbar_compact
+  local controls = rows and (compact or rows.ssk_toolbar_main)
+  local toolbar_changed = full_chart and (compact_toolbar ~= (compact ~= nil) or not (controls and controls.ssk_toolbar_middle))
+  if not source and (not keep_controls or size_changed or not controls or toolbar_changed) then
+    controls = build_toolbar(c.ssk_bar, us, player)
     settings_panel(c, us, L, W, viewH)
   elseif source then
     if not keep_controls or size_changed or (us.settings_open and not c.ssk_settings) then
       settings_panel(c, us, L, W, viewH, source.mode ~= "capacity")
     end
   else
-    local actions = toolbar and toolbar.ssk_toolbar_actions
+    local actions = controls and controls.ssk_toolbar_actions
     if actions and actions.ssk_zoom then
       actions.ssk_zoom.caption = Loc("sankey-chart-zoom", round((scalable_chart and zoom or (us.zoom or 1)) * 100))
     end
   end
   if full_chart then
-    local middle = toolbar.ssk_toolbar_middle
-    local status = middle.ssk_size_notice
-    update_size_notice(status, L.budget)
-    middle.tooltip = L.budget and Loc.join(status.caption, "\n", status.tooltip) or nil
+    local middle = controls.ssk_toolbar_middle
+    local notice = middle.ssk_size_notice
+    local height = SK.toolbar_height() + (compact_toolbar and ROW_H or 0)
+    c.ssk_bar.style.height, controls.parent.parent.style.height = height, height
+    update_size_notice(notice, L.budget)
+    middle.tooltip = L.budget and Loc.join(notice.caption, "\n", notice.tooltip) or nil
   end
   us.last_order = L.order
   us.last_lanes = L.lane_order

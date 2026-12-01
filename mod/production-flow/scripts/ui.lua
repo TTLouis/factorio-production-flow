@@ -2,6 +2,7 @@ local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Cells = require("scripts.cells")
 local CellsUI = require("scripts.cells_ui")
+local CellIntervalUI = require("scripts.cell_train_interval_ui")
 local RailUI = require("scripts.cell_rail_ui")
 local CellOutlines = require("scripts.cell_outlines")
 -- Top-left toolbar button + main window.
@@ -338,7 +339,10 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if id == "cells" then
     us.cells = us.cells or {}
     us.cells.chart = us.cells.chart or {}
-    if only_auto and not CellsUI.rail_view(us.cells)
+    local previous_view = us.cells.view
+    CellsUI.sanitize_view(us.cells)
+    if only_auto and previous_view == us.cells.view and not CellsUI.stale_views(c)
+      and us.cells.view ~= "rate" and not CellsUI.rail_view(us.cells)
       and (CellsUI.mode(us.cells) ~= "measured" or (us.cells.view ~= "map"
         and (us.cells.chart.live == false or us.cells.chart.oversized))) then return end
     us.cells.period, us.cells.sidx = us.period, us.sidx
@@ -392,6 +396,7 @@ end
 
 function UI.sanitize_saved_states()
   for _,us in pairs(storage.ui or {}) do
+    CellsUI.sanitize_view(us.cells)
     MaterialPicker.sanitize_state(us)
     for _,field in ipairs({"fx","bal_fx"}) do
       if type(us[field])=="table" then MaterialPicker.sanitize_state(us[field]) end
@@ -485,6 +490,8 @@ function UI.open(player, size)
   local history=tb.add{type="label",name="ssk_history"}
   history.style.font="default-small-bold";history.style.font_color={1,0.82,0.35}
   history.style.maximal_width=190
+  history.style.single_line=true
+  history.style.horizontally_squashable=true
   history.style.left_margin,history.style.right_margin=8,8
   action_button("utility/list_view", Loc("cells-title"), "cells")
   action_button("utility/questionmark", Loc("ui-help-controls-calculations-stock-alerts-and-chart"), "help")
@@ -784,6 +791,15 @@ function UI.on_click(e)
   if RateCard.on_click(player, el, us) then return true end
   if e.alt and tags.ssk_card_material then
     return RateCard.toggle(player, us, tags.ssk_card_material)
+  end
+  if us.tab_id == "cells" and tags.ssk_interval_edit then
+    CellIntervalUI.edit_other(el)
+    return true
+  end
+  if us.tab_id == "cells" and (tags.ssk_ui == "cell_interval_refresh"
+    or (CellsUI.SHOW_RATE_CALCULATOR and tags.ssk_rate == "refresh")) then
+    UI.refresh(player)
+    return true
   end
   if us.tab_id == "cells" and CellsUI.rail_view(us.cells) and RailUI.on_click(tags, us.cells) then
     UI.refresh(player)
@@ -1240,9 +1256,9 @@ function UI.on_tab_changed(e)
     return true
   end
   if f.name == "ssk_cell_views" and us.tab_id == "cells" then
-    local index = f.selected_tab_index
+    local view_id = (f.tags.view_ids or {})[f.selected_tab_index]
     close_chart_settings(us)
-    us.cells.view = index == 2 and "map" or index == 3 and "train_stops" or index == 4 and "train_history" or nil
+    us.cells.view = view_id ~= "flow" and view_id or nil
     UI.refresh(player)
     return true
   end
@@ -1347,8 +1363,14 @@ function UI.on_value_changed(e)
   return MachineStatus.on_value_changed(player, el)
 end
 
+function UI.on_confirmed(e)
+  local us = ustate(e.player_index)
+  if us.tab_id == "cells" then return CellIntervalUI.confirm_other(e.element) end
+end
+
 function UI.on_text_changed(e)
   local us=ustate(e.player_index)
+  if us.tab_id == "cells" and CellIntervalUI.change_other(e.element, us.cells) then return true end
   if us.tab_id=="transfers" and TransportHistoryUI.on_text_changed(e,us) then
     UI.refresh(game.get_player(e.player_index));return true
   end

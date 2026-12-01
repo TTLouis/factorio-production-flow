@@ -27,7 +27,8 @@ the layout of dense charts are still being refined.
 - **Focus.** Trace upstream and downstream recipe connections for one material.
 - **Cells.** Group machines into production cells and subdivisions, compare
   measured throughput with capacity, and follow linked train stops, their
-  buffer stock, and cargo history.
+  buffer stock, and cargo history. Hover a train-rate label or value to see
+  what it means and how it was calculated.
 - **Full Sankey.** Explore the recipe network on the selected surface. The Chart
   overview outlines the visible area as you pan and zoom. Click a material in
   the overview to jump to it. Selecting a material pins its rate card and dims
@@ -70,6 +71,9 @@ and place it in your Factorio mods directory.
 Open Production Flow in-game, select a surface, and inspect a Balance row with
 its magnifier button. Expand inputs to follow its recipe chain upstream.
 In Focus, use the magnifier in the toolbar to search for an item or fluid.
+
+Production Flow follows your Factorio language setting. Available languages are
+English, Simplified Chinese, Traditional Chinese, Russian, Ukrainian, and Belarusian.
 
 ## What the charts measure
 

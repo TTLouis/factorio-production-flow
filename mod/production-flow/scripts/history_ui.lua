@@ -156,7 +156,7 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
   local products = uses.add { type = "table", name = "ssk_history_products", column_count = 4 }
   products.style.horizontal_spacing = 8
   local cell_width = math.floor((chart_width - 24) / 4)
-  local rate_width = math.min(52, math.floor(cell_width * 0.45))
+  local rate_width = math.min(76, math.floor(cell_width * 0.55))
   for i = 1, 4 do
     local product = row(products, Loc.join("ssk_history_use_", i))
     label(product, "material_name", "", nil, cell_width - rate_width - 4)

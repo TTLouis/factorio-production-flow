@@ -116,10 +116,10 @@ class LocalizationTests(unittest.TestCase):
                 (folder / 'locale.cfg').write_text('[production-flow]\na=' + text, encoding='utf-8')
             target = Path(directory) / 'target'
             (target / 'scripts').mkdir(parents=True)
-            with patch('localization_check.MOD', mod), patch('localization_check.validate', return_value=({'production-flow.a': 'Recorded __1__'}, 2)):
-                install_native_support(target, 'zh-CN')
+            with patch('localization_check.validate', return_value=({'production-flow.a': 'Recorded __1__'}, 2)):
+                install_native_support(target, 'zh-CN', mod)
                 with self.assertRaisesRegex(ValueError, 'Unknown shipped locale'):
-                    install_native_support(target, '../not-a-locale')
+                    install_native_support(target, '../not-a-locale', mod)
             self.assertIn('Recorded __1__', (target / 'scripts/test_locale.lua').read_text(encoding='utf-8'))
             self.assertIn('已记录 __1__', (target / 'scripts/test_locale_target.lua').read_text(encoding='utf-8'))
             self.assertEqual((target / 'scripts/test_locale_language.lua').read_text(), 'return "zh-CN"\n')

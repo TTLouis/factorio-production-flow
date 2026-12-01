@@ -200,8 +200,8 @@ is built during setup and rebuilt on configuration changes. The estimate uses
 the burning item or a unique compatible fuel among the cell's products and
 selected inputs. Fuel the cell can supply from its own production returns to
 the consuming recipes on a separate line. A shortfall appears as external
-running fuel when that fuel is a selected input. Cold-start fuel is called
-out separately. Measured displays recorded crafts and does not estimate the
+running fuel when that fuel is a selected input. The estimate excludes
+cold-start fuel. Measured displays recorded crafts and does not estimate the
 historical fuel burn.
 
 Sankey charts use the same thin arrows for recipe cycles, reversing recipes
@@ -328,9 +328,8 @@ Player-facing text follows [localization.md](localization.md). The normal Lua
 runner also validates locale keys, parameters and catalog coverage, runs the
 validator's Python regression tests, and exercises native LocalisedString shapes
 in the Lua UI tests. Native graphical save phases additionally translate every
-key and plural test case through Factorio itself. Use `--language zh-CN` with a
-fresh stage to validate Simplified Chinese, or `--language zh-TW` for Traditional
-Chinese; the default is English. The runner
+key and plural test case through Factorio itself. Use `--language` with a fresh
+stage to select any shipped catalog. The default is English. The runner
 records the actual client locale and preserves phase-specific screenshots.
 
 The prototype rename to production-flow makes it a separate mod from the old

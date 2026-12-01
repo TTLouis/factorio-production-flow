@@ -9,6 +9,7 @@ import subprocess
 import time
 
 from gui_interaction import PROFILE, ROOT, TESTS, digest
+from localization_check import install_native_support
 
 
 def is_complete_png(path):
@@ -23,6 +24,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", default="D:/SteamLibrary/steamapps/common/Factorio/bin/x64/Factorio.exe")
     parser.add_argument("--space-age", action="store_true", help="Include a native Bioflux burner loop")
+    languages = sorted(path.name for path in (ROOT / "mod/production-flow/locale").iterdir() if path.is_dir())
+    parser.add_argument("--language", choices=languages, default="en", help="Client language for native rendering")
     args = parser.parse_args()
     exe = Path(args.exe).resolve()
     stage = TESTS / "out" / datetime.now().strftime("cells-native-%Y%m%d-%H%M%S-%f")
@@ -35,11 +38,13 @@ def main():
     before = {str(path): digest(path) for path in protected if path.is_file()}
     manifest = {
         "engine": subprocess.check_output([str(exe), "--version"], text=True),
+        "language": args.language,
         "source_sha256": {path.relative_to(target).as_posix(): digest(path)
                           for path in target.rglob("*") if path.is_file()},
         "fixture_sha256": digest(TESTS / "cells_native.lua"),
         "profile_sha256": before,
     }
+    install_native_support(target, args.language, mod=target)
     shutil.copyfile(TESTS / "cells_native.lua", target / "scripts/cells_native.lua")
     # Read the engine's data-stage shortcut prototype. The runtime shortcut
     # API only reports availability for shortcuts with the "lua" action.
@@ -51,13 +56,19 @@ assert(shortcut.action == "spawn-item" and shortcut.item_to_spawn == selection.t
 assert(not shortcut.technology_to_unlock)
 local tip = assert(data.raw["tips-and-tricks-item"]["production-flow-create-cell"])
 assert(tip.simulation and tip.category == "production-flow" and tip.starting_status == "unlocked" and data.raw["tips-and-tricks-item-category"][tip.category])
+local loader = table.deepcopy(data.raw["loader-1x1"]["loader-1x1"])
+loader.name, loader.container_distance = "ssk-train-test-loader", 0.75
+data:extend {loader}
 """)
     control = target / "control.lua"
     hook = "  ForceScope.each(tick_team, e.tick)"
+    translation_hook = "Cells.on_string_translated(e); UI.on_string_translated(e) end)"
     text = control.read_text(encoding="utf-8")
     assert text.count(hook) == 1
-    control.write_text('local CellTest = require("scripts.cells_native")\n' +
-                       text.replace(hook, hook + "\n  CellTest.tick(UI)"), encoding="utf-8")
+    assert text.count(translation_hook) == 1
+    text = text.replace(hook, hook + "\n  CellTest.tick(UI)")
+    text = text.replace(translation_hook, "CellTest.on_translated(e); " + translation_hook)
+    control.write_text('local CellTest = require("scripts.cells_native")\n' + text, encoding="utf-8")
     enabled = {"base", "production-flow"}
     bundled = ("space-age", "elevated-rails", "quality", "recycler")
     if args.space_age:
@@ -69,6 +80,7 @@ assert(tip.simulation and tip.category == "production-flow" and tip.starting_sta
     (stage / "config.ini").write_text(
         f"[path]\nread-data={exe.parents[2].as_posix()}/data\nwrite-data={stage.as_posix()}\n"
         "[graphics]\nfull-screen=false\n[other]\nautosave-interval=0\n[interface]\nui-scale-mode=manual-pixels\ncustom-ui-scale=1\n"
+        f"[general]\nlocale={args.language}\n"
         "[sound]\nmaster-muted=true\nmaster-volume=0\n")
     (stage / "map-gen.json").write_text(json.dumps({"width": 64, "height": 64, "seed": 3, "peaceful_mode": True}))
     common = [str(exe), "--config", str(stage / "config.ini"), "--mod-directory", str(stage / "mods"), "--disable-audio"]
@@ -110,14 +122,32 @@ assert(tip.simulation and tip.category == "production-flow" and tip.starting_sta
                 markers.append("TEAM CELLS NATIVE PASS")
                 markers.append("SPECTATOR FORCE PICKER PASS")
                 markers.append("SPECTATOR HELP PASS")
+                markers.append("LOCALIZATION NATIVE PASS")
                 if args.space_age:
                     names.extend(("bioflux-fuel.png", "bioflux-fuel-markers.png", "bioflux-editor.png", "bioflux-inputs.png"))
                     markers.append("CELL BIOFLUX FUEL PASS")
+                names.extend(("train-rate-inputs.png", "train-rate-outputs.png", "train-rate-overflow.png",
+                              "station-buffer-selector.png", "station-bidirectional-switch.png",
+                              "history-bidirectional-all.png", "history-bidirectional-filtered.png", "history-shared-berth.png",
+                              "history-shared-tooltips.png", "history-unknown-tooltips.png", "history-shared-dwell.png"))
+                names.extend(f"review-{view}.png" for view in
+                             ("train_stops", "train_history", "train-tooltips", "cells_flow", "balance", "focus", "sankey"))
+                if args.space_age:
+                    names.append("review-transfers.png")
+                    markers.append("STACKED TRANSFER NATIVE PASS")
+                markers.extend(("CELLS SUBTAB FALLBACK NATIVE PASS", "TRAIN LOADER NATIVE PASS",
+                                "STATION RATES NATIVE PASS", "TRAIN RATES NATIVE PASS",
+                                "FLUID ARRIVAL UNLOAD DEPARTURE NATIVE PASS", "TRAIN DIRECTIONAL TARGET NATIVE PASS",
+                                "TRAIN HISTORY SHARED HANDOFF NATIVE PASS"))
                 screenshots = [stage / "script-output/cells" / name for name in names]
                 while time.monotonic() < deadline:
                     output = log.read_text(encoding="utf-8", errors="replace")
                     if all(marker in output for marker in markers) and all(is_complete_png(p) for p in screenshots):
+                        assert f"messages and plural cases; language={args.language}" in output
                         manifest["screenshots_sha256"] = {path.name: digest(path) for path in screenshots}
+                        for line in output.splitlines():
+                            if any(marker in line for marker in markers) or "STACKED TRANSFER " in line:
+                                print(line)
                         break
                     if game.poll() is not None or "Error while running" in output:
                         raise RuntimeError(output[-5000:])

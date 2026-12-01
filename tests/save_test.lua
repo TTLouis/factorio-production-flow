@@ -470,9 +470,12 @@ local function seed_transfer_preview(fixture, force, platform_end, nauvis)
     state.endpoints[surface.index] = ep
     return ep
   end
+  local function planet_endpoint(name)
+    return endpoint(game.surfaces[name] or game.planets[name].create_surface())
+  end
   platform_end = platform_end or endpoint(fixture.hub.surface)
   nauvis = nauvis or endpoint(game.surfaces.nauvis)
-  local vulcanus, fulgora, gleba = endpoint(game.surfaces.vulcanus), endpoint(game.surfaces.fulgora), endpoint(game.surfaces.gleba)
+  local vulcanus, fulgora, gleba = planet_endpoint("vulcanus"), planet_endpoint("fulgora"), planet_endpoint("gleba")
   local records = {}
   for i=0,state.count-1 do
     records[#records+1] = state.history[(state.first-1+i)%capacity+1]
@@ -625,7 +628,7 @@ local function exercise_transfers(UI, player, root, us, case)
       "Flow must show the first five items with a full manifest on hover")
     local node=assert(find_named(panel,"ssk_transfer_platform_node"))
     assert(node.stats.loaded and node.stats.made and node.stats.unloaded and node.stats.kept
-      and node.stats.children[2]==node.stats.made,"Platform node stats must run in flow order and end with Kept aboard")
+      and node.stats.children[2]==node.stats.made,"Platform node stats must run in flow order and end with estimated cargo balance")
     assert(find_named(panel,"ssk_transfer_plot"),
       "Flow needs its platform node and native ribbon rendering")
     local arrow=assert(find_named(panel,"ssk_transfer_ribbon_loaded_1_1"),"Transfers is missing its ribbon hover target")
@@ -814,6 +817,11 @@ local function exercise_diagnostics(UI, player, root, us, case)
 end
 
 function T.tick(UI, Sampler)
+  local player = game.get_player(1)
+  if player and player.controller_type == defines.controllers.cutscene then
+    player.exit_cutscene()
+    return
+  end
   start = start or game.tick
   local elapsed = game.tick - start
   if mode == "history" then

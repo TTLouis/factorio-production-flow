@@ -17,6 +17,22 @@ local Neighborhood = TREQ("scripts.neighborhood")
 
 local player = game.players[1]
 
+do
+  assert(table.concat(CellsUI.view_ids(false), ",") == "flow,map")
+  assert(table.concat(CellsUI.view_ids(true), ",") == "flow,map,train_stops,train_history")
+  local UI = TREQ("scripts.ui")
+  local original_ui = storage.ui
+  storage.ui = {{cells = {view = "rate", selected = 7}}, {cells = {view = "rate_calc"}},
+    {cells = {view = "train_history"}}, {cells = {view = "map"}}, {}}
+  UI.sanitize_saved_states()
+  assert(storage.ui[1].cells.view == nil and storage.ui[1].cells.selected == 7)
+  assert(storage.ui[2].cells.view == nil and storage.ui[3].cells.view == "train_history")
+  assert(storage.ui[4].cells.view == "map" and storage.ui[5].cells == nil)
+  assert(CellsUI.stale_views({ssk_cell_split = {tags = {}}}), "A saved pane still showing Rate Calc must rebuild")
+  storage.ui = original_ui
+  print("CELLS SUBTAB PASS: hidden in both scopes and stale per-player selections default to Flow")
+end
+
 -- 1. ChestStock: sorted multi-surface 1/tick discovery, mid-discovery surface delete, single-surface fast path
 do
   local saved_cs, saved_stock, saved_surfaces = storage.chest_stock, storage.stock, game.surfaces

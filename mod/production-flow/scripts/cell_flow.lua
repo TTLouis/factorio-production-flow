@@ -1,5 +1,6 @@
 local ForceScope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
+local MachineRate = require("scripts.cell_rate_machine")
 local Capacity = require("scripts.cell_capacity")
 local Ratio = require("scripts.cell_ratio")
 local Sampler = require("scripts.sampler")
@@ -117,6 +118,47 @@ function Flow.measured_rates(record, period, exclusive, since, pre_sources, pre_
     end
   end
   return rates, seconds, requested
+end
+
+-- Signed external rates, after subtracting production used inside the cell.
+function Flow.boundary_rates(record, mode, period, ports)
+  local members = Cells.members(record)
+  if mode == "capacity" then
+    return MachineRate.net(record, members, ports)
+  end
+  local rates, seconds = Flow.measured_rates(record, period, false)
+  if seconds <= 0 then return nil, seconds end
+  local net = {}
+  Capacity.flows(rates,
+    function(_, key, amount) net[key] = (net[key] or 0) - amount end,
+    function(_, key, amount) net[key] = (net[key] or 0) + amount end)
+  -- Craft counters do not measure fuel burned. Avoid reporting zero demand or
+  -- a known surplus for a boundary fuel that a member could have consumed.
+  local burners = storage.cell_burner_prototypes or Capacity.index()
+  local categories = {}
+  for _, member in pairs(members) do
+    local burner = burners[member.name]
+    for category in pairs(burner and burner.fuel_categories or {}) do categories[category] = true end
+  end
+  if next(categories) then
+    for _, side in ipairs(Cells.SIDES) do
+      for key in pairs(ports[side]) do
+        local item = key:sub(1, 5) == "item/" and prototypes.item[key:sub(6)]
+        for _, category in ipairs(item and item.fuel_categories or {}) do
+          if categories[category] then net[key] = false; break end
+        end
+      end
+    end
+  end
+  return net, seconds
+end
+
+function Flow.capacity_warning(meta)
+  if not meta or meta.status == "ok" then return nil end
+  if meta.reason == "complex" then return Loc("cells-rate-complex") end
+  if meta.reason == "infeasible" then return Loc("cells-rate-infeasible") end
+  if meta.reason == "unbounded" then return Loc("cells-rate-unbounded") end
+  return Loc("cells-rate-numerical")
 end
 
 -- Share of capacity in use, weighted by crafting time so recipes of different

@@ -165,11 +165,11 @@ function I.fill(parent,player,surface,period,state,width,height,data,endpoints)
     local af,bf=not not favs["item/"..a],not not favs["item/"..b]
     if af~=bf then return af end;return a<b
   end)
-  local query=(state.items_search or ""):lower()
+  local query=Loc.search_lower(state.items_search or "")
   local visible={}
   for _,name in ipairs(names) do
     local translated=state.items_names and state.items_names[name] or name:gsub("%-"," ")
-    if query=="" or translated:lower():find(query,1,true) or name:lower():find(query,1,true) then visible[#visible+1]=name end
+    if query=="" or Loc.search_lower(translated):find(query,1,true) or name:lower():find(query,1,true) then visible[#visible+1]=name end
   end
   local trusted=ForceScope.view(player)==ForceScope.force() and (not state.quality or state.quality=="all")
   local rows,seconds,stock,known={},0,{},false

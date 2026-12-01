@@ -1,4 +1,4 @@
--- Test-only English resolver. Runtime code always leaves translation to Factorio.
+-- Test-only catalog resolver. Runtime code leaves translation to Factorio.
 return function(catalog)
   local resolve
   local function known(value)
@@ -27,10 +27,16 @@ return function(catalog)
       index = tonumber(index)
       assert(value[index + 1] ~= nil, "Missing plural parameter: " .. key)
       used[index] = true
-      local count, fallback = tonumber(resolve(value[index + 1]))
+      local number = resolve(value[index + 1])
+      local count, fallback = tonumber(number)
       for rule, text in choices:gmatch("([^=|]+)=([^|]*)") do
-        if rule == tostring(count) then return text end
-        if rule == "rest" then fallback = text end
+        for condition in rule:gmatch("[^,]+") do
+          local suffix = condition:match("^ends in (%d+)$")
+          if condition == "rest" then fallback = text end
+          if count and (tonumber(condition) == count or suffix and number:sub(-#suffix) == suffix) then
+            return text
+          end
+        end
       end
       return assert(fallback, "Missing plural fallback: " .. key)
     end)

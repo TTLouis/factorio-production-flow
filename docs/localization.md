@@ -1,13 +1,11 @@
 # Localization
 
 English is the source catalog in `mod/production-flow/locale/en/locale.cfg`.
-The mod includes English (`en`), Simplified Chinese (`zh-CN`) and Traditional
-Chinese (`zh-TW`). Additional languages can be selected and reviewed separately
-without changing the runtime interface code.
+The mod includes English (`en`), Simplified Chinese (`zh-CN`), Traditional
+Chinese (`zh-TW`), Russian (`ru`), Ukrainian (`uk`), and Belarusian (`be`).
+Each catalog covers the interface, settings, help, tutorials, tooltips, and alerts.
 
-The original 528 keys are translated in both Chinese catalogs. One shared rate
-format key also localizes the History usage readout, bringing each catalog to 529
-keys. Both Chinese catalogs use `/秒` and “每秒”. Simplified Chinese uses `/分钟`
+Both Chinese catalogs use `/秒` and “每秒”. Simplified Chinese uses `/分钟`
 for per-minute values, compact durations in 时/分/秒 and longer durations in
 小时/分钟/秒. SI prefixes and mass symbols such as `k`, `M`, `G`, `g`, `kg`
 and `t` remain conventional symbols.
@@ -35,6 +33,13 @@ Simplified Chinese follows the installed Factorio 2.1.24 catalogs under
 The brand name Production Flow and player-entered names remain unchanged.
 Warnings keep the distinction between measured shortages and estimated activity
 hints; they do not turn a possible cause into a diagnosis.
+
+The Russian, Ukrainian, and Belarusian catalogs follow the corresponding
+Factorio game terms for items, equipment, and surfaces. Each uses native plural
+rules that check 11–14 before the last digit, including in cargo and material
+counts. Space Exploration 0.7.64 supplies its own Russian and Ukrainian object
+names. In Belarusian, Space Exploration names supplied directly by that mod use
+its fallback language.
 
 ## Runtime text
 
@@ -75,6 +80,9 @@ independent messages, rich-text decorations or lists. They preserve nested
 LocalisedStrings and split long lists into groups of at most 20 parameters.
 Keep layout-only spaces outside locale entries. Avoid Lua concatenation,
 `string.format("%s", ...)`, `tostring()` or `table.concat()` on localized values.
+
+For case-insensitive search of translated names, use `Loc.search_lower` for both
+the displayed name and query. It uses Factorio's multilingual casing.
 
 GUI names, tags, sort keys, cache signatures, saved selections and recipe/material
 identities must use raw IDs or data, never translated names or LocalisedStrings.
@@ -119,12 +127,10 @@ zero, singular and plural values, using the selected client language. They
 require `LOCALIZATION NATIVE PASS` before completing and record the actual client
 locale in their evidence. Existing behavioural assertions resolve English
 independently, so they still test the same calculations and controls while the
-client renders Chinese. All resolvers and probes are injected only into the
-isolated test copy after its clean candidate archive is created, and are excluded
-from installable packages.
+client renders the selected language. The native runners inject resolvers and
+probes into the isolated test copy after creating its clean candidate archive.
 
-The native runner defaults to English. Select Simplified Chinese with `--language zh-CN`
-or Traditional Chinese with `--language zh-TW`
+The native runner defaults to English. Select the language with `--language`
 when creating a fresh stage and keep that argument on later phases:
 
 ```powershell
@@ -134,7 +140,19 @@ python tests/save_test.py --stage "$saveStage" --language zh-CN --phase picker
 python tests/save_test.py --stage "$saveStage" --language zh-CN --phase history-view
 ```
 
-Use `--language zh-TW` throughout a separate fresh stage for Traditional Chinese.
+The chart, Cells, and Space Exploration fixture runners accept the same option:
+
+```powershell
+python tests/gui_interaction.py --language ru --scales 1
+python tests/cells_native.py --language ru --space-age
+python tests/se_transport_fixture.py --capture --focused-capture --language ru
+```
+
+Use separate stages for `uk` and `be`. The chart runner verifies Russian,
+Ukrainian, and Belarusian case folding and checks native plural outputs for
+values such as 11, 14, 21, and 22.
+Use the same option with the [Cells rail fixture](development.md) to review
+train stops and history on a compatible modded save.
 
 Use the actual stage printed by the runner. Reusing a stage with a different
 language is rejected to preserve its earlier evidence. Screenshots are retained

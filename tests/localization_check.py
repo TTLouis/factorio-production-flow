@@ -218,7 +218,13 @@ def install_native_support(target, language="en", mod=MOD):
     probes = []
     for key, value in sorted(catalog.items()):
         count = len(parameters(value))
-        for n in ([0, 1, 2] if "__plural_for_parameter_" in value else [2]):
+        target_value = translated[key]
+        numbers = [2]
+        if "__plural_for_parameter_" in target_value:
+            numbers = [0, 1, 2]
+            if "ends in " in target_value:
+                numbers += [5, 11, 12, 13, 14, 21, 22, 111, 114]
+        for n in numbers:
             probes.append("{" + ",".join([quoted(key), *[quoted(str(n)) for _ in range(count)]]) + "}")
     (target / "scripts/test_locale_probes.lua").write_text(
         "return {\n" + ",\n".join(probes) + "\n}\n", encoding="utf-8")

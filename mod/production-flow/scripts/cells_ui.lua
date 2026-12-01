@@ -6,9 +6,11 @@ local Loc = require("scripts.locale")
 local SK = require("scripts.sankey_ui")
 local Sampler = require("scripts.sampler")
 local Su = require("scripts.surfaces")
+local RateUI = require("scripts.cell_rate_ui")
 local RailUI = require("scripts.cell_rail_ui")
 
 local UI = {}
+UI.SHOW_RATE_CALCULATOR = false
 -- Vanilla tab strip and its top content padding, as on the Balance tab.
 local TAB_HEADER = 48
 local VIEW_PADDING = 8
@@ -385,6 +387,30 @@ function UI.rail_view(state)
   return state and (state.view == "train_stops" or state.view == "train_history")
 end
 
+function UI.sanitize_view(state)
+  if not state then return end
+  local view = state.view
+  if view == "inputs" or view == "outputs" then
+    state.view = "train_history"
+  elseif view ~= "map" and not UI.rail_view(state) and not (UI.SHOW_RATE_CALCULATOR and view == "rate") then
+    state.view = nil
+  end
+end
+
+function UI.stale_views(container)
+  local split = container.ssk_cell_split
+  return split and split.tags.ssk_cell_rate_enabled ~= UI.SHOW_RATE_CALCULATOR
+end
+
+function UI.view_ids(has_rail)
+  local ids = UI.SHOW_RATE_CALCULATOR and {"flow", "rate", "map"} or {"flow", "map"}
+  if has_rail then
+    ids[#ids + 1] = "train_stops"
+    ids[#ids + 1] = "train_history"
+  end
+  return ids
+end
+
 function UI.fill(player, container, state, width, height, full, only_auto)
   local force_data = ForceScope.data()
   -- Like the other tabs, Cells shows the surface chosen in the window header.
@@ -405,16 +431,18 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   if state.scope and not state.selected then state.selected = state.scope end
   local stops, rail_groups = RailUI.scope(records, ids, state.selected)
   local has_rail = next(stops) ~= nil
+  UI.sanitize_view(state)
   if not has_rail and UI.rail_view(state) then state.view = nil end
   local side = math.min(236, math.floor(width * 0.32))
   local view_width, view_height = width - side - 8, height - TAB_HEADER
   local content_width, content_height = view_width - 2 * VIEW_PADDING, view_height - 2 * VIEW_PADDING
   local split = container.ssk_cell_split
-  if full or not split or split.tags.ssk_cells_view_padding ~= VIEW_PADDING or state.had_rail ~= has_rail then
+  if full or not split or UI.stale_views(container) or split.tags.ssk_cells_view_padding ~= VIEW_PADDING
+    or not split.ssk_cell_views.tags.view_ids or state.had_rail ~= has_rail then
     state.had_rail, state.listed = has_rail, nil
     container.clear()
     split = container.add { type = "flow", name = "ssk_cell_split", direction = "horizontal",
-      tags = { ssk_cells_view_padding = VIEW_PADDING } }
+      tags = { ssk_cells_view_padding = VIEW_PADDING, ssk_cell_rate_enabled = UI.SHOW_RATE_CALCULATOR } }
     split.style.horizontal_spacing = 8
     local list = split.add { type = "frame", name = "ssk_cell_sidebar", style = "inside_shallow_frame", direction = "vertical" }
     list.style.width = side
@@ -429,19 +457,25 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     bar.add { type = "sprite-button", name = "ssk_cell_new_button", style = "tool_button",
       sprite = "utility/add", tooltip = Loc.join(Loc("cells-tool-description"), "\n", Loc("cells-tips-link")),
       tags = { ssk_ui = "cell_new" } }
-    -- Flow charts the cells; Map shows where they are, like Balance's Flow and History.
     local views = split.add { type = "tabbed-pane", name = "ssk_cell_views", style = "tabbed_pane_with_no_side_padding",
-      tags = { ssk_ui = "cell_views" } }
+      tags = { ssk_ui = "cell_views", view_ids = UI.view_ids(has_rail) } }
     views.style.top_margin = 0
     -- A fixed width keeps wide cells inside the window; the chart scrolls instead.
     views.style.width = view_width
     local flow_tab = views.add { type = "tab", caption = Loc("help-flow"), tooltip = Loc("cells-flow-tab") }
     local right = views.add { type = "frame", name = "ssk_cell_chart", style = "inside_deep_frame", direction = "vertical" }
     views.add_tab(flow_tab, right)
+    local panels = {right}
+    if UI.SHOW_RATE_CALCULATOR then
+      local rate_tab = views.add { type = "tab", caption = Loc("cells-rate-tab") }
+      local rates = views.add { type = "frame", name = "ssk_cell_rate", style = "inside_deep_frame", direction = "vertical" }
+      views.add_tab(rate_tab, rates)
+      panels[#panels + 1] = rates
+    end
     local map_tab = views.add { type = "tab", name = "ssk_cell_map_tab", caption = Loc("cells-map"), tooltip = Loc("cells-map-tab") }
     local map = views.add { type = "frame", name = "ssk_cell_map", style = "inside_deep_frame", direction = "vertical" }
     views.add_tab(map_tab, map)
-    local panels = {right, map}
+    panels[#panels + 1] = map
     if has_rail then
       for _, spec in ipairs({
         { "ssk_cell_train_stops", Loc("rail-stops") },
@@ -493,8 +527,16 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   actions.ssk_cell_delete_button.enabled = state.selected ~= nil
   local children = (force_data.production_cells and force_data.production_cells.children) or {}
   local items, nav, signature, expanded = { (#path > 0 and Loc("cells-return-all") or Loc("cells-all")) }, { { depth = 0, ancestor = #path > 0 } }, {}, false
+  local function add_cell_name(id, missing, has_children)
+    local record = records[id]
+    local icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
+    local name = (missing and "[img=utility/warning_icon] " or "")
+      .. (icon and "[img=" .. icon .. "] " or "") .. (record.name or "")
+    items[#items + 1] = name
+    signature[#signature + 1] = id .. (has_children and "+" or "") .. name
+  end
   for i = 1, #path - 1 do
-    items[#items + 1] = records[path[i]].name
+    add_cell_name(path[i])
     nav[#nav + 1] = { id = path[i], depth = i, ancestor = true }
   end
   -- Under the returns, the cell being shown stays selectable as a whole.
@@ -504,12 +546,10 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     signature[#signature + 1] = "whole" .. records[state.scope].name
   end
   for _, id in ipairs(ids) do
-    local missing = Cells.missing(records[id])
-    items[#items + 1] = missing > 0 and Loc.join("[img=utility/warning_icon] ", records[id].name) or records[id].name
     local has_children = children[id] and #children[id] > 0
+    add_cell_name(id, Cells.missing(records[id]) > 0, has_children)
     nav[#nav + 1] = { id = id, expandable = has_children }
     expanded = expanded or has_children
-    signature[#signature + 1] = id .. (missing > 0 and "!" or "") .. (has_children and "+" or "") .. records[id].name
   end
   local listed = table.concat(signature, ",") .. ":" .. table.concat(path, ",")
   local rows = sidebar.ssk_cell_list
@@ -578,8 +618,9 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   else
     Outlines.clear(player.index, "map")
   end
-  views.selected_tab_index = state.view == "map" and 2
-    or state.view == "train_stops" and 3 or state.view == "train_history" and 4 or 1
+  for index, id in ipairs(views.tags.view_ids) do
+    if id == (state.view or "flow") then views.selected_tab_index = index; break end
+  end
   if view then
     local map = views.ssk_cell_map
     local bar = map.ssk_cell_map_bar
@@ -594,11 +635,18 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   if UI.rail_view(state) then
     local panel = state.view == "train_stops" and views.ssk_cell_train_stops or views.ssk_cell_train_history
     state.rail = state.rail or {}
-    RailUI.render(player, panel, stops, rail_groups, state, content_width, content_height)
+    RailUI.render(player, panel, stops, rail_groups, state, content_width, content_height,
+      state.selected and records[state.selected], only_auto)
     state.rendered_selection = false
     return
   end
   if state.view == "map" then state.rendered_selection = false; return end
+  if state.view == "rate" then
+    local panel, selected = views.ssk_cell_rate, state.selected and records[state.selected]
+    RateUI.render(panel, selected, state.period, content_width, only_auto)
+    state.rendered_selection = false
+    return
+  end
   local mode = UI.mode(state)
   local graph = Flow.build(state.selected, { mode = mode, period = state.period, surface = state.sidx, scope = state.scope })
   graph.chart_zoom = true

@@ -1,20 +1,37 @@
 -- Private native fixture. Dispatches registered handlers using real GUI and entities.
 local T = {}
+local Handoff = require("scripts.cell_train_handoff")
+local RateTips = require("scripts.cell_train_rate_tips")
 local RecipeDetails = require("scripts.recipe_details")
 local Selection = require("shared.cell_selection")
 local Sprites = require("shared.sprites")
 local Palette = require("shared.palette")
 local Flow = require("scripts.cell_flow")
 local Scope = require("scripts.force_scope")
+local MachineRate = require("scripts.cell_rate_machine")
 local Cells = require("scripts.cells")
 local Sampler = require("scripts.sampler")
 local CellsUI = require("scripts.cells_ui")
+local Rail = require("scripts.cell_rail")
+local RailUI = require("scripts.cell_rail_ui")
+local compact_number = require("scripts.compact_number")
 local Model = require("scripts.model")
 local View = require("scripts.view")
 local Sankey = require("scripts.sankey_ui")
+local NativeLocale = require("scripts.test_locale_native")
+local expected_names, name_requests = {}, {}
 -- The construction checks assert full-speed rates; measured rates are checked
 -- separately once the machines have run on real ingredients.
 local CAPACITY = {mode = "capacity"}
+
+function T.on_translated(event)
+  NativeLocale.on_translated(event)
+  local key = name_requests[event.id]
+  if key then
+    assert(event.translated, "Missing native prototype translation: " .. key)
+    expected_names[key] = event.result
+  end
+end
 
 local function find(parent, key, value, part)
   if parent.tags[key] == value and (not part or parent.tags.part == part) then return parent end
@@ -66,6 +83,37 @@ local function screenshot(player, name)
     resolution = {1920, 1080}, show_gui = true, force_render = true}
 end
 
+local function tooltip_preview(player, fields, separate)
+  local preview = player.gui.screen.add {type = "flow", name = "ssk_audit_tooltip_preview",
+    direction = separate and "horizontal" or "vertical"}
+  preview.location = {180, 145}
+  local column = preview
+  if not separate then column = preview.add {type = "frame", direction = "vertical"} end
+  for _, field in ipairs(fields) do
+    if separate then column = preview.add {type = "frame", direction = "vertical"} end
+    local label = column.add {type = "label", caption = field}
+    label.style.single_line, label.style.maximal_width, label.style.bottom_margin = false, separate and 360 or 440, 8
+  end
+end
+
+local function check_directional_history(panel)
+  local checked = {}
+  local reason = "production-flow.cells-interval-directional-unknown"
+  local function check(element)
+    local tags = element.tags
+    if tags.ssk_interval_card == "item/iron-gear-wheel" then
+      for _, field in ipairs({"required_rate", "required", "measured_rate"}) do
+        local metric = element.comparison[field]
+        assert(metric.caption == "—" and metric.tooltip[1] == reason, field)
+      end
+      checked[tags.side] = true
+    end
+    for _, child in ipairs(element.children) do check(child) end
+  end
+  check(panel)
+  assert(checked.inputs and checked.outputs, "Both directional history cards must be shown")
+end
+
 local function dense_chart()
   local graph = { nodes = {}, links = {}, columns = { "Inputs", "Outputs" }, chart_zoom = true, mode = "measured" }
   for i = 1, 152 do
@@ -114,6 +162,28 @@ local function has_caption(element, key)
   if type(caption) == "table" and caption[1] == key then return true end
   for _, child in ipairs(element.children) do if has_caption(child, key) then return true end end
   return false
+end
+
+local function assert_tooltips(grid)
+  for _, entry in ipairs(grid.children) do
+    if entry.caption ~= "" or entry.type == "textfield" then
+      assert(type(entry.tooltip) == "table" and #entry.tooltip > 0, "Missing tooltip for " .. entry.name)
+    end
+  end
+end
+
+local function current_view(pane)
+  return pane.tags.view_ids[pane.selected_tab_index]
+end
+
+local function select_view(pane, view)
+  for index, id in ipairs(pane.tags.view_ids) do
+    if id == view then
+      pane.selected_tab_index = index
+      return
+    end
+  end
+  error("Missing Cells view " .. view)
 end
 
 local REFINERY_OUTPUTS = { ["heavy-oil"] = 5, ["light-oil"] = 60, ["petroleum-gas"] = 55 }
@@ -255,7 +325,22 @@ local function show_bioflux_fuel(player, UI)
   assert(find(chart, "ssk_cell_fuel", "item/nutrients"), "The capacity chart draws a nutrient return")
   assert(not find(chart, "key", "item/nutrients#cell-output"))
   assert(not find(chart, "ssk_return_direction", "left"), "Inline markers are off by default")
-  log("CELL BIOFLUX FUEL PASS: 1 Bioflux/s exported and 1 nutrient/s returned to four biochambers")
+  local machine_rates = MachineRate.calculate(record)
+  assert(machine_rates.status == "ok", tostring(machine_rates.status))
+  assert(math.abs(machine_rates.net["item/nutrients"] or 0) < 1e-6, "Undeclared nutrients must balance to zero")
+  -- The nutrient recipe supplies 0.75 nutrients/s after its own fuel use.
+  local expected_bioflux = 6 - 5 * (0.75 / 59.75)
+  local bioflux = machine_rates.net["item/bioflux"]
+  assert(bioflux and math.abs(bioflux - expected_bioflux) < 1e-5,
+    "Steady-state bioflux export was " .. tostring(bioflux) .. "/s, expected " .. expected_bioflux .. "/s")
+  local demand = 0
+  for _, group in ipairs(machine_rates.recipes) do
+    for _, input in ipairs(group.inputs) do
+      if input.key == "item/nutrients" then demand = demand + input.raw end
+    end
+  end
+  assert(math.abs(demand - 1) < 1e-6, "Burning and idle biochambers both contribute running fuel")
+  log(string.format("CELL BIOFLUX FUEL PASS: %.6f Bioflux/s at steady state, 1 nutrient/s raw fuel demand", bioflux))
 end
 
 local function show_recipe_returns(player, UI)
@@ -396,7 +481,8 @@ local function watch_team(player, index)
   assert(root.ssk_window_bar.ssk_force_picker.get_index_in_parent() + 1 == root.ssk_window_bar.ssk_surface_label.get_index_in_parent())
   local tab = cells_tab(player)
   local rows = tab.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
-  assert(#rows.items == 2 and rows.items[2] == (index == 1 and "Copper team" or "Gear team"))
+  local label = index == 1 and "[img=item/copper-cable] Copper team" or "[img=item/iron-gear-wheel] Gear team"
+  assert(#rows.items == 2 and rows.items[2] == label, "The list shows the observed team with its display icon")
   assert(not tab.ssk_cell_sidebar.ssk_cell_list_bar.ssk_cell_new_button.enabled)
   local edit = assert(find(tab, "ssk_ui", "cell_edit"))
   assert(not edit.enabled)
@@ -404,9 +490,822 @@ local function watch_team(player, index)
   assert(not player.gui.screen.ssk_cells and not next(Scope.team(force).production_cells.drafts))
 end
 
+local function interval_fixture(player)
+  local surface = game.create_surface("cell-interval-witness")
+  surface.request_to_generate_chunks({0, 0}, 4)
+  surface.force_generate_chunk_requests()
+  player.force.chart(surface, {{-32, -96}, {32, 96}})
+  for _, entity in pairs(surface.find_entities_filtered {
+    area = {{-12, -90}, {12, 90}}, type = {"tree", "simple-entity", "cliff"},
+  }) do entity.destroy() end
+  local function spawn(name, x, y)
+    return assert(surface.create_entity {
+      name = name, position = {x, y}, direction = defines.direction.north, force = player.force,
+    })
+  end
+  for y = -80, 80, 2 do spawn("straight-rail", 0, y) end
+  local input, output = spawn("train-stop", 2, 0), spawn("train-stop", 2, -48)
+  input.backer_name, output.backer_name = "[item=iron-plate]", "[item=iron-gear-wheel]"
+  assert(input.connected_rail and output.connected_rail)
+  local loco = spawn("locomotive", 0, 50)
+  local wagon = spawn("cargo-wagon", 0, 57)
+  local fluid = spawn("fluid-wagon", 0, 64)
+  assert(loco.train == wagon.train and fluid.train == loco.train)
+  fluid.insert_fluid {name = "water", amount = 20000}
+  loco.get_fuel_inventory().insert {name = "coal", count = 20}
+  loco.train.schedule = {current = 1, records = {{station = input.backer_name,
+    wait_conditions = {{type = "time", ticks = 7200, compare_type = "and"}}}, {station = output.backer_name,
+    wait_conditions = {{type = "time", ticks = 600, compare_type = "and"}}}}}
+  loco.train.manual_mode = false
+  local machine = spawn("assembling-machine-2", 7, 6)
+  assert(machine.set_recipe("iron-gear-wheel"))
+  local supply = spawn("steel-chest", 4.5, 6.5)
+  supply.get_inventory(defines.inventory.chest).insert {name = "iron-plate", count = 50}
+  local feeder = spawn("inserter", 5.5, 6.5)
+  feeder.direction = defines.direction.west
+  local cells = storage.production_cells
+  local id = cells.next_id
+  -- The seeded visits below belong to a cell observed since the start of the map.
+  local record = {id = id, name = "Train interval witness", surface_index = surface.index, since = 0,
+    members = {[machine.unit_number] = machine}, positions = {[machine.unit_number] = machine.position},
+    ports = {inputs = {["item/iron-plate"] = true}, outputs = {["item/iron-gear-wheel"] = true}},
+    stops = {
+      [input.unit_number] = {entity = input, role = "import", buffers = {}},
+      [output.unit_number] = {entity = output, role = "export", buffers = {}},
+    },
+  }
+  cells.records[id], cells.next_id = record, id + 1
+  Cells.reindex()
+  assert(storage.cell_rail.stops[input.unit_number].since == game.tick
+    and storage.cell_rail.stops[output.unit_number].since == game.tick)
+  storage.train_rate_witness = {stop = input, output = output, wagon = wagon, fluid = fluid, id = record.id}
+  return record, surface
+end
+
+local function dock_buffers(player, witness, exporting)
+  local stop = exporting and witness.output or witness.stop
+  local wagon, fluid = witness.wagon, witness.fluid
+  local surface = stop.surface
+  local function spawn(name, x, y, dir)
+    return assert(surface.create_entity {name = name, position = {x, y}, direction = dir, force = player.force})
+  end
+  local y = math.floor(wagon.position.y) + 0.5
+  local chest = spawn("steel-chest", 2.5, y)
+  spawn(exporting and "fast-inserter" or "inserter", 1.5, y, exporting and defines.direction.east or defines.direction.west)
+  local fy = math.floor(fluid.position.y) + 0.5
+  local pump = spawn("pump", 2, fy, exporting and defines.direction.west or defines.direction.east)
+  local pipe = spawn("pipe", 3.5, fy)
+  local tank = spawn("storage-tank", 5.5, fy + 1, defines.direction.north)
+  local buffers = storage.production_cells.records[witness.id].stops[stop.unit_number].buffers
+  buffers[chest.unit_number], buffers[tank.unit_number] = chest, tank
+  witness.tank, witness.pump, witness.pipe = tank, pump, pipe
+  pump.energy = pump.electric_buffer_size
+end
+
+-- Exercise actual loader/container targets rather than a mocked adjacency.
+-- The middle belt keeps the two loaders from sharing a tile or a container.
+local function check_wagon_loaders(player, witness)
+  local surface, wagon = witness.stop.surface, witness.wagon
+  local y = math.floor(wagon.position.y) + 2.5
+  local function spawn(name, x, direction)
+    return assert(surface.create_entity {name = name, position = {x, y},
+      direction = direction, force = player.force})
+  end
+  local chest = spawn("steel-chest", 5.5, defines.direction.north)
+  for _, incoming in ipairs({true, false}) do
+    local direction = incoming and defines.direction.east or defines.direction.west
+    assert(surface.can_place_entity {name = "ssk-train-test-loader", position = {2.5, y},
+      direction = direction, force = player.force}, "Wagon loader must fit beside the wagon")
+    local rail_loader = spawn("ssk-train-test-loader", 2.5, direction)
+    local belt = spawn("transport-belt", 3.5, direction)
+    local chest_loader = spawn("ssk-train-test-loader", 4.5, direction)
+    rail_loader.loader_type = incoming and "output" or "input"
+    chest_loader.loader_type = incoming and "input" or "output"
+    -- Changing loader_type flips its direction; restore the belt flow direction.
+    rail_loader.direction, chest_loader.direction = direction, direction
+    rail_loader.update_connections()
+    chest_loader.update_connections()
+    assert(rail_loader.loader_container == wagon and chest_loader.loader_container == chest,
+      "Native loader endpoints: " .. serpent.line({incoming = incoming, rail = rail_loader.loader_container,
+        chest_target = chest_loader.loader_container, rail_direction = rail_loader.direction,
+        chest_direction = chest_loader.direction, rail_type = rail_loader.loader_type,
+        chest_type = chest_loader.loader_type, chest_position = chest.position, wagon_position = wagon.position}))
+    local stop = {buffers = {[chest.unit_number] = chest}}
+    local result = Handoff.inspect(witness.stop, stop, "item", "iron-plate", true, incoming)
+    local expected = rail_loader.prototype.belt_speed * 480
+    assert(result.rate and math.abs(result.rate - expected) < 1e-7,
+      "Native loader throughput: " .. serpent.line({incoming, expected, result}))
+    assert(math.abs(result.seconds - 4000 / expected) < 1e-7)
+    rail_loader.destroy(); belt.destroy(); chest_loader.destroy()
+  end
+  chest.destroy()
+  log("TRAIN LOADER NATIVE PASS")
+end
+
+local function start_stacked_transfer(player, witness, incoming)
+  local force, surface, wagon = player.force, witness.stop.surface, witness.wagon
+  local y = math.floor(wagon.position.y) + 1.5
+  local probe = {started = game.tick, old_bonus = force.belt_stack_size_bonus,
+    old_bulk_bonus = force.bulk_inserter_capacity_bonus, station = witness.stop, incoming = incoming,
+    last_hand = 0, pickup_step = 0, belt_stack = 0}
+  force.belt_stack_size_bonus = 3
+  force.bulk_inserter_capacity_bonus = 11
+  local sign = incoming and -1 or 1
+  local function spawn(name, x, direction)
+    return assert(surface.create_entity {name = name, position = {wagon.position.x + x * sign, y},
+      direction = direction, force = force})
+  end
+  local chest = spawn("steel-chest", 6.5, defines.direction.north)
+  local wagon_arm = spawn("stack-inserter", 1.5, defines.direction.east)
+  local buffer_arm = spawn("stack-inserter", 5.5, defines.direction.east)
+  assert(wagon_arm.inserter_target_pickup_count == 16 and buffer_arm.inserter_target_pickup_count == 16)
+  probe.chest, probe.arms = chest, {wagon_arm, buffer_arm}
+  probe.entities = {chest, wagon_arm, buffer_arm}
+  for x = 2.5, 4.5 do probe.entities[#probe.entities + 1] = spawn("express-transport-belt", x, defines.direction.west) end
+  probe.belt = probe.entities[5]
+  probe.source, probe.target = incoming and wagon or chest, incoming and chest or wagon
+  probe.pickup = incoming and buffer_arm or wagon_arm
+  assert(probe.source.insert {name = "iron-plate", count = 1800} == 1800)
+  storage.stacked_transfer = probe
+end
+
+local function tick_stacked_transfer(player, witness)
+  local probe = storage.stacked_transfer
+  local elapsed = game.tick - probe.started
+  for _, arm in ipairs(probe.arms) do arm.energy = arm.electric_buffer_size end
+  local hand = probe.pickup.held_stack
+  local count = hand.valid_for_read and hand.count or 0
+  probe.pickup_step = math.max(probe.pickup_step, count - probe.last_hand)
+  probe.last_hand = count
+  if probe.belt_stack < 4 then
+    for lane = 1, 2 do
+      for _, item in ipairs(probe.belt.get_transport_line(lane).get_detailed_contents()) do
+        probe.belt_stack = math.max(probe.belt_stack, item.stack.count)
+      end
+    end
+  end
+  if elapsed == 180 then
+    local result = Handoff.inspect(probe.station, {buffers = {[probe.chest.unit_number] = probe.chest}},
+      "item", "iron-plate", true, probe.incoming)
+    probe.predicted = result.rate and result.rate * 60
+    probe.baseline = probe.target.get_item_count("iron-plate")
+  end
+  if elapsed < 1980 then return false end
+  local actual = 2 * (probe.target.get_item_count("iron-plate") - probe.baseline)
+  local tolerance = 0.10
+  log(string.format("STACKED TRANSFER %s predicted=%s/min actual=%d/min belt_stack=%d pickup_per_tick=%d tolerance=%.0f%%",
+    probe.incoming and "wagon-to-buffer" or "buffer-to-wagon", tostring(probe.predicted), actual,
+    probe.belt_stack, probe.pickup_step, 100 * tolerance))
+  assert(probe.belt_stack == 4 and probe.pickup_step == 4, "The pickup must take an entire four-item belt stack in one tick")
+  assert(probe.predicted and probe.predicted > 0 and math.abs(actual - probe.predicted) <= probe.predicted * tolerance,
+    "Stacked transfer estimate must be within 10% of the native result")
+  for _, container in ipairs({probe.source, probe.target}) do
+    local remaining = container.get_item_count("iron-plate")
+    if remaining > 0 then container.remove_item {name = "iron-plate", count = remaining} end
+  end
+  for _, entity in ipairs(probe.entities) do entity.destroy() end
+  player.force.belt_stack_size_bonus = probe.old_bonus
+  player.force.bulk_inserter_capacity_bonus = probe.old_bulk_bonus
+  storage.stacked_transfer = nil
+  if probe.incoming then
+    start_stacked_transfer(player, witness, false)
+    return false
+  end
+  log("STACKED TRANSFER NATIVE PASS")
+  return true
+end
+
+local function show_train_rates(player, side, key, full_rate, other)
+  local views = cells_tab(player).ssk_cell_views
+  assert(#views.tabs == 4 and not views.ssk_cell_inputs and not views.ssk_cell_outputs)
+  assert(storage.ui[player.index].cells.view == "train_history" and views.tags.view_ids[views.selected_tab_index] == "train_history")
+  local panel = views.ssk_cell_train_history
+  click(player, panel, "ssk_ui", "cell_interval_refresh")
+  local field = assert(find(panel, "ssk_interval_other", key))
+  local pencil = assert(find(panel, "ssk_interval_edit", key))
+  assert(field.tags.side == side and not field.visible and not pencil.toggled)
+  local result = field.parent.parent.comparison.required
+  assert(result.caption == string.format("%.4g", 4000 / full_rate))
+  if other then
+    click(player, panel, "ssk_interval_edit", key)
+    assert(field.visible and pencil.toggled)
+    field.text = tostring(other)
+    script.get_event_handler(defines.events.on_gui_text_changed){player_index = player.index, element = field}
+    assert(result.caption == string.format("%.4g", 4000 / (full_rate - other)))
+    script.get_event_handler(defines.events.on_gui_confirmed){player_index = player.index, element = field}
+    assert(field.visible and not field.tags.editing and not pencil.toggled)
+    click(player, panel, "ssk_ui", "cell_interval_refresh")
+    field = assert(find(panel, "ssk_interval_other", key))
+    assert(field.visible and tonumber(field.text) == other and not find(panel, "ssk_interval_edit", key).toggled)
+  end
+end
+
+local function tick_train_rates(player, UI)
+  if not storage.cell_interval_phase then
+    -- Allow a full minute of history before dispatching the train. Both
+    -- checks need to run while its ten-second pickup is still in progress.
+    if game.tick < 4000 then
+      if not storage.interval_test_speed then storage.interval_test_speed = game.speed; game.speed = 8 end
+      return
+    end
+    if storage.interval_test_speed then game.speed = storage.interval_test_speed end
+    local record, surface = interval_fixture(player)
+    local us = storage.ui[player.index]
+    us.surface, us.cells.path, us.cells.mode = surface.name, {}, "capacity"
+    us.tab_id, us.cells.view, us.cells.selected = "cells", "train_history", record.id
+    UI.open(player)
+    storage.cell_interval_phase = "dock"
+  elseif storage.cell_interval_phase == "dock" then
+    local witness = storage.train_rate_witness
+    if not witness.stop.get_stopped_train() then return end
+    dock_buffers(player, witness)
+    witness.unload_pump, witness.unload_pipe, witness.unload_tank = witness.pump, witness.pipe, witness.tank
+    storage.cell_interval_phase = "check-buffer"
+  elseif storage.cell_interval_phase == "check-buffer" then
+    local witness = storage.train_rate_witness
+    local stop = storage.production_cells.records[witness.id].stops[witness.stop.unit_number]
+    local cargo = Handoff.inspect(witness.stop, stop, "item", "iron-plate", true, true)
+    assert(cargo.rate and cargo.rate > 0 and Handoff.status(cargo, 3) == "slow", serpent.line(cargo))
+    check_wagon_loaders(player, witness)
+    local fluid = Handoff.inspect(witness.stop, stop, "fluid", "water", true, true)
+    assert(fluid.rate == witness.pump.prototype.get_pumping_speed(witness.pump.quality) * 60,
+      "Fluid handoff fixture: " .. serpent.line({fluid, witness.fluid.position, witness.pump.position, witness.tank.position,
+        witness.pump.pump_input_rail_targets, witness.pump.get_fluid_box_pipe_connections(1),
+        witness.pipe.get_fluid_box_pipe_connections(1), witness.tank.get_fluid_box_pipe_connections(1)}))
+    assert(Handoff.status(fluid, 50) == "fits")
+    show_train_rates(player, "inputs", "item/iron-plate", 180)
+    if script.active_mods["space-age"] then
+      start_stacked_transfer(player, witness, true)
+      storage.interval_test_speed = game.speed
+      game.speed = 8
+      storage.cell_interval_phase = "stacked-transfer"
+    else
+      storage.cell_interval_phase = "capture-input"
+    end
+  elseif storage.cell_interval_phase == "stacked-transfer" then
+    local pump = storage.train_rate_witness.unload_pump
+    pump.energy = pump.electric_buffer_size
+    if not tick_stacked_transfer(player, storage.train_rate_witness) then return end
+    game.speed = storage.interval_test_speed
+    storage.cell_interval_phase = "capture-input"
+  elseif storage.cell_interval_phase == "capture-input" then
+    screenshot(player, "train-rate-inputs")
+    storage.cell_interval_phase = "depart"
+  elseif storage.cell_interval_phase == "depart" then
+    local witness = storage.train_rate_witness
+    if witness.fluid.get_fluid_count("water") > 0.0001 then
+      witness.unload_pump.energy = witness.unload_pump.electric_buffer_size
+      return
+    end
+    storage.train_rate_witness.wagon.train.go_to_station(2)
+    storage.cell_interval_phase = "dock-output"
+  elseif storage.cell_interval_phase == "dock-output" then
+    local witness = storage.train_rate_witness
+    if not witness.output.get_stopped_train() then return end
+    dock_buffers(player, witness, true)
+    storage.cell_interval_phase = "open-output"
+  elseif storage.cell_interval_phase == "open-output" then
+    local witness = storage.train_rate_witness
+    local stops = storage.production_cells.records[witness.id].stops
+    local train = witness.wagon.train
+    local away = Handoff.inspect(witness.stop, stops[witness.stop.unit_number], "item", "iron-plate", true, true, {train})
+    assert(away.rate and away.rate > 0 and away.rate < 3, serpent.line(away))
+    local input = stops[witness.stop.unit_number]
+    local unloaded = Rail.read_history({[witness.stop.unit_number] = true}, 0)
+    local water = 0
+    for _, visit in ipairs(unloaded) do
+      for _, cargo in ipairs(visit.unloaded or {}) do
+        if cargo.kind == "fluid" and cargo.name == "water" then water = water + cargo.count end
+      end
+    end
+    local pumped = Handoff.inspect(witness.stop, input, "fluid", "water", true, true, {train})
+    local tank_water = witness.unload_tank.get_fluid_count("water")
+    local buffered_water = tank_water + witness.unload_pump.get_fluid_count("water") + witness.unload_pipe.get_fluid_count("water")
+    assert(math.abs(water - 20000) < 0.01 and tank_water > 0 and math.abs(buffered_water - water) < 1,
+      "Automatic fluid unload totals: " .. serpent.line({water = water, tank = tank_water, buffered = buffered_water}))
+    assert(pumped.rate == witness.unload_pump.prototype.get_pumping_speed(witness.unload_pump.quality) * 60,
+      "Undocked fluid handoff: " .. serpent.line(pumped))
+    log("FLUID ARRIVAL UNLOAD DEPARTURE NATIVE PASS")
+    local fluid = Handoff.inspect(witness.output, stops[witness.output.unit_number], "fluid", "water", true, false)
+    assert(fluid.rate == 1200 and Handoff.status(fluid, 50) == "short", serpent.line(fluid))
+    show_train_rates(player, "outputs", "item/iron-gear-wheel", 90, 45)
+    storage.cell_interval_phase = "capture-output"
+  elseif storage.cell_interval_phase == "capture-output" then
+    screenshot(player, "train-rate-outputs")
+    storage.cell_interval_phase = "open-combined"
+  elseif storage.cell_interval_phase == "open-combined" then
+    local witness = storage.train_rate_witness
+    local stop = witness.output.unit_number
+    local cargo = {{kind = "item", name = "iron-gear-wheel", count = 1}}
+    storage.cell_rail.history[stop] = {next = 3, rows = {
+      {id = 900001, stop = stop, train = witness.wagon.train.id, arrival = game.tick - 3700,
+        tick = game.tick - 3700, loaded = cargo, unloaded = {}},
+      {id = 900002, stop = stop, train = witness.wagon.train.id, arrival = game.tick - 100,
+        tick = game.tick - 100, loaded = cargo, unloaded = {}},
+    }}
+    local views = cells_tab(player).ssk_cell_views
+    for i, id in ipairs(views.tags.view_ids) do if id == "train_history" then views.selected_tab_index = i end end
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
+    local history = views.ssk_cell_train_history
+    local input = assert(find(history, "ssk_interval_other", "item/iron-plate"))
+    local output = assert(find(history, "ssk_interval_other", "item/iron-gear-wheel"))
+    for _, field in ipairs({input, output}) do
+      assert_tooltips(field.parent)
+      assert_tooltips(field.parent.parent.comparison)
+    end
+    assert(not input.visible and output.text == "45")
+    local panels = assert(history.ssk_history_panels)
+    local visit, train = assert(panels.ssk_visit_history), assert(panels.ssk_cell_rail_rates)
+    assert(panels.direction == "horizontal" and train.style.minimal_width > 0
+      and math.abs(visit.style.minimal_width - 2 * train.style.minimal_width) <= 18)
+    local divider = assert(panels.ssk_train_divider)
+    assert(train.type == "flow" and divider.type == "line" and divider.direction == "vertical")
+    assert(panels.children[2] == divider and panels.children[3] == train)
+    local compact = player.gui.screen.add {type = "flow", direction = "vertical"}
+    local record = storage.production_cells.records[witness.id]
+    RailUI.render(player, compact, record.stops, {record}, storage.ui[player.index].cells, 700, 500, record)
+    local narrow = assert(compact.ssk_history_scroll.ssk_history_panels)
+    assert(narrow.direction == "horizontal" and narrow.ssk_train_divider.direction == "vertical")
+    assert(narrow.children[1] == narrow.ssk_visit_history and narrow.children[3] == narrow.ssk_cell_rail_rates)
+    compact.destroy()
+    local header = assert(train.ssk_rail_header)
+    assert(header.style.minimal_height == 38)
+    local refresh = assert(find(header, "ssk_ui", "cell_interval_refresh"))
+    assert(refresh.parent == header and not find(header, "ssk_ui", "cell_rail_mode"),
+      "Train rates have refresh without a mode switch")
+    assert(not find(history, "ssk_ui", "cell_rail_period"), "Train history uses the root period")
+    local imports, exports = input.parent.parent.parent, output.parent.parent.parent
+    assert(imports.name == "inputs" and exports.name == "outputs" and imports.parent == exports.parent)
+    local transfer = input.parent.transfer.caption
+    assert(type(transfer) == "table" and transfer[1] == "production-flow.balance-k"
+      and tonumber(transfer[2]) > 0, "Transfer time should use a positive compact value")
+    assert(tonumber(output.parent.dwell.caption) == 10)
+    local period = player.gui.screen.ssk_main.ssk_window_bar.ssk_period_picker
+    period.selected_index = 2
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = period}
+    assert(storage.ui[player.index].period == Sampler.PERIODS[2])
+    views = cells_tab(player).ssk_cell_views
+    output = assert(find(views.ssk_cell_train_history, "ssk_interval_other", "item/iron-gear-wheel"))
+    assert(output.parent.parent.comparison.observed.caption == "1", "Ten-minute period includes both visits")
+    period = player.gui.screen.ssk_main.ssk_window_bar.ssk_period_picker
+    period.selected_index = 1
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = period}
+    assert(storage.ui[player.index].period == Sampler.PERIODS[1])
+    views = cells_tab(player).ssk_cell_views
+    output = assert(find(views.ssk_cell_train_history, "ssk_interval_other", "item/iron-gear-wheel"))
+    assert(output.parent.parent.comparison.observed.caption == "—", "One-minute period excludes the earlier visit")
+    output.text = ""
+    script.get_event_handler(defines.events.on_gui_text_changed){player_index = player.index, element = output}
+    assert(output.parent.parent.comparison.required.caption == string.format("%.4g", 4000 / 90))
+    local input_key = "item/iron-plate"
+    record.ports.inputs[input_key] = nil
+    UI.refresh(player, true)
+    assert(output.valid and output.tags.editing and output.tags.rate == 0 and output.text == "",
+      "Changed capacity updates the open field without recreating it")
+    local updated = output.parent.parent.comparison
+    assert(updated.required_rate.caption == "0" and updated.required.caption[1] == "production-flow.cells-interval-none")
+    local pencil = assert(find(views.ssk_cell_train_history, "ssk_interval_edit", "item/iron-gear-wheel"))
+    click(player, pencil.parent, "ssk_interval_edit", "item/iron-gear-wheel")
+    assert(not output.visible and not output.tags.editing)
+    UI.refresh(player, true)
+    assert(not output.valid, "Changed capacity rebuilds Train History after the adjustment closes")
+    record.ports.inputs[input_key] = true
+    UI.refresh(player, true)
+    local rebuilt = assert(find(views.ssk_cell_train_history, "ssk_interval_other", "item/iron-gear-wheel"))
+    assert(math.abs(rebuilt.tags.rate - 1.5) < 1e-7
+      and rebuilt.parent.parent.comparison.required.caption == string.format("%.4g", 4000 / 90))
+    log("TRAIN HISTORY AUTO CAPACITY PASS")
+    storage.cell_interval_phase = "rich-train-open"
+  elseif storage.cell_interval_phase == "rich-train-open" then
+    local witness = storage.train_rate_witness
+    local record = storage.production_cells.records[witness.id]
+    for _, entity in pairs(witness.output.surface.find_entities_filtered {
+      area = {{13, 4}, {62, 35}}, type = {"tree", "simple-entity", "cliff"},
+    }) do entity.destroy() end
+    local plant = assert(witness.output.surface.create_entity {name = "chemical-plant", position = {15, 6},
+      force = player.force, direction = defines.direction.north})
+    assert(plant.set_recipe("heavy-oil-cracking"))
+    record.members[plant.unit_number], record.positions[plant.unit_number] = plant, plant.position
+    local extra_machines = {}
+    for i = 1, 49 do
+      local machine = assert(witness.output.surface.create_entity {name = "assembling-machine-2",
+        position = {20 + (i % 10) * 4, 10 + math.floor(i / 10) * 4}, force = player.force})
+      assert(machine.set_recipe("iron-gear-wheel"))
+      record.members[machine.unit_number], record.positions[machine.unit_number] = machine, machine.position
+      extra_machines[#extra_machines + 1] = machine
+    end
+    for i, fixture in ipairs({{"chemical-plant", "plastic-bar"}, {"assembling-machine-2", "copper-cable"},
+      {"assembling-machine-2", "steel-chest"}, {"assembling-machine-2", "stone-wall"}}) do
+      local machine = assert(witness.output.surface.create_entity {name = fixture[1],
+        position = {12 + i * 4, 30}, force = player.force})
+      assert(machine.set_recipe(fixture[2]))
+      record.members[machine.unit_number], record.positions[machine.unit_number] = machine, machine.position
+      extra_machines[#extra_machines + 1] = machine
+    end
+    record.ports.inputs["fluid/heavy-oil"], record.ports.inputs["fluid/water"] = true, true
+    -- Seven input cards exceed the full-height viewport even with compact rows.
+    for _, key in ipairs({"item/coal", "item/copper-plate", "item/steel-plate", "item/stone-brick"}) do
+      record.ports.inputs[key] = true
+    end
+    record.ports.outputs["fluid/light-oil"] = true
+    local train = witness.wagon.train
+    local old_name, old_input_name, schedule = witness.output.backer_name, witness.stop.backer_name, train.schedule
+    witness.stop.backer_name = "Main [item=iron-plate] [fluid=heavy-oil] [fluid=water] [item=coal] "
+      .. "[item=copper-plate] [item=steel-plate] [item=stone-brick] [item=electronic-circuit]"
+    schedule.records[1].station = witness.stop.backer_name
+    witness.output.backer_name = old_name .. " [fluid=light-oil]"
+    schedule.records[2].station = witness.output.backer_name
+    train.schedule = schedule
+    local second_stop = assert(witness.output.surface.create_entity {name = "train-stop", position = {2, -72},
+      direction = defines.direction.north, force = player.force})
+    second_stop.backer_name = "Aux [item=iron-plate]"
+    record.stops[second_stop.unit_number] = {entity = second_stop, role = "import", buffers = {}}
+    Cells.reindex()
+    local history = storage.cell_rail.history[witness.output.unit_number]
+    local cargo = {{kind = "fluid", name = "light-oil", count = 1}}
+    history.rows[3] = {id = 900003, stop = witness.output.unit_number, train = train.id,
+      arrival = game.tick - 1900, tick = game.tick - 1900, loaded = cargo, unloaded = {}}
+    history.rows[4] = {id = 900004, stop = witness.output.unit_number, train = train.id,
+      arrival = game.tick - 100, tick = game.tick - 100, loaded = cargo, unloaded = {}}
+    history.next = 5
+    storage.rich_train_fixture = {plant = plant, machines = extra_machines, old_name = old_name,
+      old_input_name = old_input_name, second_stop = second_stop}
+    local us = storage.ui[player.index]
+    us.period, us.tab_id, us.cells.view = Sampler.PERIODS[2], "cells", "train_history"
+    UI.open(player)
+    local panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local station_only = assert(find(panel, "ssk_interval_other", "item/electronic-circuit"),
+      "Station-only material must have a card")
+    assert(station_only.parent.parent.comparison.required_rate.caption == "0", "Station-only demand is zero")
+    assert(not find(panel, "ssk_interval_other", "fluid/petroleum-gas"),
+      "Recipe-only material without station evidence must not have a card")
+    local iron = assert(find(panel, "ssk_interval_card", "item/iron-plate"))
+    storage.rich_train_fixture.iron_rate = iron.metrics.other.tags.rate
+    local stations = serpent.line(assert(iron.stations).caption)
+    assert(stations:find("Main", 1, true) and stations:find("Aux", 1, true),
+      "One grouped iron card must name both matching stops: " .. stations)
+    local function cards(element, key)
+      local total = element.tags.ssk_interval_card == key and 1 or 0
+      for _, child in pairs(element.children) do total = total + cards(child, key) end
+      return total
+    end
+    assert(cards(panel, "item/iron-plate") == 1, "Matching stops must share one material card")
+    local stop_view = player.gui.screen.add {type = "frame", direction = "vertical"}
+    RailUI.render(player, stop_view, record.stops, {record}, {selected = record.id, rail = {stop = second_stop.unit_number},
+      sidx = record.surface_index, view = "train_stops", period = us.period}, 1450, 800, record)
+    local station_pane = stop_view.ssk_rail_stop_view.ssk_rail_details.ssk_rail_detail_sections.ssk_rail_rate_section.ssk_rail_section_body.ssk_rail_rates
+    local shared = station_pane
+    assert(shared.comparison.target.caption[1] == "production-flow.rail-shared-rate" and shared.comparison.moved.style.name == "label")
+    assert(shared.comparison.required.caption[1] == "production-flow.rail-shared-rate" and shared.metrics.buffer.caption == "—")
+    stop_view.destroy()
+    local oil = assert(find(panel, "ssk_interval_other", "fluid/light-oil"))
+    local gear = assert(find(panel, "ssk_interval_other", "item/iron-gear-wheel"))
+    local oil_comparison, gear_comparison = oil.parent.parent.comparison, gear.parent.parent.comparison
+    assert(oil_comparison.required.style.name == "label" and gear_comparison.required.style.name == "label",
+      "Required intervals stay white")
+    assert(oil_comparison.observed.caption == "0.5" and oil_comparison.observed.style.name == "green_label",
+      "Oil pickup should meet its required interval")
+    assert(gear_comparison.observed.caption == "1" and gear_comparison.observed.style.name == "red_label",
+      "Gear pickup should miss its required interval")
+    storage.cell_interval_phase = "rich-train-capture"
+  elseif storage.cell_interval_phase == "rich-train-capture" then
+    screenshot(player, "train-rate-overflow")
+    storage.cell_interval_phase = "rich-buffer-open"
+  elseif storage.cell_interval_phase == "rich-buffer-open" then
+    local witness, us = storage.train_rate_witness, storage.ui[player.index]
+    local stop = storage.production_cells.records[witness.id].stops[witness.output.unit_number]
+    for _, buffer in pairs(stop.buffers) do
+      if buffer.type == "container" then
+        local inventory = buffer.get_inventory(defines.inventory.chest)
+        assert(inventory.insert {name = "iron-gear-wheel", count = 48} == 48)
+        storage.rich_train_fixture.gear_buffer = buffer
+        break
+      end
+    end
+    us.cells.view, us.cells.rail.stop = "train_stops", witness.output.unit_number
+    UI.open(player)
+    local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
+    local sections = detail.ssk_rail_detail_sections
+    local rates = sections.ssk_rail_rate_section.ssk_rail_section_body.ssk_rail_rates
+    local stock = sections.ssk_rail_buffer_section.ssk_rail_section_body.ssk_rail_stock
+    local function choose(key)
+      local button = assert(find(stock, "key", key))
+      script.get_event_handler(defines.events.on_gui_click){player_index = player.index, element = button, button = defines.mouse_button_type.left}
+      assert(button.valid and button.toggled and us.cells.rail.stock_key == key)
+      assert(rates.type == "flow" and serpent.line(rates.material.caption):find(key, 1, true))
+      return button
+    end
+    local oil = choose("fluid/light-oil")
+    assert(oil.parent.values.amount.caption == "0", "Known oil remains selectable while its buffer is empty")
+    local gear = choose("item/iron-gear-wheel")
+    assert(not oil.toggled and tonumber(gear.parent.values.amount.caption) == 48)
+    UI.refresh(player, true)
+    assert(gear.valid and gear.toggled and us.cells.rail.stock_key == "item/iron-gear-wheel")
+    storage.cell_interval_phase = "rich-buffer-capture"
+  elseif storage.cell_interval_phase == "rich-buffer-capture" then
+    screenshot(player, "station-buffer-selector")
+    storage.cell_interval_phase = "bidirectional-open"
+  elseif storage.cell_interval_phase == "bidirectional-open" then
+    local witness, us = storage.train_rate_witness, storage.ui[player.index]
+    local unit = witness.output.unit_number
+    local stop = storage.production_cells.records[witness.id].stops[unit]
+    local history = storage.cell_rail.history[unit]
+    stop.role = "both"
+    history.rows[5] = {id = 900005, stop = unit, train = witness.wagon.train.id, arrival = game.tick - 30,
+      tick = game.tick - 1, unloaded = {{kind = "item", name = "iron-gear-wheel", count = 1}}, loaded = {}}
+    UI.refresh(player)
+    local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
+    local body = detail.ssk_rail_detail_sections.ssk_rail_rate_section.ssk_rail_section_body
+    local picker = body.direction_picker
+    assert(picker.visible and picker.switch_state == "right")
+    picker.switch_state = "left"
+    script.get_event_handler(defines.events.on_gui_switch_state_changed){player_index = player.index, element = picker}
+    assert(us.cells.rail.stock_side == "inputs" and body.ssk_rail_rates.material.caption[1] == "production-flow.cells-rate-input")
+    assert(picker.visible and picker.switch_state == "left", "Import is selected for bidirectional cargo")
+    local function unknown(comparison, rate, cadence)
+      assert(comparison[rate].caption == "—" and comparison[cadence].caption == "—")
+      assert(comparison[rate].tooltip[1] == "production-flow.cells-interval-directional-unknown"
+        and comparison[cadence].tooltip[1] == "production-flow.cells-interval-directional-unknown")
+    end
+    unknown(body.ssk_rail_rates.comparison, "target", "required")
+    picker.switch_state = "right"
+    script.get_event_handler(defines.events.on_gui_switch_state_changed){player_index = player.index, element = picker}
+    assert(picker.visible and picker.switch_state == "right" and us.cells.rail.stock_side == "outputs"
+      and body.ssk_rail_rates.material.caption[1] == "production-flow.cells-rate-output",
+      "Switching to Export updates the selected side and the Station rates heading")
+    unknown(body.ssk_rail_rates.comparison, "target", "required")
+    local views = cells_tab(player).ssk_cell_views
+    for i, id in ipairs(views.tags.view_ids) do if id == "train_history" then views.selected_tab_index = i end end
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
+    check_directional_history(views.ssk_cell_train_history)
+    storage.cell_interval_phase = "bidirectional-history-all-capture"
+  elseif storage.cell_interval_phase == "bidirectional-history-all-capture" then
+    screenshot(player, "history-bidirectional-all")
+    storage.cell_interval_phase = "bidirectional-history-filter"
+  elseif storage.cell_interval_phase == "bidirectional-history-filter" then
+    local unit = storage.train_rate_witness.output.unit_number
+    local views = cells_tab(player).ssk_cell_views
+    local filter = assert(find(views.ssk_cell_train_history, "ssk_rail_select", "history"))
+    for i, id in ipairs(filter.tags.ids) do if id == unit then filter.selected_index = i end end
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = filter}
+    check_directional_history(views.ssk_cell_train_history)
+    storage.cell_interval_phase = "bidirectional-history-capture"
+  elseif storage.cell_interval_phase == "bidirectional-history-capture" then
+    screenshot(player, "history-bidirectional-filtered")
+    storage.cell_interval_phase = "bidirectional-stops-return"
+  elseif storage.cell_interval_phase == "bidirectional-stops-return" then
+    local views = cells_tab(player).ssk_cell_views
+    storage.ui[player.index].cells.rail.filter = nil
+    for i, id in ipairs(views.tags.view_ids) do if id == "train_stops" then views.selected_tab_index = i end end
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
+    log("TRAIN DIRECTIONAL TARGET NATIVE PASS")
+    storage.cell_interval_phase = "bidirectional-capture"
+  elseif storage.cell_interval_phase == "bidirectional-capture" then
+    screenshot(player, "station-bidirectional-switch")
+    storage.cell_interval_phase = "rich-buffer-return"
+  elseif storage.cell_interval_phase == "rich-buffer-return" then
+    local witness = storage.train_rate_witness
+    local unit = witness.output.unit_number
+    local stop = storage.production_cells.records[witness.id].stops[unit]
+    local history = storage.cell_rail.history[unit]
+    history.rows[5], stop.role = nil, "export"
+    storage.rich_train_fixture.gear_buffer.get_inventory(defines.inventory.chest).remove {name = "iron-gear-wheel", count = 48}
+    storage.ui[player.index].cells.view = "train_history"
+    UI.open(player)
+    storage.cell_interval_phase = "rich-train-filter"
+  elseif storage.cell_interval_phase == "rich-train-filter" then
+    local witness, fixture = storage.train_rate_witness, storage.rich_train_fixture
+    local record = storage.production_cells.records[witness.id]
+    local panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local filter = assert(find(panel, "ssk_rail_select", "history"))
+    local selected
+    for i, unit in ipairs(filter.tags.ids) do if unit == fixture.second_stop.unit_number then selected = i end end
+    assert(selected, "Second station must be in the history filter")
+    filter.selected_index = selected
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = filter}
+    panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local iron = assert(find(panel, "ssk_interval_card", "item/iron-plate"))
+    assert(iron.metrics.other.tags.rate == fixture.iron_rate,
+      "Filtering stations must retain the cellwide required rate")
+    local stations = serpent.line(assert(iron.stations).caption)
+    assert(stations:find("Aux", 1, true) and not stations:find("Main", 1, true),
+      "Filtered card must name only the selected station: " .. stations)
+    assert(not find(panel, "ssk_interval_other", "item/electronic-circuit"), "Station filter must scope cards")
+    assert(not find(panel, "ssk_interval_other", "item/iron-gear-wheel"), "Station filter must exclude other stops")
+    storage.ui[player.index].cells.rail.filter = nil
+    record.members[fixture.plant.unit_number], record.positions[fixture.plant.unit_number] = nil, nil
+    fixture.plant.destroy()
+    for _, machine in ipairs(fixture.machines) do
+      record.members[machine.unit_number], record.positions[machine.unit_number] = nil, nil
+      machine.destroy()
+    end
+    record.ports.inputs["fluid/heavy-oil"], record.ports.inputs["fluid/water"] = nil, nil
+    for _, key in ipairs({"item/coal", "item/copper-plate", "item/steel-plate", "item/stone-brick"}) do
+      record.ports.inputs[key] = nil
+    end
+    record.ports.outputs["fluid/light-oil"] = nil
+    local schedule = witness.wagon.train.schedule
+    witness.stop.backer_name = fixture.old_input_name
+    witness.output.backer_name = fixture.old_name
+    schedule.records[1].station = fixture.old_input_name
+    schedule.records[2].station = fixture.old_name
+    witness.wagon.train.schedule = schedule
+    record.stops[fixture.second_stop.unit_number] = nil
+    fixture.second_stop.destroy()
+    Cells.reindex()
+    local history = storage.cell_rail.history[witness.output.unit_number]
+    history.rows[3], history.rows[4], history.next = nil, nil, 3
+    storage.ui[player.index].period = Sampler.PERIODS[1]
+    storage.cell_interval_phase = "audit-shared-open"
+  elseif storage.cell_interval_phase == "audit-shared-open" then
+    local witness, us = storage.train_rate_witness, storage.ui[player.index]
+    local record = storage.production_cells.records[witness.id]
+    local second = assert(witness.stop.surface.create_entity {name = "train-stop", position = {2, -72},
+      direction = defines.direction.north, force = player.force})
+    second.backer_name = "Aux [item=iron-plate]"
+    record.stops[second.unit_number] = {entity = second, role = "import", buffers = {}}
+    Cells.reindex()
+    local train = witness.wagon.train
+    local schedule = train.schedule
+    schedule.records[1].wait_conditions[1].ticks = 600000
+    train.schedule = schedule
+    us.cells.rail.filter = witness.stop.unit_number
+    UI.refresh(player)
+    local panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local iron = assert(find(panel, "ssk_interval_card", "item/iron-plate"))
+    local water = assert(find(panel, "ssk_interval_card", "fluid/water"))
+    assert(iron.metrics.other.tags.partial and iron.comparison.required_rate.caption ~= "—"
+      and iron.metrics.buffer.caption ~= "—" and iron.metrics.handoff.caption[1] == "production-flow.transfers-unknown")
+    assert(water.metrics.buffer.caption ~= "—", "Remember the water pump on the away Train History card")
+    storage.audit_second_stop = second
+    storage.cell_interval_phase = "audit-shared-capture"
+  elseif storage.cell_interval_phase == "audit-shared-capture" then
+    screenshot(player, "history-shared-berth")
+    storage.cell_interval_phase = "audit-tips-open"
+  elseif storage.cell_interval_phase == "audit-tips-open" then
+    local panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local iron = assert(find(panel, "ssk_interval_card", "item/iron-plate"))
+    tooltip_preview(player, {iron.comparison.required.tooltip, iron.metrics.buffer.tooltip, iron.metrics.handoff.tooltip}, true)
+    storage.cell_interval_phase = "audit-tips-capture"
+  elseif storage.cell_interval_phase == "audit-tips-capture" then
+    screenshot(player, "history-shared-tooltips")
+    storage.cell_interval_phase = "audit-unknown-tips-open"
+  elseif storage.cell_interval_phase == "audit-unknown-tips-open" then
+    player.gui.screen.ssk_audit_tooltip_preview.destroy()
+    local fields = {}
+    for _, suffix in ipairs({"pump-link-unknown", "partial-stack", "belt-shared", "script-disabled", "material-removed"}) do
+      fields[#fields + 1] = RateTips.buffer({unavailable = "cells-handoff-" .. suffix})
+    end
+    tooltip_preview(player, fields)
+    storage.cell_interval_phase = "audit-unknown-tips-capture"
+  elseif storage.cell_interval_phase == "audit-unknown-tips-capture" then
+    screenshot(player, "history-unknown-tooltips")
+    storage.cell_interval_phase = "audit-shared-finish"
+  elseif storage.cell_interval_phase == "audit-shared-finish" then
+    player.gui.screen.ssk_audit_tooltip_preview.destroy()
+    local witness, us = storage.train_rate_witness, storage.ui[player.index]
+    local train = witness.wagon.train
+    local schedule = train.schedule
+    schedule.records[1].wait_conditions[1].ticks = 7200
+    train.schedule = schedule
+    UI.refresh(player)
+    local panel = cells_tab(player).ssk_cell_views.ssk_cell_train_history
+    local iron = assert(find(panel, "ssk_interval_card", "item/iron-plate"))
+    assert(iron.metrics.handoff.caption[1] == "production-flow.cells-handoff-short", "A shared stop can still miss its dwell")
+    storage.cell_interval_phase = "audit-dwell-capture"
+  elseif storage.cell_interval_phase == "audit-dwell-capture" then
+    screenshot(player, "history-shared-dwell")
+    storage.cell_interval_phase = "audit-shared-cleanup"
+  elseif storage.cell_interval_phase == "audit-shared-cleanup" then
+    local witness, us = storage.train_rate_witness, storage.ui[player.index]
+    local second = storage.audit_second_stop
+    storage.production_cells.records[witness.id].stops[second.unit_number] = nil
+    second.destroy()
+    Cells.reindex()
+    us.cells.rail.filter = nil
+    storage.cell_interval_phase, storage.review_index = "review-open", 1
+    log("TRAIN HISTORY SHARED HANDOFF NATIVE PASS")
+  elseif storage.cell_interval_phase == "review-open" then
+    local views = {"train_stops", "train_history", "cells_flow", "balance", "focus", "sankey"}
+    if script.active_mods["space-age"] then views[#views + 1] = "transfers" end
+    local view = views[storage.review_index]
+    if not view then
+      storage.cell_interval_phase, storage.cell_test_phase = "done", "team-start"
+      log("TRAIN RATES NATIVE PASS")
+      return
+    end
+    local us = storage.ui[player.index]
+    local expected_moved, expected_observed
+    if view == "train_stops" then
+      local unit = storage.train_rate_witness.output.unit_number
+      local owner = storage.cell_rail.stops[unit]
+      local since = math.max(assert(owner.since), storage.production_cells.records[us.cells.selected].since or 0,
+        game.tick - us.period * 60)
+      local span = math.floor((game.tick - since) / 3)
+      assert(span > 0)
+      local cargo = {{kind = "item", name = "iron-gear-wheel", count = 60}}
+      local rows = storage.cell_rail.history[unit].rows
+      for i = 1, 2 do
+        local tick = since + i * span
+        rows[i] = {id = 900000 + i, stop = unit, train = storage.train_rate_witness.wagon.train.id,
+          arrival = tick, tick = tick, loaded = cargo, unloaded = {}}
+      end
+      expected_moved = 2 * cargo[1].count * 3600 / (game.tick - since)
+      expected_observed = span / 3600
+      us.cells.rail.stop = unit
+    end
+    if view == "cells_flow" then us.tab_id, us.cells.view = "cells", "rate"
+    elseif view == "train_stops" or view == "train_history" then us.tab_id, us.cells.view = "cells", view
+    else us.tab_id = view end
+    UI.open(player)
+    if view == "train_stops" then
+      local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
+      local sections = detail.ssk_rail_detail_sections.children
+      assert(#sections == 4 and sections[1].name == "ssk_rail_rate_section" and sections[2].name == "ssk_rail_buffer_section")
+      local pane = sections[1].ssk_rail_section_body.ssk_rail_rates
+      assert(#detail.children == 1 and detail.children[1] == detail.ssk_rail_detail_sections)
+      assert(pane.style.horizontally_stretchable and pane.material.parent == pane)
+      local comparison, metrics = pane.comparison, pane.metrics
+      assert(comparison.column_count == 3 and metrics.column_count == 4)
+      local record = storage.production_cells.records[us.cells.selected]
+      local measured = assert(Flow.boundary_rates(record, "measured", us.period, Cells.boundary(record)))
+      local expected_measured = 60 * math.max(0, measured["item/iron-gear-wheel"] or 0)
+      assert(serpent.line(comparison.moved.caption) == serpent.line(compact_number(expected_measured, 4)),
+        "Observed per minute prefers the cell's measured output for an unshared material")
+      assert(serpent.line(comparison.moved.tooltip):find("train-rate-measured-calc", 1, true))
+      assert_tooltips(comparison)
+      assert_tooltips(metrics)
+      assert_tooltips(pane.status)
+      assert(comparison.observed.caption == compact_number(expected_observed, 4),
+        "Observed interval equals the gap between the two seeded visits")
+      assert(tonumber(comparison.target.caption) > 0 and tonumber(comparison.required.caption) > 0)
+      assert(comparison.observed.style.name == "green_label" and comparison.required.style.name == "label")
+      assert(metrics.load.caption ~= "—" and metrics.buffer.caption ~= "—" and metrics.transfer.caption ~= "—")
+      assert(tonumber(metrics.dwell.caption) == 10 and pane.status.handoff.style.name == "red_label")
+      local compact = player.gui.screen.add {type = "frame", direction = "vertical"}
+      local boundary_rates = Flow.boundary_rates
+      Flow.boundary_rates = function(record, mode, ...)
+        if mode == "measured" then return nil, 0 end
+        return boundary_rates(record, mode, ...)
+      end
+      RailUI.render(player, compact, record.stops, {record}, us.cells, 700, 500, record)
+      Flow.boundary_rates = boundary_rates
+      local narrow = compact.ssk_rail_stop_view.ssk_rail_details.ssk_rail_detail_sections.ssk_rail_rate_section.ssk_rail_section_body.ssk_rail_rates
+      assert(narrow.type == "flow" and narrow.metrics.column_count == 2)
+      assert(narrow.comparison.required.caption == comparison.required.caption)
+      assert_tooltips(narrow.comparison)
+      assert(serpent.line(narrow.comparison.moved.caption) == serpent.line(compact_number(expected_moved, 4)),
+        "With no cell measurement, observed rate is both seeded loads divided by the tracked minutes")
+      assert(serpent.line(narrow.comparison.moved.tooltip):find("train-rate-moved-calc", 1, true))
+      assert(serpent.line(narrow.metrics.transfer.caption) == serpent.line(metrics.transfer.caption),
+        "Both layouts show the same localized transfer time")
+      compact.destroy()
+      log("STATION RATES NATIVE PASS")
+    elseif view == "cells_flow" then
+      local pane = cells_tab(player).ssk_cell_views
+      assert(table.concat(pane.tags.view_ids, ",") == "flow,map,train_stops,train_history")
+      assert(us.cells.view == nil and pane.selected_tab_index == 1 and not pane.ssk_cell_rate)
+      log("CELLS SUBTAB FALLBACK NATIVE PASS")
+    end
+    storage.review_name, storage.cell_interval_phase = view, "review-capture"
+  elseif storage.cell_interval_phase == "review-capture" then
+    screenshot(player, "review-" .. storage.review_name)
+    if storage.review_name == "train_stops" then
+      storage.cell_interval_phase = "review-tooltip-open"
+      return
+    end
+    storage.review_index, storage.cell_interval_phase = storage.review_index + 1, "review-open"
+  elseif storage.cell_interval_phase == "review-tooltip-open" then
+    local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
+    local metrics = detail.ssk_rail_detail_sections.ssk_rail_rate_section.ssk_rail_section_body.ssk_rail_rates.metrics
+    local preview = player.gui.screen.add {type = "frame", name = "ssk_native_tooltip_preview", direction = "vertical"}
+    preview.location = {160, 220}
+    for _, metric in ipairs({"buffer", "transfer"}) do
+      preview.add {type = "label", style = "caption_label", caption = metrics[metric .. "_label"].caption}
+      local label = preview.add {type = "label", caption = metrics[metric].tooltip}
+      label.style.single_line, label.style.maximal_width = false, 420
+    end
+    storage.cell_interval_phase = "review-tooltip-capture"
+  elseif storage.cell_interval_phase == "review-tooltip-capture" then
+    screenshot(player, "review-train-tooltips")
+    storage.cell_interval_phase = "review-tooltip-close"
+  elseif storage.cell_interval_phase == "review-tooltip-close" then
+    player.gui.screen.ssk_native_tooltip_preview.destroy()
+    storage.review_index, storage.cell_interval_phase = storage.review_index + 1, "review-open"
+  end
+end
+
 function T.tick(UI)
   local player = game.connected_players[1]
   if not player or game.tick < 30 then return end
+  NativeLocale.start(player)
+  if not next(name_requests) then
+    for _, key in ipairs({"electronic-circuit", "iron-gear-wheel"}) do
+      local id = assert(player.request_translation(prototypes.item[key].localised_name))
+      name_requests[id] = key
+    end
+  end
+  if not NativeLocale.ready() or not expected_names["electronic-circuit"] or not expected_names["iron-gear-wheel"] then return end
   local stage = storage.cell_test_phase
   local function window() return assert(player.gui.screen.ssk_cells) end
   if stage == nil then
@@ -470,6 +1369,17 @@ function T.tick(UI)
       and inputs[3].sprite == "item/copper-cable")
     storage.cell_test_phase = "capture-suggestions"
   elseif stage == "capture-suggestions" then
+    local draft = storage.production_cells.drafts[player.index]
+    if draft.translation then return end
+    assert(draft.name == expected_names["electronic-circuit"], "The suggested name follows the client's language")
+    local rendered_names = 0
+    for _, object in ipairs(outlines(player, "draft").objects) do
+      if object.type == "text" then
+        assert(object.text == draft.name, "The translated draft name must also update the outlines")
+        rendered_names = rendered_names + 1
+      end
+    end
+    assert(rendered_names > 0, "Missing draft name on the map")
     screenshot(player, "suggestions")
     storage.cell_test_phase = "accept-suggestions"
   elseif stage == "accept-suggestions" then
@@ -649,9 +1559,10 @@ function T.tick(UI)
     click(player, window(), "ssk_cell", "close")
     UI.open(player)
     local listed = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list.items
-    assert(serpent.line(listed[row_of(player, 2)]):find("warning_icon", 1, true)
-      and not serpent.line(listed[row_of(player, 1)]):find("warning_icon", 1, true),
-      "A cell with missing machines must carry a warning in the Cells tab: " .. serpent.line(listed))
+    assert(listed[row_of(player, 1)] == "[img=item/electronic-circuit] " .. cells.records[1].name,
+      "The circuit cell's list row must show its display icon before its name: " .. serpent.line(listed))
+    assert(listed[row_of(player, 2)] == "[img=utility/warning_icon] [img=item/iron-gear-wheel] " .. cells.records[2].name,
+      "The cell with missing machines must show the warning before its display icon and name: " .. serpent.line(listed))
     UI.close(player)
     local _, revived = storage.cell_test_ghost.revive{raise_revive = true}
     assert(revived and revived.valid, "Ghost revival failed")
@@ -715,7 +1626,11 @@ function T.tick(UI)
       script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = all_rows}
       split = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells.ssk_cell_split
     end
-    assert(split.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list.selected_index == 1)
+    local rows = split.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
+    assert(rows.selected_index == 1)
+    local listed = rows.items
+    assert(listed[row_of(player, 2)] == "[img=item/iron-gear-wheel] " .. cells.records[2].name,
+      "The rebuilt cell's list row must keep its display icon and clear its warning: " .. serpent.line(listed))
     local titlebar = split.ssk_cell_views.ssk_cell_chart.ssk_cell_toolbar
     assert(not titlebar.ssk_cell_scope and titlebar.ssk_cell_title.ssk_zoom, "Flow header has zoom and no explanatory subtitle")
     assert(find(split.ssk_cell_views.ssk_cell_chart, "key", "recipe/cell-2"), "Overview must render a single cell node")
@@ -794,11 +1709,11 @@ function T.tick(UI)
     UI.open(player)
     local views = cells_tab(player).ssk_cell_views
     assert(views.ssk_cell_map_tab.enabled)
-    views.selected_tab_index = 2
+    select_view(views, "map")
     script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
     local state = storage.ui[player.index].cells
     views = cells_tab(player).ssk_cell_views
-    assert(state.view == "map" and views.selected_tab_index == 2, "The Map tab must stay selected")
+    assert(state.view == "map" and current_view(views) == "map", "The Map tab must stay selected")
     local map = views.ssk_cell_map
     local camera = map.ssk_cell_camera
     local center = CellsUI.area(storage.production_cells.records[state.selected])
@@ -884,7 +1799,7 @@ function T.tick(UI)
     assert(outlines(player) and not outlines(player).remote, "Reopening on the Map tab outlines the cell again")
     local split = cells_tab(player)
     assert(split.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list.selected_index == row_of(player, 1), "Reopening keeps the selected cell")
-    assert(split.ssk_cell_views.selected_tab_index == 2, "Reopening keeps the Map tab")
+    assert(current_view(split.ssk_cell_views) == "map", "Reopening keeps the Map tab")
     split.ssk_cell_views.selected_tab_index = 1
     script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = split.ssk_cell_views}
     assert(not storage.ui[player.index].cells.view and find(cells_tab(player).ssk_cell_views.ssk_cell_chart, "key", "recipe/electronic-circuit"),
@@ -922,7 +1837,7 @@ function T.tick(UI)
     storage.cell_test_phase = "leave-capacity-settings"
   elseif stage == "leave-capacity-settings" then
     local views = cells_tab(player).ssk_cell_views
-    views.selected_tab_index = 2
+    select_view(views, "map")
     script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
     assert(not storage.ui[player.index].cells.chart.settings_open, "Leaving Flow must close chart settings")
     views.selected_tab_index = 1
@@ -1138,7 +2053,9 @@ function T.tick(UI)
     storage.cell_test_phase = "capture-split"
   elseif stage == "capture-split" then
     local session = storage.production_cells.drafts[player.index].session
-    assert(session.staged[1].name == "Electronic circuit" and session.staged[2].name == "Iron gear wheel",
+    if session.staged[1].translation or session.staged[2].translation then return end
+    assert(session.staged[1].name == expected_names["electronic-circuit"]
+      and session.staged[2].name == expected_names["iron-gear-wheel"],
       "Proposals take their translated product names")
     screenshot(player, "split-layout")
     storage.cell_test_phase = "split-product"
@@ -1474,6 +2391,8 @@ function T.tick(UI)
     log("CHART BUDGET NATIVE PASS")
     storage.cell_test_phase = "finish"
   elseif stage == "finish" then
+    tick_train_rates(player, UI)
+  elseif stage == "team-start" then
     local surface = player.surface
     storage.team_machines = {}
     for i, spec in ipairs({{"copper-cable", "copper-plate"}, {"iron-gear-wheel", "iron-plate"}}) do

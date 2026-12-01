@@ -35,6 +35,33 @@ local function state()
   return force_data.production_cells
 end
 
+function Cells.save_transport_adjustment(view, id, key, value)
+  local cells = ForceScope.data().production_cells
+  if not cells or not cells.records[id] then return false end
+  local transport = view.other_transport or {}
+  local adjustments = transport[id] or {}
+  adjustments[key] = value
+  transport[id] = next(adjustments) and adjustments or nil
+  view.other_transport = next(transport) and transport or nil
+  return true
+end
+
+function Cells.prune_transport_adjustments()
+  local cells = ForceScope.data().production_cells
+  local force = ForceScope.force()
+  for index, ui in pairs(storage.ui or {}) do
+    local view = ui.cells
+    local transport = view and view.other_transport
+    local player = transport and game.get_player(index)
+    if player and ForceScope.view(player) == force then
+      for id, adjustments in pairs(transport) do
+        if not cells or not cells.records[id] or not next(adjustments) then transport[id] = nil end
+      end
+      if not next(transport) then view.other_transport = nil end
+    end
+  end
+end
+
 local function eligible(entity, surface_index)
   return entity.valid and supported[entity.type] and entity.unit_number
     and (entity.surface_index or entity.surface.index) == surface_index and entity.force == ForceScope.force()
@@ -409,6 +436,8 @@ local function boundary_flows(members, inputs)
   return net, produced, rates, fuels, consumed
 end
 
+Cells.boundary_flows = boundary_flows
+
 local function net_ports(net)
   local ports = { inputs = {}, outputs = {} }
   for key, amount in pairs(net) do
@@ -572,10 +601,9 @@ end
 
 -- A saved cell's boundary. Cells saved before boundaries were chosen by hand
 -- keep every net flow of their machines.
-function Cells.boundary(record)
+function Cells.boundary(record, members)
   if record.ports then return record.ports end
-  local members = Cells.members(record)
-  local net = boundary_flows(members)
+  local net = boundary_flows(members or Cells.members(record))
   return net_ports(net)
 end
 
@@ -1101,6 +1129,7 @@ function Cells.finish_delete(player, confirm)
         player.print(Loc("cells-has-children")); return pending
       end
       cells.records[pending.id] = nil
+      Cells.prune_transport_adjustments()
       Cells.reindex()
       Sampler.purge_cell(pending.id)
     else
@@ -1672,13 +1701,15 @@ function Cells.on_string_translated(e)
   if not e.translated or #e.result > 120 then return end
   local name = e.result .. (draft.name_suffix or "")
   if #name > 120 then return end
-  local window = game.get_player(e.player_index).gui.screen[Cells.NAME]
+  local player = game.get_player(e.player_index)
+  local window = player.gui.screen[Cells.NAME]
   local panel = window and window.ssk_cell_panel
   if draft == current then
     local field = panel and panel.ssk_cell_form.ssk_cell_name_column.ssk_cell_name
-    if not (field and field.text == draft.suggested_name) then return end
+    if not (field and field.text == draft.suggested_name and name ~= draft.suggested_name) then return end
     field.text = name
     draft.suggested_name, draft.name = name, name
+    Outlines.show_draft(player, draft, cells.next_id, draft_vacancies(draft))
   elseif draft.name == draft.suggested_name then
     draft.suggested_name, draft.name = name, name
   else
@@ -1775,6 +1806,7 @@ function Cells.on_surface_deleted(index)
       Sampler.purge_cell(id)
     end
   end
+  Cells.prune_transport_adjustments()
   Cells.reindex()
   for player_index, draft in pairs(cells.drafts) do
     if draft.surface_index == index then

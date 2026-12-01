@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import time
 from zipfile import ZipFile, ZIP_DEFLATED
+from localization_check import install_native_support
 
 ROOT=Path(__file__).resolve().parents[1]
 TESTS=ROOT/'tests'
@@ -47,15 +48,19 @@ def prepare(stage,args,scale):
         for rel in sorted(sources): z.write(target/rel,package_name+'/'+rel)
     manifest={'source_ref':args.source_ref,'engine':subprocess.check_output([str(args.exe),'--version'],text=True),
         'source_sha256':sources,'candidate_sha256':digest(package),'scale':scale,
+        'language':args.language,
         'expect_obstruction':args.expect_obstruction,'fixture':'vanilla synthetic recipe rates; new disposable map',
         'checks':'native properties and modeled canvas hit regions; handler dispatch is not engine mouse input'}
+    check_locale=args.language!='en'
+    if check_locale:
+        install_native_support(target,args.language,mod=target)
     helpers={'gui_interaction.lua':'gui_interaction.lua','development/gui_interaction_checks.lua':'gui_interaction_checks.lua'}
     if args.ribbon_checks:
         helpers['development/gui_ribbon_checks.lua']='gui_ribbon_checks.lua'
     manifest['test_sha256']={name:digest(TESTS/name) for name in helpers}
     for name,out in helpers.items(): shutil.copyfile(TESTS/name,target/'scripts'/out)
     (target/'scripts/gui_interaction_mode.lua').write_text(
-        f'return {{broken={str(args.expect_obstruction).lower()}, ribbons={str(args.ribbon_checks).lower()}}}\n')
+        f'return {{broken={str(args.expect_obstruction).lower()}, ribbons={str(args.ribbon_checks).lower()}, locale={str(check_locale).lower()}}}\n')
     control=target/'control.lua'
     source=control.read_text(encoding='utf-8')
     needle='  ForceScope.each(tick_team, e.tick)'
@@ -64,6 +69,10 @@ def prepare(stage,args,scale):
     init='script.on_init(function() setup(true) end)'
     assert source.count(init)==1
     source=source.replace(init,'script.on_init(function() setup(true); GuiInteraction.init() end)')
+    if check_locale:
+        translation_hook='UI.on_string_translated(e) end)'
+        assert source.count(translation_hook)==1
+        source=source.replace(translation_hook,'GuiInteraction.on_translated(e); '+translation_hook)
     control.write_text(source,encoding='utf-8')
     (stage/'mods/mod-list.json').write_text(json.dumps({'mods':[
         {'name':n,'enabled':n in ('base','production-flow')}
@@ -72,7 +81,7 @@ def prepare(stage,args,scale):
         f'[path]\nread-data={args.exe.parents[2].as_posix()}/data\nwrite-data={stage.as_posix()}\n'
         '[graphics]\nfull-screen=false\n[other]\nautosave-interval=0\nhide-achievement-popups=true\n'
         f'[interface]\nui-scale-mode=manual-pixels\ncustom-ui-scale={scale}\nshow-tips-and-tricks-notifications=false\n'
-        '[general]\nlocale=en\n'
+        f'[general]\nlocale={args.language}\n'
         '[sound]\nmaster-volume=0\nmaster-muted=true\n')
     (stage/'map-gen.json').write_text(json.dumps({'width':64,'height':64,'seed':3,'peaceful_mode':True}))
     (stage/'manifest.json').write_text(json.dumps(manifest,indent=2))
@@ -172,6 +181,8 @@ def run(stage,args):
             while time.monotonic()<deadline:
                 output=log_path.read_text(encoding='utf-8',errors='replace')
                 if 'GUI INTERACTION NATIVE PASS' in output:
+                    if args.language!='en' and f'messages and plural cases; language={args.language}' not in output:
+                        raise RuntimeError('Missing native locale validation')
                     results=json.loads((stage/'script-output/gui-interaction/results.json').read_text())
                     if len(results['cases'])!=6+args.ribbon_checks: raise RuntimeError('Incomplete native case matrix')
                     if results['scale']!=json.loads((stage/'manifest.json').read_text())['scale']:
@@ -243,6 +254,8 @@ def main():
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--exe',type=Path,default=Path('D:/SteamLibrary/steamapps/common/Factorio/bin/x64/Factorio.exe'))
     parser.add_argument('--scales',type=float,nargs='+',default=[1,1.25,1.5])
+    languages=sorted(path.name for path in (ROOT/'mod/production-flow/locale').iterdir() if path.is_dir())
+    parser.add_argument('--language',choices=languages,default='en',help='Client language for native screenshots and probes')
     parser.add_argument('--source-ref',help='Test an immutable local Git ref without changing the checkout')
     parser.add_argument('--expect-obstruction',action='store_true',help='Require the historical wrapper obstruction to reproduce')
     parser.add_argument('--ribbon-checks',action='store_true',help='Measure native ribbon joins and verify powered night vision')

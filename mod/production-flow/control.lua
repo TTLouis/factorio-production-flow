@@ -91,6 +91,7 @@ script.on_init(function() setup(true) end)
 script.on_configuration_changed(function()
   setup(true)
   UI.sanitize_saved_states()
+  ForceScope.each(Cells.prune_transport_adjustments)
   for _, player in pairs(game.connected_players) do
     if UI.is_open(player) then UI.open(player) end
   end
@@ -270,6 +271,7 @@ on_player_event(defines.events.on_gui_checked_state_changed, function(e) UI.on_c
 on_player_event(defines.events.on_gui_switch_state_changed, function(e) UI.on_switch(e) end)
 on_player_event(defines.events.on_gui_elem_changed, function(e) UI.on_elem_changed(e) end)
 on_player_event(defines.events.on_gui_text_changed, function(e) UI.on_text_changed(e) end)
+on_player_event(defines.events.on_gui_confirmed, function(e) UI.on_confirmed(e) end)
 on_player_event(defines.events.on_string_translated, function(e) Cells.on_string_translated(e); UI.on_string_translated(e) end)
 on_player_event(defines.events.on_gui_selected_tab_changed, function(e) UI.on_tab_changed(e) end)
 on_player_event(defines.events.on_gui_selection_state_changed, function(e) UI.on_selection(e) end)

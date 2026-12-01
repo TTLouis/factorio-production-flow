@@ -39,7 +39,7 @@ local topics={
       Loc("help-cells-split-text"), Loc("help-cells-create-rail"), Loc("help-cells-edit-text")},
     {Loc("help-cells-what"), Loc("help-cells-what-text")},
     {Loc("help-cells-boundary"), Loc("help-cells-boundary-text")},
-    {Loc("help-cells-rates"), Loc("help-cells-rates-text")},
+    {Loc("help-cells-rates"), Loc("help-cells-rates-text"), Loc("help-cells-train-rates-text")},
     {Loc("help-cells-ratio"), Loc("help-cells-ratio-text"), id="ratio"},
     {Loc("help-cells-replacements"), Loc("help-cells-replacements-text")},
     {Loc("help-cells-scope"), Loc("help-cells-scope-text")},

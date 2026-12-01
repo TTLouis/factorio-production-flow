@@ -1,4 +1,5 @@
 local Loc = require("scripts.locale")
+local compact = require("scripts.compact_number")
 local Rail = require("scripts.cell_rail")
 local Axis = require("scripts.transfer_history_axis")
 local Layout = require("scripts.transfer_history_layout")
@@ -30,25 +31,8 @@ end
 
 function History.material_count(item)
   local amount = item.count
-  local magnitude = math.abs(amount)
-  if magnitude >= 1000 then
-    local divisor, suffix = 1000, "balance-k"
-    if magnitude >= 1000000000 then divisor, suffix = 1000000000, "history-g"
-    elseif magnitude >= 1000000 then divisor, suffix = 1000000, "balance-m" end
-    local scaled = amount / divisor
-    local places = math.abs(scaled) < 10 and 2 or math.abs(scaled) < 100 and 1 or 0
-    local rounded = tonumber(string.format("%." .. places .. "f", scaled))
-    if math.abs(rounded) >= 1000 and divisor < 1000000000 then
-      divisor = divisor * 1000
-      suffix = divisor == 1000000 and "balance-m" or "history-g"
-      rounded, places = amount / divisor, 2
-    end
-    local text = string.format("%." .. places .. "f", rounded)
-    if places > 0 then text = text:gsub("0+$", ""):gsub("%.$", "") end
-    return suffix == "balance-k" and Loc("rail-count-k", text)
-      or suffix == "balance-m" and Loc("balance-m", text) or Loc("history-g", text)
-  end
-  return item.kind == "item" and string.format("%.0f", item.count) or string.format("%.5g", item.count)
+  if math.abs(amount) < 1000 and item.kind == "item" then return string.format("%.0f", amount) end
+  return compact(amount, 5, nil, true)
 end
 
 function History.material(item)

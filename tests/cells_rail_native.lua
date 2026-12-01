@@ -20,7 +20,8 @@ local function event(player, name, data)
 end
 
 local function find(element, key, value, predicate)
-  if element.tags[key] == value and (not predicate or predicate(element)) then return element end
+  local entry = key == "name" and element.name or element.tags[key]
+  if entry == value and (not predicate or predicate(element)) then return element end
   for _, child in ipairs(element.children) do
     local hit = find(child, key, value, predicate)
     if hit then return hit end
@@ -96,10 +97,17 @@ local function candidates(force)
   end
   assert(best and total > 1, "K2SE save must contain automatic trains")
   local surface = game.surfaces[best]
+  local assigned, reserved = {}, {}
+  for _, record in pairs(storage.production_cells.records) do
+    for unit, stop in pairs(record.stops or {}) do
+      assigned[unit] = true
+      for buffer in pairs(stop.buffers or {}) do reserved[buffer] = true end
+    end
+  end
   local list = {}
   for _, stop in ipairs(surface.find_entities_filtered { type = "train-stop", force = force }) do
     local scheduled = #stop.get_train_stop_trains()
-    if scheduled > 0 or traffic[stop.unit_number] then
+    if not assigned[stop.unit_number] and (scheduled > 0 or traffic[stop.unit_number]) then
       list[#list + 1] = { entity = stop, traffic = traffic[stop.unit_number] or 0, scheduled = scheduled }
     end
   end
@@ -108,7 +116,7 @@ local function candidates(force)
     if a.scheduled ~= b.scheduled then return a.scheduled > b.scheduled end
     return a.entity.unit_number < b.entity.unit_number
   end)
-  return surface, list, active[best], total
+  return surface, list, active[best], total, reserved
 end
 
 local function create_group(player, candidates, index, reserved, label)
@@ -336,6 +344,12 @@ local function views(player)
   end
 end
 
+local function view_index(tabs, id)
+  for index, view in ipairs(tabs.tags.view_ids) do
+    if view == id then return index end
+  end
+end
+
 local function open_overview(player, UI, surface)
   Cells.cancel(player)
   local us = storage.ui[player.index] or {}
@@ -343,7 +357,7 @@ local function open_overview(player, UI, surface)
   us.tab_id, us.surface, us.period = "cells", surface.name, 600
   us.cells = { view = "train_stops", chart = {}, mode = "measured" }
   UI.open(player)
-  assert(views(player).selected_tab_index == 3)
+  assert(views(player).tags.view_ids[views(player).selected_tab_index] == "train_stops")
 end
 
 local function shoot(player, s, name, zoom)
@@ -395,7 +409,9 @@ local function show_stop(player, UI, s, unit, train)
   assert(ui.selected == s.owners[unit] and ui.rail.stop == unit, "All must jump to the exact physical stop")
   local panel = views(player).ssk_cell_train_stops.ssk_rail_stop_view
   local sections = panel.ssk_rail_details.ssk_rail_detail_sections
-  assert(#sections.children == 3 and sections.style.vertical_spacing == panel.ssk_rail_roles.style.vertical_spacing)
+  assert(#sections.children == 4 and sections.style.vertical_spacing == panel.ssk_rail_roles.style.vertical_spacing)
+  assert(sections.children[1].name == "ssk_rail_rate_section" and sections.children[2].name == "ssk_rail_buffer_section")
+  assert(sections.children[3].name == "ssk_rail_local_section" and sections.children[4].name == "ssk_rail_scheduled_section")
   for _, section in ipairs(sections.children) do
     assert(#section.children == 1 and section.children[1].ssk_rail_section_title)
   end
@@ -434,8 +450,9 @@ local function axis(player, mode)
   assert(storage.ui[player.index].cells.rail.axis == mode)
 end
 
-local function select_view(player, index)
+local function select_view(player, id)
   local tabs = views(player)
+  local index = assert(view_index(tabs, id))
   tabs.selected_tab_index = index
   event(player, "on_gui_selected_tab_changed", {element = tabs})
   assert(views(player).selected_tab_index == index)
@@ -488,7 +505,7 @@ function T.tick(UI)
   elseif not s then
     started_here = true
     assert(script.active_mods["space-exploration"], "This fixture expects the real SE save")
-    local surface, stops, trains, all = candidates(player.force)
+    local surface, stops, trains, all, reserve = candidates(player.force)
     assert(#stops >= 3, "Need multiple scheduled physical stops on the train surface")
     player.set_controller { type = defines.controllers.remote, surface = surface, position = stops[1].entity.position }
     player.mod_settings["ssk-allow-small-window"] = {value = true}
@@ -496,7 +513,6 @@ function T.tick(UI)
     s = { phase = "editor", surface = surface.index, started = game.tick, trains = trains, all_trains = all,
       cases = {}, stops = {}, owners = {}, groups = {} }
     storage.rail_native = s
-    local reserve = {}
     for i = 1, math.min(18, #stops), 3 do
       local cluster = {}
       for j = i, math.min(i + 2, #stops) do cluster[#cluster + 1] = stops[j] end
@@ -661,7 +677,7 @@ function T.tick(UI)
     local state = storage.ui[player.index].cells
     state.selected = s.groups[1]
     UI.refresh(player)
-    assert(views(player).selected_tab_index == 3 and next(storage.production_cells.records[state.selected].stops))
+    assert(views(player).tags.view_ids[views(player).selected_tab_index] == "train_stops" and next(storage.production_cells.records[state.selected].stops))
     assert(player.gui.screen.ssk_main.ssk_inner.ssk_tabs, "Cells window remains open")
     s.phase = "shared_edit_capture"
   elseif s.phase == "shared_edit_capture" then
@@ -711,9 +727,12 @@ function T.tick(UI)
   elseif s.phase == "select_history" then
     open_overview(player, UI, game.surfaces[s.surface])
     local control = views(player)
-    control.selected_tab_index = 4
+    control.selected_tab_index = assert(view_index(control, "train_history"))
     event(player, "on_gui_selected_tab_changed", {element = control})
     local panel = views(player).ssk_cell_train_history
+    assert(not panel.ssk_history_panels, "All history keeps its aggregate layout")
+    assert(not find(panel, "name", "ssk_cell_rail_rates"), "All history omits the per-cell rates panel at any depth")
+    assert(not find(panel, "ssk_ui", "cell_rail_mode"), "All history has no per-cell train rates")
     local interval = assert(find(panel, "ssk_rail", "interval"))
     event(player, "on_gui_click", {element = interval, button = defines.mouse_button_type.left})
     assert(storage.ui[player.index].cells.rail.from)
@@ -733,13 +752,13 @@ function T.tick(UI)
     s.phase = "select_flow"
   elseif s.phase == "select_flow" then
     axis(player, "time")
-    select_view(player, 1)
+    select_view(player, "flow")
     s.phase = "flow"
   elseif s.phase == "flow" then
     shoot(player, s, "cells-flow")
     s.phase = "select_map"
   elseif s.phase == "select_map" then
-    select_view(player, 2)
+    select_view(player, "map")
     s.phase = "map"
   elseif s.phase == "map" then
     shoot(player, s, "cells-map")

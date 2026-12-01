@@ -1,12 +1,14 @@
 local Rail = require("scripts.cell_rail")
 storage = {}
+prototypes = {item = {["iron-plate"] = {stack_size = 100}}}
 defines = { train_state = { wait_station = 1, no_path = 2, on_the_path = 3 }, inventory = { chest = 1 } }
-local force, surface = { name = "player" }, { index = 1 }
+local force, surface = { name = "player" }, { index = 1, find_entities_filtered = function() return {} end }
 local function entity(unit, kind)
   return { unit_number = unit, type = kind, valid = true, surface = surface, force = force }
 end
 local a, b, chest = entity(1, "train-stop"), entity(2, "train-stop"), entity(3, "container")
 a.backer_name, b.backer_name = "Intake", "Intake"
+a.position, a.direction = {x = 2, y = 0}, 0
 chest.get_inventory = function()
   return { get_contents = function()
     return {{name = "iron-plate", quality = "normal", count = 9}, {name = "iron-plate", quality = "rare", count = 2}}
@@ -20,15 +22,18 @@ assert(not Rail.select_buffers(draft, b.unit_number, {chest}), "A buffer may onl
 assert(not Rail.conflict(draft.id, draft.stops))
 local records = {[4] = {surface_index = 1, stops = draft.stops}}
 Rail.reindex(records)
+assert(storage.cell_rail.stops[1].since == game.tick, "A newly registered stop starts tracking now")
 assert(Rail.conflict(5, draft.stops))
 local stock, count, missing = Rail.stock(draft.stops[1], 1)
 assert(count == 1 and missing == 0 and #stock == 2 and stock[2].quality == "rare")
 
 local front = entity(9, "locomotive")
 front.position = { x = 0, y = 0 }
-local back = entity(10, "locomotive")
+local back = entity(10, "cargo-wagon")
 back.position = { x = 0, y = 7 }
+back.bounding_box = {left_top = {x = -1, y = 4}, right_bottom = {x = 1, y = 10}}
 local train = { id = 8, valid = true, station = a, speed = 0, state = 1, front_stock = front, back_stock = back }
+train.carriages = {front, back}
 local cargo = {
   {name = "iron-plate", quality = "normal", count = 17},
   {name = "iron-plate", quality = "rare", count = 2},
@@ -41,9 +46,22 @@ b.get_train_stop_trains = a.get_train_stop_trains
 a.get_stopped_train = function() return train.station == a and train or nil end
 b.get_stopped_train = function() return nil end
 game.train_manager = { get_trains = function() return {train} end }
+local loader = {unit_number = 11, position = {x = 2, y = 6}, direction = 2, loader_type = "output", loader_container = back}
+surface.find_entities_filtered = function() return {loader} end
 
 Rail.on_state { train = train, tick = 1, old_state = 3 }
 assert(Rail.traffic(draft.stops, 1, force)[1].stopped == train)
+local berth = assert(draft.stops[1].berth)
+assert(berth.train == train and berth.direction == a.direction and berth.position.x == 2)
+assert(berth.slots[10].left_top.y == 4 and not berth.slots[9] and not draft.stops[2].berth,
+  "Record the freight wagon footprint only at the visited physical stop")
+assert(berth.loaders[11].wagon == back.unit_number, "The arrival event captures the connected loader")
+local edited = Rail.copy(draft.stops)
+assert(edited[1] ~= draft.stops[1] and not edited[1].berth)
+game.tick, records[4].stops, edited[1].role = 2, edited, "both"
+Rail.reindex(records)
+assert(storage.cell_rail.stops[1].since == 0 and edited[1].berth == berth and edited[1].berth.loaders[11] == berth.loaders[11],
+  "Saving a role edit keeps the physical stop's tracking start, berth and captured loaders")
 cargo = { {name = "iron-plate", quality = "normal", count = 12}, {name = "iron-plate", quality = "rare", count = 3} }
 water = 40
 train.station, train.state = nil, 2
@@ -59,9 +77,12 @@ assert(status[1].scheduled == status[2].scheduled and #status[1].headed == 0 and
 assert(status[1].scheduled_trains == nil and #status[2].scheduled_trains == 2)
 assert(status[2].scheduled_trains[1] == scheduled_elsewhere and status[2].scheduled_trains[2] == train)
 train.speed, train.front_stock, train.back_stock, back.position = 0.1, back, front, {x = 3, y = 7}
+back.bounding_box = {left_top = {x = 2, y = 4}, right_bottom = {x = 4, y = 10}}
 Rail.on_tick(20)
 local visits = Rail.read_history(draft.stops, 0)
 assert(#visits == 1 and visits[1].stop == 1 and visits[1].tick == 20)
+assert(visits[1].arrival == 1 and berth.slots[10].left_top.x == -1,
+  "Save the actual arrival and retain the stationary wagon footprint after departure")
 local up, down = Rail.summary(1, 0)
 assert(#up == 1 and up[1].quality == "rare" and up[1].count == 1)
 assert(#down == 2 and down[1].kind == "fluid" and down[1].count == 60 and down[2].count == 5)
@@ -121,6 +142,131 @@ do
   assert(traffic[901].limit == 1 and traffic[901].stopped.id == 10, "Finite trains_limit must be recorded")
   assert(traffic[902].limit == nil, "Unlimited uint32 max trains_limit must be nil")
   game.train_manager = saved_tm
+end
+
+-- A migrated stop initializes its tracking start without diluting over the cell's lifetime.
+do
+  local Cells = require("scripts.cells")
+  local Flow = require("scripts.cell_flow")
+  local StationCard = require("scripts.cell_station_rate_card")
+  local record = {id = 4, surface_index = 1, since = 0, members = {}, ports = {inputs = {}, outputs = {}},
+    stops = {[1] = edited[1]}}
+  storage.production_cells = {records = {[4] = record}}
+  local unloaded = {{kind = "item", name = "iron-plate", count = 60}}
+  game.tick = 36000
+  storage.cell_rail.stops[1] = {cell = 4, surface = 1, stop = edited[1]}
+  storage.cell_rail.history[1] = {rows = {
+    {id = 1, stop = 1, tick = 33300, unloaded = unloaded, loaded = {}},
+    {id = 2, stop = 1, tick = 35100, unloaded = unloaded, loaded = {}},
+  }}
+  a.get_train_stop_trains, a.get_stopped_train = function() return {} end, function() return nil end
+  Cells.reindex()
+  local owner = storage.cell_rail.stops[1]
+  assert(owner.since == 33300, "Reindex seeds a migrated stop from its earliest retained visit")
+  local stocks = {[1] = {items = unloaded}}
+  local rate_state = {rail = {}, period = 600}
+  local _, _, row = RailUI.station_rates(record, record.stops, stocks, 1, rate_state)
+  assert(row.moved == 120 and row.observed == 0.5 and row.per_minute == 160,
+    "A migrated stop computes its moved rate over the retained visit span rather than cell lifetime")
+  owner.since = nil
+  _, _, row = RailUI.station_rates(record, record.stops, stocks, 1, rate_state)
+  assert(row.per_minute == 160, "Even before reindex, station_rates falls back to the earliest retained visit")
+  storage.cell_rail.history[1] = nil
+  _, _, row = RailUI.station_rates(record, record.stops, stocks, 1, rate_state)
+  assert(row.per_minute == nil, "Without tracking start or visits, per_minute stays nil")
+  Cells.reindex()
+  assert(storage.cell_rail.stops[1].since == 36000, "Reindex seeds an empty migrated stop from game.tick")
+  storage.cell_rail.history[1] = {rows = {
+    {id = 1, stop = 1, tick = 33300, unloaded = unloaded, loaded = {}},
+    {id = 2, stop = 1, tick = 35100, unloaded = unloaded, loaded = {}},
+  }}
+  storage.cell_rail.stops[1].since = 32400
+  _, _, row = RailUI.station_rates(record, record.stops, stocks, 1, rate_state)
+  assert(row.per_minute == 120, "Known tracking start limits the rate denominator")
+
+  -- Station rates reflects cell measured consumption/production * 60 for non-shared stops
+  -- and falls back to per-stop moved rate for shared or unmeasured stops.
+  local saved_boundary = Flow.boundary_rates
+  Flow.boundary_rates = function(_, mode)
+    if mode == "measured" then return {["item/iron-plate"] = -7.5}, 600 end
+    return {["item/iron-plate"] = -10}, {status = "ok"}
+  end
+  _, _, row = RailUI.station_rates(record, record.stops, stocks, 1, rate_state)
+  Flow.boundary_rates = saved_boundary
+  assert(row.measured == 450 and row.rate == 10, "station_rates records cell measured rate in /min")
+
+  prototypes = prototypes or {item = {}, fluid = {}}
+  local function mk_lbl()
+    local st = {}
+    return setmetatable({caption = "", tooltip = ""}, {
+      __index = function(_, k) if k == "style" then return st end end,
+      __newindex = function(t, k, v)
+        if k == "style" and type(v) == "string" then st.name = v else rawset(t, k, v) end
+      end,
+    })
+  end
+  local card = {
+    material = mk_lbl(),
+    comparison = {units = mk_lbl(), cadence = mk_lbl(), moved_label = mk_lbl(), target_label = mk_lbl(),
+      moved = mk_lbl(), observed = mk_lbl(), target = mk_lbl(), required = mk_lbl()},
+    metrics = {load = mk_lbl(), buffer = mk_lbl(), transfer = mk_lbl(), dwell = mk_lbl()},
+    status = {handoff = mk_lbl(), handoff_label = mk_lbl()},
+    tags = {col = 80, status_width = 100},
+  }
+  row.other = 60
+  row.rail_rate = 9
+  row.payload, row.required = 540, 1
+  row.handoff = {station = "Intake", train = 7, rate = 20, seconds = 20, dwell = 25,
+    payload = 400, slowest_load = 300, slowest_rate = 15}
+  StationCard.update(card, row)
+  assert(card.comparison.moved.caption == "450" and card.comparison.moved.style.name == "red_label",
+    "Non-shared stop shows cell measured rate/min against balanced cell requirement")
+  assert(card.comparison.target.caption == "540",
+    "The displayed target is the rail share, even when the observed rate is the full cell measurement")
+  local function find_tip(value, key)
+    if type(value) ~= "table" then return end
+    if value[1] == "production-flow." .. key then return value end
+    for i = 2, #value do
+      local found = find_tip(value[i], key)
+      if found then return found end
+    end
+  end
+  local function expect(label, key, ...)
+    local tip = assert(find_tip(label.tooltip, key), key)
+    assert(#tip == select("#", ...) + 1)
+    for i = 1, #tip - 1 do
+      local expected = select(i, ...)
+      if type(expected) == "table" then
+        assert(tip[i + 1][1] == expected[1] and tip[i + 1][2] == expected[2], key)
+      else
+        assert(tip[i + 1] == expected, key)
+      end
+    end
+  end
+  expect(card.comparison.moved, "train-rate-measured-calc", "600", "7.5", "450")
+  expect(card.comparison.target, "train-rate-rail-calc", "600", "60", "540")
+  expect(card.comparison.required, "train-rate-required-interval-calc", "540", "540", "1")
+  expect(card.comparison.observed, "train-rate-observed-calc", "0.5", "1", "0.5")
+  expect(card.comparison.moved_label, "train-rate-observed-calc", "0.5", "1", "0.5")
+  expect(card.comparison.cadence, "train-rate-required-interval-calc", "540", "540", "1")
+  expect(card.metrics.load, "train-rate-item-load-calc", "540")
+  expect(card.metrics.buffer, "train-rate-buffer-calc", "400", "20", {"production-flow.balance-k", "1.2"})
+  expect(card.metrics.transfer, "train-rate-transfer-calc", "300", "15", "20")
+  expect(card.metrics.dwell, "train-rate-dwell-calc", {"production-flow.balance-k", "1.5"}, "25")
+  expect(card.status.handoff_label, "train-rate-handoff-calc", "400", "540", "44.44")
+  row.measured = 600
+  StationCard.update(card, row)
+  assert(card.comparison.moved.caption == "600" and card.comparison.moved.style.name == "green_label")
+  row.shared = true
+  StationCard.update(card, row)
+  assert(card.comparison.moved.caption == "120" and card.comparison.moved.style.name == "label")
+  expect(card.comparison.moved, "train-rate-moved-shared")
+  expect(card.comparison.moved, "train-rate-moved-calc", "120", "1", "120")
+  row.shared, row.measured = false, nil
+  StationCard.update(card, row)
+  expect(card.comparison.moved, "rail-moved-tip")
+  expect(card.comparison.moved, "train-rate-moved-calc", "120", "1", "120")
+  print("STATION RATE TOOLTIPS PASS: live parameters, shared stops, and unmeasured fallbacks")
 end
 
 print("CELL RAIL PASS: scoped stops, exclusive buffers, quality and fluid net cargo, physical departure, and split/merge")

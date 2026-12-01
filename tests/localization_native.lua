@@ -2,11 +2,15 @@
 local resolve = require("scripts.test_locale_target")
 local language = require("scripts.test_locale_language")
 local probes = require("scripts.test_locale_probes")
+local Loc = require("scripts.locale")
 local N, pending, remaining, started = {}, {}, 0, false
 
 function N.start(player)
   if started then return end
   assert(player.locale == language, "Native test language mismatch: " .. player.locale .. " / " .. language)
+  if language == "ru" or language == "uk" or language == "be" then
+    assert(Loc.search_lower("ЖЁЇЎ") == "жёїў", "Cyrillic search must ignore case")
+  end
   started = true
   for i, id in ipairs(player.request_translations(probes)) do
     if not pending[id] then remaining = remaining + 1 end

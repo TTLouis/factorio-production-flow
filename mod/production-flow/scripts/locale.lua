@@ -2,6 +2,9 @@
 -- player. Never translate through a shared cache or use translated text as an ID.
 local Loc = {}
 
+-- Factorio handles case folding for translated names, including Cyrillic.
+Loc.search_lower = helpers and helpers.multilingual_to_lower or string.lower
+
 -- Join presentation fragments without coercing LocalisedStrings to Lua strings.
 -- Plain strings remain plain, which also keeps prototype IDs and signatures intact.
 local function compose(parts)

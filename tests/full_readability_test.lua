@@ -129,7 +129,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   assert(us.chart_viewport.x==0 and us.chart_viewport.y==0 and us.chart_viewport.max_x==0 and us.chart_viewport.max_y==0)
   assert(pane.ssk_canvas.style.height<=360 and find(pane,"node",key).tags.part=="bar")
   local fitted=V.build(player,us,pane.style.width+12,360)
-  local limit=math.min(1,(pane.style.width+12-26)/fitted.content_w,(360-12)/fitted.content_h)
+  local limit=math.min(1,(pane.style.width+12-26)/fitted.content_w,(pane.style.height-12)/fitted.content_h)
   assert(us.render_zoom==math.floor(limit*10)/10,"Fit must round down to the largest fitting 10% step")
   for k,n in pairs(fitted.nodes) do
     assert(n.x==layout.nodes[k].x and n.y==layout.nodes[k].y,"zoom must preserve the routing layout")
@@ -156,7 +156,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   labels=overview_labels()
   local name=next(labels)
   assert(name==key and next(labels,name)==nil,"Show labels off must keep only the selected material name")
-  local toolbar_height=SK.toolbar_height(us)
+  local toolbar_height=c.ssk_bar.style.height
   SK.fill(player,c,us,600,360,false)
   local drawer=assert(c.ssk_selected_material)
   assert(drawer.tags.key==key and SK.scroll_pane(c).style.width==600

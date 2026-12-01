@@ -10,6 +10,8 @@ local Budget=require('scripts.chart_budget')
 local mode=require('scripts.gui_interaction_mode')
 local broken=mode.broken
 local RibbonCheck=mode.ribbons and require('scripts.gui_ribbon_checks')
+local NativeLocale=mode.locale and require('scripts.test_locale_native')
+T.on_translated=NativeLocale and NativeLocale.on_translated
 local recipes={'iron-plate','copper-plate','iron-gear-wheel','copper-cable','electronic-circuit',
   'automation-science-pack','inserter','transport-belt','logistic-science-pack'}
 local function rates(_, period)
@@ -430,14 +432,21 @@ local function capture_toolbar_status(UI,p,s)
   local function panel()
     return p.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_sankey.ssk_chart
   end
-  local function notice()
+  local function notice(compact)
     local rows=panel().ssk_bar.ssk_toolbar_strip.ssk_toolbar_rows
-    local toolbar=rows.ssk_toolbar_main
-    local middle=toolbar.ssk_toolbar_middle
+    local main=rows.ssk_toolbar_main
+    local controls=compact and rows.ssk_toolbar_compact or main
+    local middle=controls.ssk_toolbar_middle
     local index=middle.get_index_in_parent()
-    assert(#rows.children==1 and not panel().ssk_size_notice,'The status added a heading row')
-    assert(toolbar.children[index-1].tags.ssk_sk=='preset' and toolbar.children[index+1].name=='ssk_toolbar_actions',
-      'The Full Sankey status must be between the filters and zoom controls')
+    assert(#rows.children==(compact and 2 or 1) and not panel().ssk_size_notice,
+      'The chart size status must stay within the toolbar')
+    assert(controls.children[index+1].name=='ssk_toolbar_actions', 'The status must precede the toolbar actions')
+    if compact then
+      assert(not main.ssk_toolbar_actions and main.children[#main.children].tags.ssk_sk=='preset',
+        'Compact filters must have their own row')
+    else
+      assert(main.children[index-1].tags.ssk_sk=='preset', 'The wide status must follow the filters')
+    end
     return middle.ssk_size_notice
   end
   if not s.toolbar_status then
@@ -465,7 +474,8 @@ local function capture_toolbar_status(UI,p,s)
     budget.nodes, s.toolbar_budget_nodes=2, budget.nodes
     UI.open(p)
     UI.dimensions=dimensions
-    assert(notice().visible and notice().parent.tooltip, 'The minimum window must keep the notice tooltip')
+    local status=notice(true)
+    assert(status.visible and status.parent.tooltip, 'The minimum window must keep the notice tooltip')
     assert(Check.assert_show_hidden_position(panel()), 'The minimum toolbar lost the restore action')
     s.toolbar_status='capture-minimum'
   elseif s.toolbar_status=='capture-minimum' then
@@ -711,6 +721,10 @@ function T.tick(UI)
   local p=game.get_player(1)
   if not p or not p.connected then return end
   if p.controller_type==defines.controllers.cutscene then p.exit_cutscene();return end
+  if NativeLocale then
+    NativeLocale.start(p)
+    if not NativeLocale.ready() then return end
+  end
   if not storage.gui_interaction then
     local preferences=settings.get_player_settings(p)
     if preferences['ssk-live-sankey-overview'] then

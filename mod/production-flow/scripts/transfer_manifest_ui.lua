@@ -8,7 +8,7 @@ function Manifest.item_name(item)
   local quality = item.quality or "normal"
   if quality ~= "normal" then
     local q = prototypes.quality and prototypes.quality[quality]
-    title = Loc("se-ui-quality-item", title, q and { "?", q.localised_name, quality } or quality)
+    title = Loc("se-ui-quality-item", title, q and q.localised_name and { "?", q.localised_name, quality } or quality)
   end
   if not prototype then return title end
   return Loc.join("[item=" .. name .. "] ", title)

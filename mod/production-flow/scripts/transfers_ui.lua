@@ -527,7 +527,7 @@ local function flow_graph(player, parent, result, width, viewport)
     direction = "vertical" }
   platform.style.width, platform.style.height, platform.style.padding = center_w, PLATFORM_HEIGHT, 2
   -- Name and where the platform is in the strip; stats in flow order (in, made,
-  -- out), then the net mass kept aboard. A zero shows as a grey dash.
+  -- out), then the calculated cargo balance. A zero shows as a grey dash.
   local header = strip(platform, "heading", 34)
   local where = result.platform.location
   local place_name = where and prototypes.space_location and prototypes.space_location[where]

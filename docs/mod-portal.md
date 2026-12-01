@@ -12,9 +12,15 @@ Trace production and stock with interactive Sankey charts. Group machines into p
 
 **Supported game setups** include base Factorio, Space Age, and Space Exploration. Balance, Focus, Cells, and Full Sankey are available in all three. The optional Space Age and Space Exploration integrations add their own **Transfers** views.
 
-Available in English, Simplified Chinese (简体中文), and Traditional Chinese (繁體中文). All views, mod settings, help, tooltips, and alerts follow your Factorio language setting.
+Available in English, Simplified Chinese (简体中文), Traditional Chinese (繁體中文), Russian (русский), Ukrainian (українська), and Belarusian (беларуская). All views, mod settings, help, tutorials, tooltips, and alerts follow your Factorio language setting.
 
 **支持简体中文和繁體中文。** 界面会跟随 Factorio 的语言设置，无需另装汉化模组。
+
+**Русский.** Выберите русский язык в настройках Factorio. В «Балансе» видны производство, расход и запасы. «Фокус» и «Диаграмма Санки» показывают связи между рецептами. В «Ячейках» можно объединять машины и отслеживать грузы на привязанных станциях. «Перевозки» показывают поставки в Space Age и Space Exploration. Уроки находятся в разделе «Советы и подсказки → Production Flow».
+
+**Українська.** Виберіть українську мову в налаштуваннях Factorio. У «Балансі» видно випуск, витрати й запаси. «Фокус» і «Діаграма Санкі» показують зв’язки між рецептами. У «Комірках» можна об’єднувати машини й відстежувати вантажі на прив’язаних станціях. «Перевезення» показують постачання в Space Age і Space Exploration. Уроки доступні в розділі «Поради та хитрощі → Production Flow».
+
+**Беларуская.** Выберыце беларускую мову ў наладах Factorio. У «Балансе» відаць выраб, расход і запасы. «Фокус» і «Дыяграма Санкі» паказваюць сувязі паміж рэцэптамі. У «Ячэйках» можна аб’ядноўваць машыны і адсочваць грузы на прывязаных станцыях. «Перавозкі» паказваюць пастаўкі ў Space Age і Space Exploration. Урокі ёсць у раздзеле «Падказкі і хітрыкі → Production Flow».
 
 **Feedback needed:** Try Production Flow in your factory and share what works, what is confusing, or what you would like improved. Feedback on Balance, chart readability, mod compatibility and performance is especially helpful. Leave a message in the [Mod Portal discussion](https://mods.factorio.com/mod/production-flow/discussion) or [GitHub Issues](https://github.com/TTLouis/factorio-production-flow/issues). For bugs, include your Factorio/mod versions, what you expected, what happened and a screenshot if possible.
 
@@ -28,6 +34,7 @@ Open **Tips and tricks → Production Flow** for animated lessons on creating a 
 - **Map** shows where the cell's machines, train stops and buffers are. See their outlines in the world and on the map, then jump to the area in remote view.
 - **Train stops** shows stock in linked chests and tanks, which trains are scheduled, approaching or stopped, and how many trains the stop can accept. Select a train to preview it or jump to it.
 - **Train History** shows when trains loaded or unloaded and how much cargo changed during recorded automatic visits. Switch between elapsed time and individual exchanges, then expand a visit to see amounts by item quality and fluid.
+- **Train rates** show the material rate and train frequency needed to keep up. Hover a rate in Train Stops or Train History to see the calculation with your current numbers.
 
 Machines upgraded or rebuilt in the same spot can rejoin their cell. In Space Exploration, cells can follow a spaceship during launch or landing when their machines move together.
 

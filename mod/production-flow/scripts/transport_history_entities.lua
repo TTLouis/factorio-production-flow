@@ -193,12 +193,12 @@ function N.render(parent,player,surface,period,state,width,height,data,endpoints
   box.total.children[1].toggled=hs.entity==nil
   box.total.count.caption=tostring(#(data.records or {}))
   if sidebar.strip.controls.search.text~=(hs.entity_search or "") then sidebar.strip.controls.search.text=hs.entity_search or "" end
-  local query=(hs.entity_search or ""):lower()
+  local query=Loc.search_lower(hs.entity_search or "")
   local shown={}
   for _,entry in ipairs(entries) do
     local e=entry.endpoint
     local translated=hs.entity_names[e.name]
-    if query=="" or translated and translated:lower():find(query,1,true) or tostring(e.unit_number):find(query,1,true) or e.name:lower():find(query,1,true)
+    if query=="" or translated and Loc.search_lower(translated):find(query,1,true) or tostring(e.unit_number):find(query,1,true) or e.name:lower():find(query,1,true)
       or e.name:lower():gsub("%-"," "):find(query,1,true) then shown[#shown+1]=entry end
   end
   local signature={tostring(extra)}

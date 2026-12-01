@@ -1,6 +1,8 @@
 local ForceScope = require("scripts.force_scope")
 -- Station visits belong to physical stops. Train schedules and reservations
 -- describe current game state and are never used to infer a fixed rail route.
+local Loader = require("scripts.cell_train_loaders")
+local Handoff = require("scripts.cell_train_handoff")
 local Rail = {}
 local RETAIN = 2048
 local DEPARTURE_DISTANCE_SQUARED = 4
@@ -52,6 +54,23 @@ function Rail.reindex(records)
   local function same_owner(unit)
     return stops[unit] and s.stops[unit] and stops[unit].cell == s.stops[unit].cell
       and stops[unit].surface == s.stops[unit].surface
+  end
+  local function earliest_visit(history)
+    local first
+    for _, row in pairs(history and history.rows or {}) do
+      local tick = row.arrival or row.tick
+      if tick and (not first or tick < first) then first = tick end
+    end
+    return first
+  end
+  for unit, entry in pairs(stops) do
+    if same_owner(unit) then
+      local previous = s.stops[unit]
+      entry.since = previous.since or earliest_visit(s.history[unit]) or game.tick
+      entry.stop.berth = entry.stop.berth or previous.stop.berth
+    else
+      entry.since = game.tick
+    end
   end
   for unit in pairs(s.history) do
     if not same_owner(unit) then s.history[unit] = nil end
@@ -215,6 +234,25 @@ function Rail.on_state(e)
         local ends = { [front.unit_number] = front.position }
         local back = train.back_stock
         if back then ends[back.unit_number] = back.position end
+        -- Keep the last actual berthing positions so the planner can inspect
+        -- today's handling equipment between visits, without polling the map.
+        local slots, loaders = {}, {}
+        for _, wagon in ipairs(train.carriages) do
+          if wagon.type == "cargo-wagon" or wagon.type == "fluid-wagon" then
+            local box = wagon.bounding_box
+            slots[wagon.unit_number] = box
+            if wagon.type == "cargo-wagon" and next(owner.stop.buffers or {}) then
+              local area = {{box.left_top.x - 8, box.left_top.y - 8}, {box.right_bottom.x + 8, box.right_bottom.y + 8}}
+              for _, loader in pairs(station.surface.find_entities_filtered {
+                type = {"loader", "loader-1x1"}, force = station.force, area = area,
+              }) do
+                if loader.loader_container == wagon then Loader.remember(loaders, loader, wagon) end
+              end
+            end
+          end
+        end
+        owner.stop.berth = {train = train, slots = slots, loaders = loaders, direction = station.direction, position = station.position}
+        if next(owner.stop.buffers or {}) then Handoff.remember_pumps(owner.stop.berth, station) end
         s.visits[id] = { train = train, stop = unit, ends = ends,
           tick = e.tick or game.tick, cargo = cargo(train) }
       end
@@ -222,6 +260,10 @@ function Rail.on_state(e)
       visit.exit, visit.exit_tick = nil, nil
     end
   elseif visit and e.old_state == defines.train_state.wait_station then
+    local owner = s.stops[visit.stop]
+    local stop = owner and Rail.live_stop(owner.stop, owner.surface)
+    local berth = stop and owner.stop.berth
+    if berth and berth.train == train and next(owner.stop.buffers or {}) then Handoff.remember_pumps(berth, stop) end
     visit.exit, visit.exit_tick = cargo(train), e.tick or game.tick
   end
 end
@@ -245,6 +287,10 @@ function Rail.on_tick(tick)
     local origin = front and (visit.ends and visit.ends[front.unit_number] or visit.front == front.unit_number and visit.position)
     if not origin or front.force ~= ForceScope.force() or not station or front.surface ~= station.surface or train.manual_mode then
       s.visits[id] = nil
+    elseif train.station == station and train.state == defines.train_state.wait_station
+      and (tick / 10 - id) % 6 == 0 then
+      local berth = owner.stop.berth
+      if berth and berth.train == train and next(owner.stop.buffers or {}) then Handoff.remember_pumps(berth, station) end
     elseif visit.exit and train.station ~= station and train.speed ~= 0 then
       local x, y = front.position.x - origin.x, front.position.y - origin.y
       if x * x + y * y >= DEPARTURE_DISTANCE_SQUARED then
@@ -255,14 +301,17 @@ function Rail.on_tick(tick)
   end
 end
 
-function Rail.read_history(stops, from_tick)
+-- The full catalog can use every stop's visits even when cadence is filtered.
+function Rail.read_history(stops, from_tick, truncation_stop)
   local force_data = ForceScope.data()
   local s, rows, truncated = force_data.cell_rail, {}, false
   if not s then return rows, truncated end
   for unit in pairs(stops) do
     local history = s.history[unit]
     if history then
-      if history.lost_tick and history.lost_tick >= from_tick then truncated = true end
+      if (not truncation_stop or unit == truncation_stop) and history.lost_tick and history.lost_tick >= from_tick then
+        truncated = true
+      end
       for _, row in pairs(history.rows) do if row.tick >= from_tick then rows[#rows + 1] = row end end
     end
   end

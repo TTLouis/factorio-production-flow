@@ -155,7 +155,7 @@ local function fit(player, f, group_count, material_rows)
 end
 
 local function matches_query(query, display, name)
-  return query == "" or display:lower():find(query, 1, true)
+  return query == "" or Loc.search_lower(display):find(query, 1, true)
     or name:lower():gsub("%-", " "):find(query, 1, true)
 end
 
@@ -205,7 +205,7 @@ local function filter_entries(catalog, picker_state, query)
   for _, entry in ipairs(catalog.entries) do
     local display = names[entry.key]
     if query == "" or entry.name_search:find(query, 1, true)
-      or (display and display:lower():find(query, 1, true)) then
+      or (display and Loc.search_lower(display):find(query, 1, true)) then
       matched_groups[entry.group] = true
       entries[#entries + 1] = entry
     end
@@ -293,7 +293,7 @@ local function populate(player)
   local frame = player.gui.screen[NAME]
   if not frame then return end
   local picker_state = state(player)
-  local query = frame.ssk_title.ssk_query.text:lower()
+  local query = Loc.search_lower(frame.ssk_title.ssk_query.text)
   local chosen_group = query == "" and frame.tags.group or ""
   local catalog = open_catalogs[player.index]
   if not catalog then

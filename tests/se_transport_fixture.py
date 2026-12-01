@@ -63,8 +63,8 @@ def installed_mods(directory):
 
 def prepare(args):
     engine = subprocess.check_output([str(args.exe), '--version'], text=True)
-    if not re.search(r'^Version: 2\.1\.24\b', engine, re.M):
-        raise ValueError('This exploratory fixture is pinned to the inspected Factorio 2.1.24 API')
+    if not re.search(r'^Version: 2\.1\.(24|25)\b', engine, re.M):
+        raise ValueError('This exploratory fixture requires Factorio 2.1.24 or 2.1.25')
     available = installed_mods(args.mods)
     if available['space-exploration']['info']['version'] != '0.7.64':
         raise ValueError('This exploratory fixture requires inspected SE 0.7.64')
@@ -86,7 +86,7 @@ def prepare(args):
     mods = stage / 'mods'
     mods.mkdir(parents=True)
     protected = [PROFILE / 'mods/mod-list.json', PROFILE / 'mods/mod-settings.dat', PROFILE / 'config/config.ini']
-    manifest = {'engine': engine, 'pass': False, 'protected_sha256': {str(p): digest(p) for p in protected if p.is_file()},
+    manifest = {'engine': engine, 'language': args.language, 'pass': False, 'protected_sha256': {str(p): digest(p) for p in protected if p.is_file()},
                 'mods': {}, 'fixture_only_se_instrumentation': True}
     for name in sorted(selected):
         mod = available[name]
@@ -114,6 +114,11 @@ def prepare(args):
         for relative in sorted(manifest['production_source_sha256']):
             archive.write(production/relative,package+'/'+relative)
     manifest['candidate_sha256']=digest(stage/(package+'.zip'))
+    if args.capture:
+        from localization_check import install_native_support
+        support = stage / 'native-locale-support'
+        (support / 'scripts').mkdir(parents=True)
+        install_native_support(support, args.language, mod=production)
     shutil.copyfile(ROOT/'tests/development/se_logistics_verification.lua',production/'scripts/se_logistics_verification.lua')
     inject_verification_hook(production)
     fixture = mods / 'production-flow-se-fixture'
@@ -350,7 +355,7 @@ def validate_staged_production(stage, manifest, clean_files):
                 assert destination.is_relative_to(scratch.resolve()), 'Unsafe candidate member: ' + relative
                 destination.parent.mkdir(parents=True, exist_ok=True)
                 destination.write_bytes(data)
-            install_native_support(scratch, 'en', mod=scratch)
+            install_native_support(scratch, manifest.get('language','en'), mod=scratch)
             for path in (scratch / 'scripts').glob('test_locale*.lua'):
                 relative = path.relative_to(scratch).as_posix()
                 assert relative not in clean_files, 'Native helper present in clean candidate: ' + relative
@@ -480,6 +485,8 @@ def main():
     parser.add_argument('--mods', type=Path, default=PROFILE / 'mods')
     parser.add_argument('--timeout', type=int, default=240)
     parser.add_argument('--gui-timeout', type=int, default=900, help='Graphical capture timeout in seconds')
+    languages = sorted(path.name for path in (ROOT/'mod/production-flow/locale').iterdir() if path.is_dir())
+    parser.add_argument('--language', choices=languages, default='en', help='Client language for native GUI captures')
     parser.add_argument('--record-physical-checkpoint', action='store_true', help='Opt in to a separately verified physical checkpoint before GUI capture')
     parser.add_argument('--promote-physical-stage', type=Path, help='Validate an interrupted GUI stage and record only its physical checkpoint; invokes no engine')
     parser.add_argument('--capture',action='store_true',help='Capture native Logistics UI after the functional run')
@@ -534,9 +541,8 @@ def main():
             manifest['factory_validation'] = validate_measurements(stage)
             manifest['measurement_exports_sha256'] = {name: digest(stage / 'script-output' / name) for name in MEASUREMENT_FILES}
         if args.capture:
-            from localization_check import install_native_support
             production=stage/'mods/production-flow'
-            install_native_support(production,'en')
+            shutil.copytree(stage/'native-locale-support/scripts',production/'scripts',dirs_exist_ok=True)
             shutil.copyfile(ROOT/'tests/development/se_logistics_capture.lua',production/'scripts/se_logistics_capture.lua')
             shutil.copyfile(ROOT/'tests/development/se_dense_presentation_fixture.lua',production/'scripts/se_dense_presentation_fixture.lua')
             manifest['gui_hook_sha256']={name:digest(production/'scripts'/name) for name in
@@ -546,7 +552,7 @@ def main():
             control=wire_native_locale((production/'control.lua').read_text(encoding='utf-8'))
             capture_config=',{focused=true}' if args.focused_capture else ''
             (production/'control.lua').write_text(control+'\nrequire("scripts.se_logistics_capture").register(UI'+capture_config+')\n',encoding='utf-8')
-            with (stage/'config.ini').open('a',encoding='utf-8') as output:output.write('[general]\nlocale=en\n')
+            with (stage/'config.ini').open('a',encoding='utf-8') as output:output.write(f'[general]\nlocale={args.language}\n')
             run(stage,args,'gui',['--load-game',stage/'saves/_autosave-se-fixture-complete.zip',
                 '--disable-audio','--disable-migration-window','--force-graphics-preset','low','--window-size','1920x1080'], 'SE LOGISTICS GUI PASS')
             manifest['captures_sha256']={p.name:digest(p) for p in (stage/'script-output/se-logistics').glob('*.png')}

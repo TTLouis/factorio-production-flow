@@ -87,15 +87,14 @@ local function cargo_cell(parent,items,width,material,quality)
   cell.tooltip=tip
   Manifest.preview(cell,items,width)
 end
--- A delivery cannon shot that no delivery chest caught: spilled at the target,
--- or landed where no chest stood. Warned on the main row, not in its detail.
-local function no_catcher(record)
+-- Warn on the main row when a cannon shot lands without a confirmed receipt.
+local function unconfirmed_cannon_receipt(record)
   return record.method=="cannon" and record.received==nil and (record.status=="spilled" or record.status=="arrived")
 end
 local function catcher_warning(parent,width,outcome)
   local cell=row(parent,"no_catcher")
   cell.style.width,cell.style.vertical_align=width,"center"
-  cell.tooltip=outcome and Loc.join(Loc("se-ui-no-catcher"),"\n",outcome) or Loc("se-ui-no-catcher")
+  cell.tooltip=outcome
   local icon=cell.add{type="sprite",sprite="utility/warning_icon",resize_to_sprite=false,ignored_by_interaction=true}
   icon.style.width,icon.style.height=16,16
   return cell
@@ -587,7 +586,7 @@ function P.history(parent,player,surface,period,state,width,height,data,context)
     route.style.single_line=true
     route.tooltip=receipt_tip(record)
     cargo_cell(r,record.sent,amount_width,hs.material,hs.quality)
-    if no_catcher(record) then catcher_warning(r,amount_width,P.outcome(record))
+    if unconfirmed_cannon_receipt(record) then catcher_warning(r,amount_width,P.outcome(record))
     else cargo_cell(r,record.received,amount_width,hs.material,hs.quality) end
     jump(r,player,record.sender,index,"sender",key,endpoint_width)
     jump(r,player,record.receiver,index,"receiver",key,endpoint_width)

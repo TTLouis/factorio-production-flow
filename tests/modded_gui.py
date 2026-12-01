@@ -99,14 +99,14 @@ end
     (stage/'config.ini').write_text(
         f'[path]\nread-data={args.exe.parents[2].as_posix()}/data\nwrite-data={stage.as_posix()}\n'
         '[graphics]\nfull-screen=false\n[other]\nautosave-interval=0\nhide-achievement-popups=true\n'
-        f'[interface]\nui-scale-mode=manual-pixels\ncustom-ui-scale={args.scale}\n[general]\nlocale=en\n'
+        f'[interface]\nui-scale-mode=manual-pixels\ncustom-ui-scale={args.scale}\n[general]\nlocale={args.language}\n'
         '[sound]\nmaster-volume=0\nmaster-muted=true\n')
     protected=[args.save,PROFILE/'mods/mod-list.json',PROFILE/'mods/mod-settings.dat',PROFILE/'config/config.ini',PROFILE/'player-data.json']
     protected.extend(p for p in source.rglob('*') if p.is_file())
     manifest={'source_save':str(args.save),'source_save_sha256':digest(args.save),'input_sha256':digest(stage/'input.zip'),
         'engine':subprocess.check_output([str(args.exe),'--version'],text=True),'selected_mods':selected,
         'candidate_sha256':digest(package),'source_sha256':hashes,'configured_scale':args.scale,
-        'resolution':[args.width,args.height],'warm_seconds':args.warm_seconds,
+        'resolution':[args.width,args.height],'warm_seconds':args.warm_seconds,'language':args.language,
         'protected_sha256':{str(p):digest(p) for p in protected if p.is_file()},
         'test_sha256':{n:digest(TESTS/n) for n,_ in hooks}}
     (stage/'manifest.json').write_text(json.dumps(manifest,indent=2))
@@ -209,6 +209,8 @@ def main():
     parser.add_argument('--mods',type=Path,required=True)
     parser.add_argument('--exe',type=Path,default=Path('D:/SteamLibrary/steamapps/common/Factorio/bin/x64/Factorio.exe'))
     parser.add_argument('--scale',type=float,default=1.25)
+    languages=sorted(path.name for path in (ROOT/'mod/production-flow/locale').iterdir() if path.is_dir())
+    parser.add_argument('--language',choices=languages,default='en',help='Client language for native screenshots')
     parser.add_argument('--width',type=int,default=2560)
     parser.add_argument('--height',type=int,default=1440)
     parser.add_argument('--warm-seconds',type=int,default=600)

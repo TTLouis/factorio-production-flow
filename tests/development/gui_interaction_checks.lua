@@ -124,8 +124,9 @@ end
 
 function T.assert_show_hidden_position(panel)
   local rows=panel.ssk_bar.ssk_toolbar_strip.ssk_toolbar_rows
-  assert(#rows.children==1,"Show hidden added a toolbar row")
-  local controls=rows.ssk_toolbar_main.ssk_toolbar_actions.children
+  local compact=rows.ssk_toolbar_compact
+  assert(#rows.children==(compact and 2 or 1),"Show hidden added a toolbar row")
+  local controls=(compact or rows.ssk_toolbar_main).ssk_toolbar_actions.children
   for index, control in ipairs(controls) do
     if control.tags.ssk_sk=="unhide_all" then
       assert(controls[index+1] and controls[index+1].tags.ssk_sk=="zoom_out",

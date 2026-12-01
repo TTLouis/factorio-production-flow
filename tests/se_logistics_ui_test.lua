@@ -537,7 +537,10 @@ do
   local saved_exports,saved_imports=page_data.groups.exports,page_data.groups.imports
   page_data.groups.exports,page_data.groups.imports={mixed},{back}
   local items_state={view="flow",group="items"}
+  local original_qualities=prototypes.quality
+  prototypes.quality={rare={localised_name="Localized rare"}}
   SEView.render(render_fixture,player,empty_a,600,items_state,900,600)
+  prototypes.quality=original_qualities
   local export_card=assert(find(render_fixture,function(e) return e.name=="se_route_card" and e.rows.item_8 end))
   local rows=export_card.rows
   assert(rows.item_1.children[1].sprite=="item/iron-plate" and rows.item_1.children[4].caption=="100"
@@ -549,6 +552,7 @@ do
     "The Other row counts the remaining items and keeps unknown receipts unknown")
   assert(tagged(render_fixture,"history",function(t) return t.material=="iron-plate" and t.quality=="rare" end),
     "Each quality must keep its own item row")
+  assert(LOC(rows.item_4.tooltip):find("Localized rare",1,true), "Route tooltip must show the localized quality name")
   -- Imports rank on their own: wood is outside the exports' top eight but in the imports'.
   local import_card=assert(find(render_fixture,function(e) return e.name=="se_route_card" and e.rows.item_2 and not e.rows.item_3 end))
   assert(import_card.rows.item_1.children[1].sprite=="item/iron-plate" and import_card.rows.item_2.children[1].sprite=="item/wood"
@@ -672,12 +676,12 @@ local whole=TREQ("scripts.transfer_manifest_ui").receipt_rows(item(100),item(100
 assert(#whole==1 and whole[1].lost==0 and whole[1].received==100,"A whole cannon receipt must report zero loss")
 received_fixture.received=saved_received
 received_fixture.sent=item(900)
--- A cannon shot that no delivery chest caught warns on its main row, not in the detail.
+-- A cannon shot with no confirmed receipt warns on its main row.
 local catcher_data={}
 for k,v in pairs(history_data) do catcher_data[k]=v end
 catcher_data.records={
   {key="fixture:spill",method="cannon",direction="exports",status="spilled",tick=game.tick-300,landed_tick=game.tick-200,sent=item(100)},
-  {key="fixture:no-chest",method="cannon",direction="exports",status="arrived",tick=game.tick-250,landed_tick=game.tick-150,sent=item(100)},
+  {key="fixture:unconfirmed",method="cannon",direction="exports",status="arrived",tick=game.tick-250,landed_tick=game.tick-150},
   {key="fixture:caught",method="cannon",direction="exports",status="received",tick=game.tick-220,arrival_tick=game.tick-100,sent=item(100),received=item(100)}}
 local catcher_state={history={material="iron-plate"}}
 Panels.history(truth_fixture,player,origin,10,catcher_state,900,500,catcher_data)
@@ -689,13 +693,13 @@ for i=1,3 do
   local warning=main.no_catcher
   if record.received==nil then
     warned=warned+1
-    assert(warning and warning.children[1].sprite=="utility/warning_icon"
-      and LOC(warning.tooltip):find("No delivery chest caught this shot.",1,true),"Uncaught cannon shot lost its main-row warning")
+    assert(warning and warning.children[1].sprite=="utility/warning_icon","Unconfirmed cannon shot lost its main-row warning")
+    assert(LOC(warning.tooltip)==LOC(Panels.outcome(record)),"The tooltip must explain the recorded outcome")
   else
     assert(not warning,"A caught cannon shot must not warn")
   end
 end
-assert(warned==2,"Both uncaught shots must warn")
+assert(warned==2,"Both unconfirmed shots must warn")
 -- An independently identified exchange can contain both local directions.
 history_data.records[1].exchange_id=42;history_data.records[1].from={id=1};history_data.records[1].to={id=2}
 history_data.records[2].exchange_id=42;history_data.records[2].from={id=2};history_data.records[2].to={id=1}
@@ -820,9 +824,10 @@ assert(outcome(shipment{received={{name="iron-plate",count=1750}},arrival_tick=1
 assert(outcome(shipment{status="padless",landed_tick=1200})=="Landed off a landing pad. Received unknown.")
 assert(outcome(shipment{status="unconfirmed",landed_tick=1200})
   =="Landed at 00:00:20 without a landing pad confirmation. Received unknown.")
-assert(outcome(shipment{status="unconfirmed"})=="In flight. Received is measured on landing.")
+assert(outcome(shipment{status="unconfirmed"})=="In flight. The amount received is still unknown.")
 assert(outcome(shipment{method="cannon",status="spilled",landed_tick=720})=="Landed at 00:00:12 and spilled. Received unknown.")
-assert(outcome(shipment{method="cannon",status="arrived",landed_tick=720}):find("no delivery chest",1,true))
+assert(outcome(shipment{method="cannon",status="arrived",landed_tick=720})
+  =="Landed at 00:00:12. The amount received is unconfirmed.")
 assert(outcome(shipment{method="cannon",status="lost",landed_tick=720}):find("no longer exists",1,true))
 assert(Panels.outcome(shipment{method="cannon",direction="unpaired"})==nil and Panels.outcome(shipment{method="cargo-pod"})==nil,
   "Outcome invented for unpaired or Space Age records")

@@ -4,6 +4,7 @@ local Loc=require("scripts.locale")
 local Data=require("scripts.se_transfer_data")
 local Cannons=require("scripts.se_cannons")
 local Panels=require("scripts.se_transfer_panels")
+local Manifest=require("scripts.transfer_manifest_ui")
 local Canvas=require("scripts.canvas")
 local Surfaces=require("scripts.surfaces")
 local Tooltip=require("scripts.tooltip")
@@ -79,7 +80,7 @@ local function material_name(name) return name and ((prototypes.item[name] or {}
 local function method_name(method) return method=="cannon" and Loc("se-ui-cannons") or Loc("se-cargo-rockets") end
 local function remote_name(group)
   local e=group.remote or group.endpoint or {}
-  return e.surface and e.surface.valid and Surfaces.label(e.surface) or e.name or "?"
+  return e.surface and e.surface.valid and Surfaces.localised(e.surface) or e.name or "?"
 end
 local function route_tags(group,method,state,direction)
   return {se_logistics="history",route=group.id,method=method and method.method or nil,direction=direction}
@@ -89,7 +90,7 @@ local function route_tip(group,method,state)
   local parts={remote_name(group),"\n",method_name(method.method)," · ",material_name(nil),"\n",
     Loc("se-ui-sent-received",number(sum(method.sent)),number(sum(method.received))),"\n",Loc("se-ui-open-history")}
   for _,item in ipairs(method.sent or method.sent_observed or {}) do
-    parts[#parts+1]=Loc.join("\n[item=",item.name,"] ",material_name(item.name)," · ",item.quality,"  ",number(item.count))
+    parts[#parts+1]=Loc.join("\n",Manifest.item_name(item),"  ",number(item.count))
   end
   return Tooltip.lines(parts)
 end
@@ -126,7 +127,7 @@ local function items_tip(group,title,items)
   local parts={remote_name(group),"\n",title,"\n",Loc("se-ui-sent-received",number(sent),number(received)),"\n",Loc("se-ui-open-history")}
   if #items>1 then
     for _,item in ipairs(items) do
-      parts[#parts+1]=Loc.join("\n[item=",item.name,"] ",material_name(item.name)," · ",item.quality,"  ",number(item.ribbon))
+      parts[#parts+1]=Loc.join("\n",Manifest.item_name(item),"  ",number(item.ribbon))
     end
   end
   return Tooltip.lines(parts),sent,received
@@ -187,7 +188,7 @@ local function route_rows(group,side,grouping,slots)
   for _,item in ipairs(items) do
     local slot=slots[item.name.."/"..item.quality]
     if slot then
-      local tip=items_tip(group,Loc.join(material_name(item.name)," · ",item.quality),{item})
+      local tip=items_tip(group,Manifest.item_name(item),{item})
       rows[#rows+1]={name="item_"..(#rows+1),item=item.name,quality=item.quality,caption=material_name(item.name),
         sent=item.sent,received=item.received,ribbon=item.ribbon,tip=tip,slot=slot,
         tags={se_logistics="history",route=group.id,direction=side,material=item.name,quality=item.quality}}
@@ -514,7 +515,7 @@ local function flow(parent,player,surface,state,width,height,data)
     local f=holder.add{type="frame",name="se_center",style="inside_shallow_frame",direction="vertical"}
     f.style.width,f.style.height,f.style.padding=center_w,center_h,12
     local inner=center_w-24
-    plain(label(f,Surfaces.label(surface),"heading_2_label",inner))
+    plain(label(f,Surfaces.localised(surface),"heading_2_label",inner))
     -- No stored-items count or subtitles: the resources take its place.
     if zone_rows then zone_card(f,inner,zone_rows,zone_resources) end
   end

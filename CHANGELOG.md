@@ -6,6 +6,25 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.4.18 — 2026-12-01
+
+### Features
+
+- Use Production Flow in Russian, Ukrainian or Belarusian. The interface follows your Factorio language setting.
+- Compare required and observed train intervals in Cells → Train History. See the load per train and estimated transfer time, and account for materials moved by other means.
+
+### Gui
+
+- Select a buffer material in Train Stops to see its station rates. Switch between import and export for materials that move both ways. Hover values in Train Stops and Train History to see their calculations.
+- The Cells list shows each cell's display icon. Compact Full Sankey windows give filters and chart status more room, and History rates have room for their units.
+
+### Bugfixes
+
+- Show observed item and fluid rates per minute on station cards when the cell has measurements.
+- Estimate wagon-to-buffer transfers through stack inserters and stacked belt lanes in both directions.
+- Search translated material and transport entity names regardless of capitalisation, including in Cyrillic.
+- Keep suggested cell names, surface labels and cargo quality names consistent. Clarify cargo estimates and unconfirmed receipts, and correct Simplified and Traditional Chinese terminology.
+
 ## 0.4.17 — 2026-11-29
 
 ### Features

@@ -96,7 +96,7 @@ Model.build = function() return model end
 local full = player.gui.screen.add { type = "frame", direction = "vertical" }
 local full_state = { view = "detail", split_raw = false }
 settings.global[option].value = false
-SK.fill(player, full, full_state, 1100, 600, true)
+SK.fill(player, full, full_state, 1300, 600, true)
 local function full_notice()
   local rows = full.ssk_bar.ssk_toolbar_strip.ssk_toolbar_rows
   local row = rows.ssk_toolbar_main
@@ -113,13 +113,13 @@ assert(full_state.oversized and full_status.visible
   and full_status.caption[1] == "production-flow.sankey-size-limited")
 assert(full_status.tooltip[2] <= 150 and full_status.tooltip[3] <= 300)
 settings.global[option].value = true
-SK.fill(player, full, full_state, 1100, 600, false)
+SK.fill(player, full, full_state, 1300, 600, false)
 full_status = full_notice()
 assert(full_status.caption[1] == "production-flow.sankey-size-unlimited"
   and full_status.tooltip[2] == 157 and full_status.tooltip[3] == 310,
   "Full Sankey must respect the same manual override as Cells Flow")
 Model.build = build_model
-SK.fill(player, full, full_state, 1100, 600, false)
+SK.fill(player, full, full_state, 1300, 600, false)
 assert(not full_notice().visible, "The toolbar must clear the notice when the graph returns under budget")
 full.destroy()
 settings.global[option] = original_setting
