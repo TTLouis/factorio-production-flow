@@ -47,12 +47,12 @@ for _, managed in ipairs({false, true}) do
   local full = chart("sankey")
   local pane = SK.scroll_pane(full)
   assert(details(full).tags.key == focus_key)
-  local width = pane.style.width
+  local width = us.chart_layout_width
   if managed then assert(SK.pan_to(player, full, us, 1e6, 1e6)) end
   local before = us.chart_viewport
   click(fold_button(full, true))
   assert(not details(full) and not full.ssk_body.ssk_sidebar)
-  assert(SK.scroll_pane(full) == pane and pane.style.width == width + 336)
+  assert(SK.scroll_pane(full) == pane and us.chart_layout_width == width + 328)
   assert(us.sel == focus_key and us.pinned == focus_key and us.chart_zoom == 2.5)
   if managed then
     local v = us.chart_viewport
@@ -136,7 +136,7 @@ for _, managed in ipairs({false, true}) do
   click(fold_button(full, false))
   local drawer = assert(details(full))
   assert(not full.ssk_body.ssk_sidebar and drawer.style.top_margin < 0 and drawer.tags.key == other_key)
-  assert(SK.scroll_pane(full).style.width == 620 - (managed and 12 or 0))
+  assert(SK.scroll_pane(full).style.width == (managed and us.chart_viewport.w or 620))
   click(fold_button(full, true))
   assert(not details(full) and us.sel == other_key)
 
@@ -155,6 +155,83 @@ for _, managed in ipairs({false, true}) do
   SK.fill(player, balance, inspector, 900, 360, true)
   assert(balance.ssk_sp and not balance.ssk_body and not find(balance, "sidebar_toggle"))
   balance.destroy()
+end
+
+-- Force each overflow combination without depending on fixture recipe counts.
+do
+  local View = TREQ("scripts.view")
+  local original_build = View.build
+  local panel = player.gui.screen.add{type="flow"}
+  local L = {nodes={}, cols={}, seconds=60}
+  local build_width
+  View.build = function(_, _, width)
+    build_width = width
+    return L
+  end
+  for _, managed in ipairs({false, true}) do
+    player.mod_settings[setting] = {value=managed}
+    for _, view in ipairs({"detail", "focus"}) do
+      for _, mode in ipairs({"expanded", "folded", "drawer"}) do
+        local W, H = mode == "drawer" and 620 or 1400, 400
+        local input_h = H + (view == "detail" and mode == "drawer" and 28 or 0)
+        local chart_w = mode == "expanded" and W - 328 or W
+        local us = {view=view, focus=view == "focus" and focus_key or nil, sel=focus_key,
+          sidebar_folded=mode == "folded"}
+        local seen_width
+        for _, case in ipairs({
+          {0, 0, false, false}, {1, -12, true, false}, {-12, 1, false, true},
+          {1, 0, true, true}, {0, 1, true, true}, {-1, -1, false, false},
+        }) do
+          local x, y = case[3], case[4]
+          local inner_w, inner_h = chart_w - (y and 12 or 0), H - (x and 12 or 0)
+          L.content_w, L.content_h = chart_w + case[1], H + case[2]
+          SK.fill(player, panel, us, W, input_h, seen_width == nil)
+          seen_width = seen_width or build_width
+          assert(build_width == seen_width, "Overflow must not change the layout width")
+          local pane = SK.scroll_pane(panel)
+          assert(panel.ssk_body.style.horizontal_spacing == 0, "Chart and sidebar must meet")
+          assert(pane.style.width == (managed and inner_w or chart_w))
+          assert(pane.style.height == (managed and inner_h or H))
+          assert(pane.ssk_canvas.style.width == math.max(inner_w, L.content_w))
+          assert(pane.ssk_canvas.style.height == math.max(inner_h, L.content_h))
+          if managed then
+            local track = panel.ssk_body.ssk_viewport
+            local v = us.chart_viewport
+            assert(track.ssk_scroll_x.visible == x and track.ssk_viewport_row.ssk_scroll_y.visible == y)
+            assert(track.ssk_scroll_x.children[7].visible == (x and y))
+            assert(track.ssk_scroll_x.style.width == inner_w + (x and y and 12 or 0))
+            assert(v.w == inner_w and v.h == inner_h)
+            assert(v.max_x == math.max(0, L.content_w - inner_w) and v.max_y == math.max(0, L.content_h - inner_h))
+          else
+            assert(pane.horizontal_scroll_policy == (x and "always" or "never"))
+            assert(pane.vertical_scroll_policy == (y and "always" or "never"))
+          end
+          if mode == "drawer" then
+            local drawer = assert(details(panel))
+            assert(drawer.style.left_margin + drawer.style.width == inner_w)
+            assert(drawer.style.height == inner_h - 8)
+          elseif mode == "expanded" then
+            assert(panel.ssk_body.ssk_sidebar.style.vertical_spacing == 8)
+          end
+        end
+        if view == "focus" then
+          L.budget = {nodes=1, links=1}
+          L.content_w, L.content_h = 10, H - 24
+          SK.fill(player, panel, us, W, H, false)
+          assert(panel.ssk_size_notice.visible and SK.scroll_pane(panel).style.height == H - 24)
+          assert(SK.scroll_pane(panel).ssk_canvas.style.width == chart_w)
+          L.budget = nil
+          us.focus, us.sel = nil, nil
+          SK.fill(player, panel, us, W, H, false)
+          local pane = SK.scroll_pane(panel)
+          assert(pane.ssk_canvas.style.width == W and pane.ssk_canvas.style.height == H)
+          assert(not us.chart_viewport and pane.vertical_scroll_policy == "never")
+        end
+      end
+    end
+  end
+  View.build = original_build
+  panel.destroy()
 end
 
 UI.close(player)

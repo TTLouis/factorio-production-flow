@@ -987,6 +987,126 @@ end
 ---------------------------------------------------------------------------
 -- public: build everything needed to draw
 ---------------------------------------------------------------------------
+function V.node_label_width(L, n)
+  return math.min(260, (L.label_w and L.label_w[n.ci]) or 260)
+end
+
+function V.route_returns(L)
+  if not L.label_above then return end
+  local next_header, headers = {}, {}
+  for ci, col in ipairs(L.cols) do
+    local ordered = {}
+    for _, n in ipairs(col) do ordered[#ordered + 1] = n end
+    table.sort(ordered, function(a, b)
+      if a.top ~= b.top then return a.top < b.top end
+      return a.key < b.key
+    end)
+    for i = 1, #ordered - 1 do next_header[ordered[i]] = ordered[i + 1].top end
+    local last = ordered[#ordered]
+    if last then headers[ci] = {left=last.x, right=last.x + V.node_label_width(L, last), bottom=last.y} end
+  end
+
+  local gutters = {}
+  local function reserve(ci, x)
+    if not headers[ci] then return end
+    local gutter = gutters[ci]
+    if not gutter then
+      gutter = {blocked={}, slots={}, next_x=math.ceil(headers[ci].right + 3)}
+      gutters[ci] = gutter
+    end
+    -- Keep four pixels between leg starts, including fractional approach positions.
+    for px = math.floor(x - 4) + 1, math.ceil(x + 4) - 1 do gutter.blocked[px] = true end
+  end
+
+  local sources = {}
+  for i, route in ipairs(L.returns) do
+    route.offset = 10 + 4 * ((i - 1) % 5)
+    route.source_legs = {}
+    for j, n in ipairs(route.sources) do
+      local group = sources[n]
+      if not group then
+        group = {used={}, next_offset=30}
+        sources[n] = group
+      end
+      local offset = route.offset
+      if group.used[offset] then
+        offset = group.next_offset
+        group.next_offset = offset + 4
+      end
+      group.used[offset] = true
+      local from = n.x + V.NODE_W + offset
+      group[#group + 1] = {route=route, index=j, from=from}
+      if offset ~= route.offset then route.source_legs[j] = {from=from} end
+      -- Even a straight fallback occupies its approach for the entire drop.
+      reserve(n.ci, from)
+    end
+    for _, target in ipairs(route.targets) do reserve(target.node.ci - 1, target.node.x - route.offset) end
+  end
+
+  local function take_slot(gutter, limit)
+    local candidate = gutter.next_x
+    while candidate <= limit and gutter.blocked[candidate] do candidate = candidate + 1 end
+    gutter.next_x = candidate
+    if candidate <= limit then
+      gutter.next_x = candidate + 4
+      return candidate
+    end
+  end
+
+  local function route_source(n, group)
+    local header, gutter = headers[n.ci], gutters[n.ci]
+    local bottom = n.y + n.h
+    local last_y = math.min(next_header[n] or L.return_y, L.return_y) - 4
+    if not gutter or bottom + 3 > last_y or bottom + 3 >= header.bottom then return end
+
+    table.sort(group, function(a, b) return a.from < b.from end)
+    local limit = (L.col_x[n.ci + 1] or L.content_w) - 4
+    local last = #group
+    -- An approach already clear of the headers stays straight. Stay inside it.
+    while last > 0 and group[last].from >= header.right + 3 do
+      limit = math.min(limit, group[last].from - 4)
+      last = last - 1
+    end
+    local slots = {}
+    for _ = 1, math.min(last, 1 + math.floor((last_y - bottom - 3) / 4)) do
+      local x = take_slot(gutter, limit)
+      if not x then break end
+      slots[#slots + 1] = x
+    end
+    local first_y = bottom + 6
+    if first_y + 4 * (#slots - 1) > last_y then first_y = bottom + 3 end
+    -- Shift the outermost approaches. A straight inner leg then stays to the
+    -- left of every jog, and each shifted inner leg turns below its neighbors.
+    for i, x in ipairs(slots) do
+      local leg = group[last - #slots + i]
+      leg.route.source_legs[leg.index] = {from=leg.from, x=x, y=first_y + 4 * (#slots - i)}
+      gutter.slots[leg.route] = gutter.slots[leg.route] or x
+    end
+  end
+
+  for _, route in ipairs(L.returns) do
+    for _, n in ipairs(route.sources) do
+      if sources[n] then
+        route_source(n, sources[n])
+        sources[n] = nil
+      end
+    end
+    for _, target in ipairs(route.targets) do
+      local n = target.node
+      local header, gutter = headers[n.ci - 1], gutters[n.ci - 1]
+      local y = target.target_y or (n.y + n.h / 2)
+      local x = n.x - route.offset
+      target.route_x = nil
+      if gutter and y < header.bottom and x + 2 > header.left and x < header.right + 3 then
+        local slot = gutter.slots[route] or take_slot(gutter, n.x - 4)
+        if slot and slot <= n.x - 4 then
+          target.route_x, gutter.slots[route] = slot, slot
+        end
+      end
+    end
+  end
+end
+
 function V.build(player, us, W, viewH, source, automatic)
   local pi = player.index
   local sidx = us.sidx or player.surface.index -- surfaces are never combined
@@ -1447,6 +1567,7 @@ function V.build(player, us, W, viewH, source, automatic)
   else V.layout(L, us, W, viewH) end
   if return_room > 0 then
     L.return_y = L.content_h
+    if not source then V.route_returns(L) end
     L.content_h = L.content_h + return_room
   end
   local snap = { signature = signature, scale = L.scale, fit = L.fit, content_h = L.content_h, tops = {}, col_x = L.col_x, lanes = {}, subs = {} }
@@ -1964,22 +2085,20 @@ end
 -- Contrast colouring (graph colouring): nodes next to each other in a column, and ribbons
 -- that enter the same node, never share a colour. Previous colours are kept when possible
 -- so nothing flickers between refreshes.
-function V.assign_colors(L, us)
-  if us.color_mode ~= "contrast" then
-    for _, n in pairs(L.nodes) do n.color = palette.material(n.key) end
-    return
-  end
+local function contrast_colors(L, us)
   us.colors = us.colors or {}
   local K = palette.NCAT
   local nbr = {}
   local function add(a, b)
-    if a == b then return end
+    if a == b or a.kind == "mining" or b.kind == "mining" then return end
     nbr[a] = nbr[a] or {}; nbr[b] = nbr[b] or {}
     nbr[a][b] = true; nbr[b][a] = true
   end
   for _, col in ipairs(L.cols) do
     local list = {}
-    for _, n in ipairs(col) do list[#list + 1] = n end
+    for _, n in ipairs(col) do
+      if n.kind ~= "mining" then list[#list + 1] = n end
+    end
     table.sort(list, function(a, b) return a.y < b.y end)
     for i = 1, #list - 1 do add(list[i], list[i + 1]) end
     for _, n in ipairs(col) do
@@ -1992,10 +2111,14 @@ function V.assign_colors(L, us)
   for _, p in ipairs(L.extra_pairs or {}) do add(p[1], p[2]) end
   local order, deg = {}, {}
   for _, n in pairs(L.nodes) do
-    local d = 0
-    for _ in pairs(nbr[n] or {}) do d = d + 1 end
-    deg[n] = d
-    order[#order + 1] = n
+    if n.kind == "mining" then
+      us.colors[n.key] = nil
+    else
+      local d = 0
+      for _ in pairs(nbr[n] or {}) do d = d + 1 end
+      deg[n] = d
+      order[#order + 1] = n
+    end
   end
   table.sort(order, function(a, b)
     if deg[a] ~= deg[b] then return deg[a] > deg[b] end
@@ -2018,6 +2141,33 @@ function V.assign_colors(L, us)
     end
     n.color = c
     us.colors[base] = c
+  end
+end
+
+function V.assign_colors(L, us)
+  if us.color_mode == "contrast" then
+    contrast_colors(L, us)
+  else
+    for _, n in pairs(L.nodes) do
+      if n.kind ~= "mining" then n.color = palette.material(n.key) end
+    end
+  end
+  for _, n in pairs(L.nodes) do
+    if n.kind == "mining" then
+      -- The link holds the displayed node, including its copy and quality.
+      -- Prefer the designated material if the bar ever has multiple outputs.
+      local target
+      for _, l in ipairs(n.outs) do
+        if l.mining then
+          if l.b.key == n.mining_target then
+            target = l.b
+            break
+          end
+          if not target or l.b.key < target.key then target = l.b end
+        end
+      end
+      n.color = target and target.color
+    end
   end
 end
 
@@ -2867,7 +3017,9 @@ function V.layout_focus(L, us, W, viewH, wide)
     end
   end
   V.assign_colors(L, us)
-  for _, sg in ipairs(segs) do sg.color = sg.link.a.color end
+  for _, sg in ipairs(segs) do
+    sg.color = (sg.link.mining and sg.link.b or sg.link.a).color
+  end
 
   local total = 0
   for ci = 1, ncol do

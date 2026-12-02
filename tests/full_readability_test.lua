@@ -17,7 +17,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
     period=600,canvas_w=1600,settings_open=true} -- Unpin and Colors live in Chart settings
   SK.fill(player,c,us,1600,850,true)
   assert(#c.ssk_bar.ssk_toolbar_strip.ssk_toolbar_rows.children==1,"Full Sankey must reclaim the hint row")
-  local L=V.build(player,us,SK.scroll_pane(c).style.width+12,850)
+  local L=V.build(player,us,us.chart_layout_width,850)
   local before={}
   for k,n in pairs(L.nodes) do before[k]={n.top,n.x} end
   local segments=0
@@ -56,7 +56,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   SK.on_click(event(find(c,"center_selection")),us)
   SK.fill(player,c,us,1600,850,false)
   assert(us.chart_viewport and not us.center_pending)
-  L=V.build(player,us,SK.scroll_pane(c).style.width+12,850)
+  L=V.build(player,us,us.chart_layout_width,850)
   for k,n in pairs(L.nodes) do assert(n.top==before[k][1] and n.x==before[k][2],"pin/center must not reflow") end
   SK.on_click(event(find(c,"unpin")),us); assert(us.sel==nil)
   local colors=find(c,"balance_colors"); colors.selected_index=2
@@ -73,7 +73,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   local key="item/iron-plate"
   SK.fill(player,c,us,900,360,true)
   local pane=SK.scroll_pane(c)
-  local layout=V.build(player,us,pane.style.width+12,360)
+  local layout=V.build(player,us,us.chart_layout_width,360)
   local tip=LOC(assert(find(pane,"node",key)).tooltip)
   assert(tip:find("Made by",1,true) and tip:find("Used by",1,true) and tip:find("items/s",1,true))
   assert(SK.on_click(event(assert(find(c,"overview_jump",key))),us)=="rebuild")
@@ -128,8 +128,8 @@ for _,renderer in ipairs({"poly","sprites"}) do
   assert(us.render_zoom<0.8 and us.sel==key and pane.horizontal_scroll_policy=="never")
   assert(us.chart_viewport.x==0 and us.chart_viewport.y==0 and us.chart_viewport.max_x==0 and us.chart_viewport.max_y==0)
   assert(pane.ssk_canvas.style.height<=360 and find(pane,"node",key).tags.part=="bar")
-  local fitted=V.build(player,us,pane.style.width+12,360)
-  local limit=math.min(1,(pane.style.width+12-26)/fitted.content_w,(pane.style.height-12)/fitted.content_h)
+  local fitted=V.build(player,us,us.chart_layout_width,360)
+  local limit=math.min(1,(us.chart_layout_width-26)/fitted.content_w,(pane.style.height-12)/fitted.content_h)
   assert(us.render_zoom==math.floor(limit*10)/10,"Fit must round down to the largest fitting 10% step")
   for k,n in pairs(fitted.nodes) do
     assert(n.x==layout.nodes[k].x and n.y==layout.nodes[k].y,"zoom must preserve the routing layout")
@@ -159,7 +159,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   local toolbar_height=c.ssk_bar.style.height
   SK.fill(player,c,us,600,360,false)
   local drawer=assert(c.ssk_selected_material)
-  assert(drawer.tags.key==key and SK.scroll_pane(c).style.width+12==600
+  assert(drawer.tags.key==key and drawer.style.left_margin+drawer.style.width==SK.scroll_pane(c).style.width
     and c.ssk_bar.style.height==toolbar_height,"narrow selection must overlay the chart without resizing it")
   SK.on_click(event(find(drawer,"deselect")),us)
   SK.fill(player,c,us,600,360,false)

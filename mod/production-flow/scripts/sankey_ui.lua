@@ -1015,7 +1015,7 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom, overview
       element.ignored_by_interaction = true
       place(element, x * zoom, top * zoom, w * zoom, h * zoom)
     end
-    local offset = 10 + 4 * ((i - 1) % 5)
+    local offset = route.offset or (10 + 4 * ((i - 1) % 5))
     local first, last = math.huge, 0
     local stops = show_markers and {}
     local function stop_at(x, kind)
@@ -1024,10 +1024,16 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom, overview
       stops[x] = stops[x] or {}
       stops[x][kind] = true
     end
-    for _, n in ipairs(route.sources) do
+    for j, n in ipairs(route.sources) do
       local source_x, source_y = n.x + View.NODE_W, n.y + n.h / 2
-      local from = source_x + offset
-      line(source_x, source_y, offset, 2)
+      local leg = route.source_legs and route.source_legs[j]
+      local from = leg and leg.from or (source_x + offset)
+      line(source_x, source_y, from - source_x, 2)
+      if leg and leg.y then
+        line(from, source_y, 2, leg.y - source_y + 2)
+        line(from, leg.y, leg.x - from + 2, 2)
+        from, source_y = leg.x, leg.y
+      end
       line(from, source_y, 2, y - source_y + 2)
       stop_at(from, "source")
       first, last = math.min(first, from), math.max(last, from)
@@ -1040,9 +1046,9 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom, overview
       or Loc("sankey-return-flow", localised_name(origin), localised_name(destination))
     for _, user in ipairs(route.targets) do
       local consumer = user.node
-      local x, target_y = consumer.x - offset, user.target_y or (consumer.y + consumer.h / 2)
+      local x, target_y = user.route_x or (consumer.x - offset), user.target_y or (consumer.y + consumer.h / 2)
       line(x, target_y, 2, y - target_y + 2)
-      line(x, target_y, offset, 2)
+      line(x, target_y, consumer.x - x, 2)
       local material = (route.recipe or origin.kind == "recipe") and consumer or origin
       local tooltip = route.fuel and Loc("cells-fuel-return", localised_name(origin), fmt(user.rate))
         or Loc.join(caption, "\n", Loc("sankey-return-rate", localised_name(material), fmt(user.rate), units(material)))
@@ -1068,7 +1074,13 @@ local function chart_selection(us)
   return us.sel or (us.view == "focus" and us.focus or nil)
 end
 
-local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns)
+local function plot_background(canvas, w, h)
+  local background = add_sprite(canvas, "ssk-plot-background")
+  background.parent.ignored_by_interaction = true
+  place(background, 0, 0, w, h)
+end
+
+local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns, label_bound)
   st.ribbons = {}
   st.node_visuals = {}
   st.chains = nil
@@ -1103,9 +1115,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
     place(cam, 0, 0, W, H)
     cam.ignored_by_interaction = true
   else
-    local background = add_sprite(canvas, "ssk-plot-background")
-    background.parent.ignored_by_interaction = true
-    place(background, 0, 0, W, H)
+    plot_background(canvas, W, H)
   end
 
   -- 1. lanes and sub-lanes (behind everything)
@@ -1136,7 +1146,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   local function ribbon_color(link)
     local src, dst = link.a, link.b
     local endpoint
-    if src.is_cell or dst.is_cell then
+    if link.mining then
+      endpoint = dst
+    elseif src.is_cell or dst.is_cell then
       endpoint = src.is_cell and dst or src
     else
       endpoint = us.color_mode ~= "source" and dst or src
@@ -1206,7 +1218,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       end)
   end
   local markers = player and player.mod_settings["ssk-return-direction-markers"]
-  draw_returns(canvas, L, late, W, markers and markers.value, zoom, overview_returns)
+  draw_returns(canvas, L, late, label_bound, markers and markers.value, zoom, overview_returns)
   -- 3. stubs + node bars (sprites); buttons and labels deferred
   for _, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
@@ -1422,14 +1434,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       else
         node_bar(n.x, n.y, View.NODE_W, n.h, n.color or n.ginfo.color, tooltip, bar_tags)
       local iy = n.y - View.NODE_W - View.ICON_GAP
-      local label_w = math.min(260, (L.label_w and L.label_w[n.ci]) or 260)
+      local label_w = View.node_label_width(L, n)
       if not detailed then
         local selected = n.key == st.selected
         local height = selected and 18 or 12
-        local width = math.min(W, selected and 260 or math.floor(label_w * zoom))
+        local width = math.min(label_bound, selected and 260 or math.floor(label_w * zoom))
         local header = n.y - (n.top or (iy - 18))
         if selected or (us.show_labels and width >= 28 and header * zoom >= height + 1) then
-          local x = math.min(n.x * zoom, W - width) / zoom
+          local x = math.min(n.x * zoom, label_bound - width) / zoom
           local y = math.max(0, n.y * zoom - height - (selected and 0 or 1)) / zoom
           late[#late + 1] = { x, y, width / zoom, height / zoom,
             {type="label", caption=localised_name(n), ignored_by_interaction=true, tags={ssk_label=n.key}},
@@ -1647,6 +1659,14 @@ end
 
 local SCROLLBAR = 12
 
+local function chart_viewport_size(w, h, content_w, content_h)
+  -- Start with neither track. Each axis can only add overflow to the other.
+  local x = content_w > w
+  local y = content_h > h - (x and SCROLLBAR or 0)
+  x = x or content_w > w - (y and SCROLLBAR or 0)
+  return w - (y and SCROLLBAR or 0), h - (x and SCROLLBAR or 0), x, y
+end
+
 local function scroll_track(parent, axis)
   local track = parent.add{type="flow", name="ssk_scroll_"..axis, direction="vertical"}
   track.style.vertical_spacing = 0
@@ -1659,6 +1679,7 @@ local function scroll_track(parent, axis)
     else sprite.tags = {ssk_scroll_axis=axis, ssk_scroll_page=part == "before" and -1 or 1} end
     place(sprite,0,0,1,1)
   end
+  if axis == "x" then plot_background(track, SCROLLBAR, SCROLLBAR) end
 end
 
 local function update_track(track, axis, length, position, maximum)
@@ -1721,7 +1742,15 @@ local function render_viewport(c, st)
     place(el[7].children[1], left + w - t, top, t, h, el[8])
   end
   local chart = c.ssk_body.ssk_viewport
-  v.travel_x, v.thumb_x, v.thumb_w = update_track(chart.ssk_scroll_x, "x", v.w, x, v.max_x)
+  local track_x = chart.ssk_scroll_x
+  v.travel_x, v.thumb_x, v.thumb_w = update_track(track_x, "x", v.w, x, v.max_x)
+  local corner, reset = track_x.children[7], track_x.children[8]
+  local show_corner = v.max_x > 0 and v.max_y > 0
+  corner.visible, reset.visible = show_corner, show_corner
+  if show_corner then
+    track_x.style.width = v.w + SCROLLBAR
+    place(corner.children[1], v.w, 0, SCROLLBAR, SCROLLBAR, reset)
+  end
   v.travel_y, v.thumb_y, v.thumb_h = update_track(chart.ssk_viewport_row.ssk_scroll_y, "y", v.h, y, v.max_y)
 end
 
@@ -1911,13 +1940,13 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local cell_chart = scalable_chart and not full_chart
   local inspector_w = math.min(INSPECTOR_W, W - 16)
   local sidebar_w = expanded and W >= SIDEBAR_MIN_W and INSPECTOR_W or 0
-  local chart_w = W - (sidebar_w > 0 and sidebar_w + 8 or 0)
+  local chart_w = W - sidebar_w
   local with_sidebar = sidebar_w > 0
   local band_setting = settings.global["ssk-sankey-overview-bands"]
   local overview_bands = with_sidebar and (not band_setting or band_setting.value)
   local setting = player.mod_settings["ssk-live-sankey-overview"]
   local managed_scroll = sidebar_chart and setting ~= nil and setting.value == true
-  local drawer_x = expanded and not with_sidebar and W - inspector_w - (managed_scroll and SCROLLBAR or 4)
+  local drawer = expanded and not with_sidebar
   local body = c.ssk_body
   if full or not SK.scroll_pane(c) or (body ~= nil) ~= sidebar_chart
     or (body and (body.ssk_viewport ~= nil) ~= managed_scroll) then
@@ -1927,7 +1956,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     body = c
     if sidebar_chart then
       body = c.add{type="flow", name="ssk_body", direction="horizontal"}
-      body.style.horizontal_spacing = 8
+      body.style.horizontal_spacing = 0
     end
     local chart, row = body, body
     if managed_scroll then
@@ -1939,6 +1968,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     local sp = row.add { type = "scroll-pane", name = "ssk_sp", style = "naked_scroll_pane",
                        horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
     sp.style.horizontally_stretchable = not sidebar_chart
+    if sidebar_chart then sp.style.padding = 0 end
     sp.style.height = viewH
     local canvas = sp.add { type = "flow", name = "ssk_canvas", direction = "vertical" }
     canvas.style.vertical_spacing = 0
@@ -1954,15 +1984,14 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     side.destroy()
     side = nil
   end
-  if c.ssk_selected_material and (not drawer_x or not chart_selection(us)) then
+  if c.ssk_selected_material and (not drawer or not chart_selection(us)) then
     c.ssk_selected_material.destroy()
   end
   c.ssk_bar.visible = not source
   c.ssk_bar.style.width = W
   us.toolbar_width = W
   local pane = SK.scroll_pane(c)
-  pane.vertical_scroll_policy = managed_scroll and "never" or cell_chart and "auto" or "auto-and-reserve-space"
-  if sidebar_chart then pane.style.width = managed_scroll and chart_w - SCROLLBAR or chart_w end
+  if not sidebar_chart then pane.vertical_scroll_policy = cell_chart and "auto" or "auto-and-reserve-space" end
   if not full_chart then c.ssk_bar.style.height = SK.toolbar_height(us) end
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
@@ -1973,7 +2002,12 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       settings_panel(c, us, nil, W, viewH)
     end
     pane.style.height = viewH
-    local empty_w, empty_h = chart_w - SCROLLBAR, viewH - 4
+    if sidebar_chart then
+      pane.style.width = chart_w
+      pane.vertical_scroll_policy = "never"
+    end
+    local empty_w = sidebar_chart and chart_w or chart_w - SCROLLBAR
+    local empty_h = sidebar_chart and viewH or viewH - 4
     local prompt = canvas.ssk_focus_prompt
     if keep_controls and prompt and prompt.tags.width == empty_w and prompt.tags.height == empty_h then return end
     canvas.clear()
@@ -1983,7 +2017,6 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     pane.horizontal_scroll_policy = "never"
     if c.ssk_size_notice then c.ssk_size_notice.destroy() end
     us.oversized = false
-    pane.horizontal_scroll_policy = "never"
     if managed_scroll then
       body.ssk_viewport.ssk_scroll_x.visible = false
       body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = false
@@ -1995,8 +2028,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     place(l, 24, 40, math.max(100, W - 48), 60)
     return
   end
-  -- A cell chart lays out inside the width left beside a vertical scrollbar,
-  -- so the bar never forces horizontal scrolling; the backdrop still fills the plot.
+  -- Focus and Cells budget for a potential vertical track in the layout.
+  -- The viewport can reclaim unused space without reflowing the graph.
   local layout_w = (cell_chart or focus_chart) and chart_w - SCROLLBAR or chart_w
   local layout_changed = sidebar_chart and (us.chart_layout_width ~= layout_w or us.chart_layout_height ~= layout_height)
   if sidebar_chart then
@@ -2006,7 +2039,10 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local L, model, unchanged = View.build(player, us, layout_w, layout_height, source,
     only_auto and not full and not layout_changed and #canvas.children > 0)
   local inspector = expanded and (side or c)
-  local inspector_h = drawer_x and us.chart_viewport and us.chart_viewport.h or viewH
+  local drawer_x, inspector_h
+  local function position_drawer(inner_w, inner_h)
+    if drawer then drawer_x, inspector_h = inner_w - inspector_w, inner_h end
+  end
   local function update_inspector(layout, read_balance, recipe_icons, fresh)
     local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
       recipe_icons=recipe_icons, plot_height=100, recipe_tables=true, player=player, fresh=fresh}
@@ -2018,6 +2054,11 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     local scroll = summary and summary.ssk_selected_scroll
     local body = scroll and scroll.ssk_rate_card_body
     if unchanged and body and body.tags.tick ~= math.floor(game.tick / 300) then
+      if drawer then
+        local v = managed_scroll and us.chart_viewport
+        position_drawer(v and v.w or pane.style.width - (pane.vertical_scroll_policy == "always" and SCROLLBAR or 0),
+          v and v.h or pane.style.height - (pane.horizontal_scroll_policy == "always" and SCROLLBAR or 0))
+      end
       update_inspector(unchanged, nil, observed_recipe_icons(player, us), false)
     end
     return
@@ -2038,7 +2079,6 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       viewH = math.max(100, viewH - 24)
     end
   end
-  pane.style.height = viewH
   local zoom = 1
   if scalable_chart then
     zoom = us.chart_zoom or 1
@@ -2086,21 +2126,28 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   canvas.clear()
   local width = math.ceil(L.content_w * zoom)
   local height = math.ceil(L.content_h * zoom)
-  local inner_w = managed_scroll and chart_w - SCROLLBAR
-    or cell_chart and chart_w - (height > viewH - 4 and SCROLLBAR or 0)
-    or scalable_chart and chart_w - 18 or focus_chart and layout_w or chart_w
-  local inner_h = managed_scroll and viewH - (width > inner_w and SCROLLBAR or 0) or viewH - 4
-  inspector_h = drawer_x and managed_scroll and inner_h or viewH
+  local inner_w, inner_h, scroll_x, scroll_y
+  if sidebar_chart then
+    inner_w, inner_h, scroll_x, scroll_y = chart_viewport_size(chart_w, viewH, width, height)
+    position_drawer(inner_w, inner_h)
+    pane.style.width, pane.style.height = chart_w, viewH
+    pane.horizontal_scroll_policy = (not managed_scroll and scroll_x) and "always" or "never"
+    pane.vertical_scroll_policy = (not managed_scroll and scroll_y) and "always" or "never"
+    if managed_scroll then
+      pane.style.width, pane.style.height = inner_w, inner_h
+      body.ssk_viewport.ssk_scroll_x.visible = scroll_x
+      body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = scroll_y
+    end
+  else
+    inner_h = viewH - 4
+    inner_w = cell_chart and chart_w - (height > inner_h and SCROLLBAR or 0) or chart_w
+    pane.style.height = viewH
+    pane.horizontal_scroll_policy = width > inner_w and "auto" or "never"
+  end
   local CW = math.max(inner_w, width)
   local CH = math.max(inner_h, height)
   canvas.style.width = CW
   canvas.style.height = CH
-  pane.horizontal_scroll_policy = (not managed_scroll and CW > inner_w) and "auto" or "never"
-  if managed_scroll then
-    pane.style.width, pane.style.height = inner_w, inner_h
-    body.ssk_viewport.ssk_scroll_x.visible = width > inner_w
-    body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = true
-  end
   local nn = 0
   for _ in pairs(L.nodes) do nn = nn + 1 end
   local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
@@ -2123,20 +2170,23 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     end
     local l = canvas.add { type = "label", caption = source and source.empty or caption }
     l.style.single_line = false
-    local empty_width = chart_w - 48
+    local empty_width = (sidebar_chart and inner_w or chart_w) - 48
     if drawer_x and chart_selection(us) and not us.settings_open then
       empty_width = drawer_x - 32
       l.visible = empty_width >= 100
     end
     place(l, 24, 40, math.max(100, empty_width), 80)
   else
-    local _, selection = draw(canvas, L, us, st, player, CW, CH, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns)
+    local label_bound = sidebar_chart and math.max(width, chart_w - SCROLLBAR) or CW
+    local _, selection = draw(canvas, L, us, st, player, CW, CH, zoom, recipe_icons, read_balance,
+      detailed_ribbons, overview_returns, label_bound)
     chain = selection
     paths = st.paths
     if not managed_scroll and (us.center_pending or (us.neighborhood and (us.centered_focus ~= us.focus or full))) then
       local n=L.nodes[chart_selection(us)]
       do
-        local aw, ah=math.min(chart_w-26,CW), math.min(viewH-24,CH)
+        local aw, ah = inner_w, inner_h
+        if not sidebar_chart then aw, ah = math.min(chart_w-26,CW), math.min(viewH-24,CH) end
         local mx=n and (n.x+View.NODE_W/2)*zoom or (us.fit_pending and aw/2 or width/2)
         local my=n and (n.y+n.h/2)*zoom or (us.fit_pending and ah/2 or height/2)
         local x=math.max(0,math.min(CW-aw,mx-aw/2))

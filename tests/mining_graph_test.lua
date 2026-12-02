@@ -92,6 +92,65 @@ end
 local function conservation(n, recipes, mining)
   near(n.prod, recipes + mining + n.stub_in)
 end
+-- Test both the displayed paths and the persisted contrast preferences.
+for _, mode in ipairs({"material", "contrast"}) do
+  for _, options in ipairs({
+    {view="focus", focus=plate}, {view="detail"}, {view="detail", layout="lanes"},
+    {view="overview"}, {tier_mode="tech"}, {split_raw=true},
+  }) do
+    options.color_mode = mode
+    local us = chart(options)
+    local L = View.build(player, us, 1400, 900)
+    local count = 0
+    for _, link in ipairs(L.links) do
+      if link.mining then
+        assert(link.a.color == link.b.color, mode .. " miner colour must match " .. link.to)
+        if link.first_seg then assert(link.first_seg.color == link.b.color) end
+        assert(not us.colors or us.colors[link.from] == nil, "Saved miner palette preference")
+        count = count + 1
+      end
+    end
+    assert(count > 0)
+  end
+end
+
+do
+  local function node(key, y)
+    return {key=key, y=y, ins={}, outs={}}
+  end
+  local rare = "item/copper-ore@rare"
+  local a, b = node(rare.."#1", 10), node(rare.."#2", 20)
+  a.base, b.base = rare, rare
+  local recipe = node("recipe/fixture-mining-expansion", 10)
+  recipe.kind = "recipe"
+  local miner = node("mining/"..a.key, 15)
+  miner.kind, miner.mining_target = "mining", a.key
+  miner.outs = {{a=miner, b=b, mining=true}, {a=miner, b=a, mining=true}}
+  a.ins = {{a=recipe, b=a}, miner.outs[2]}
+  b.ins = {miner.outs[1]}
+  local L = {nodes={[a.key]=a, [b.key]=b, [recipe.key]=recipe}, cols={{recipe}, {a,b}}}
+  local baseline = {color_mode="contrast", colors={[rare]=4, [recipe.key]=4, unrelated=9}}
+  View.assign_colors(L, baseline)
+  local expected = {a.color, b.color, recipe.color}
+  assert(expected[1] ~= expected[2])
+  a.color, b.color, recipe.color = nil, nil, nil
+  L.nodes[miner.key], L.cols[1][2] = miner, miner
+  L.extra_pairs = {{miner, recipe}}
+  local us = {color_mode="contrast", colors={[rare]=4, [recipe.key]=4, unrelated=9, [miner.key]=4}}
+  View.assign_colors(L, us)
+  assert(a.color == expected[1] and b.color == expected[2] and recipe.color == expected[3],
+    "Miner links must not constrain contrast colouring")
+  assert(miner.color == a.color, "Miner must prefer its attached quality copy")
+  assert(us.colors[miner.key] == nil, "Obsolete miner preference must be discarded")
+  for key, color in pairs(baseline.colors) do assert(us.colors[key] == color, key) end
+  for key, color in pairs(us.colors) do assert(baseline.colors[key] == color, key) end
+  miner.mining_target = nil
+  View.assign_colors(L, us)
+  assert(miner.color == a.color, "Ambiguous miner must choose a stable target by key")
+  miner.outs[1], miner.outs[2] = miner.outs[2], miner.outs[1]
+  View.assign_colors(L, us)
+  assert(miner.color == a.color, "Miner colour must ignore outgoing iteration order")
+end
 local full = build()
 local copper = source(full, ore, 6)
 conservation(copper, 4, 6)
@@ -746,7 +805,9 @@ forward(mutual)
 -- A single-output recycling recipe previously collapsed to a ribbon
 -- measured in dirty-water units still returns exactly 0.10 ore/s.
 table.remove(edges, 7)
-local single = build()
+local single_us = chart({color_mode="contrast"})
+local single = View.build(player, single_us, 1400, 900)
+assert(single.nodes[recycle].kind == "recipe" and single.nodes[recycle].color == single_us.colors[recycle])
 returned(single, recycle, ore, 0.10)
 near(single.nodes[recycle].loop_out, 0.10)
 forward(single)
