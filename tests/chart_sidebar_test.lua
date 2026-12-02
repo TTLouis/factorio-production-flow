@@ -1,0 +1,165 @@
+local UI, SK = TREQ("scripts.ui"), TREQ("scripts.sankey_ui")
+local player = game.players[1]
+local previous_ui = storage.ui[1]
+local setting = "ssk-live-sankey-overview"
+local previous_setting = player.mod_settings[setting]
+local previous_limits, previous_set_limits = player.zoom_limits, player.set_zoom_limits
+local focus_key, other_key = "item/iron-plate", "item/iron-gear-wheel"
+
+local function find(e, action, key)
+  if e.tags.ssk_sk == action and (not key or e.tags.key == key) then return e end
+  for _, child in ipairs(e.children) do
+    local result = find(child, action, key)
+    if result then return result end
+  end
+end
+
+local function click(element, alt)
+  assert(UI.on_click{element=assert(element), player_index=1, alt=alt})
+end
+
+local function chart(tab)
+  return player.gui.screen.ssk_main.ssk_inner.ssk_tabs["content_" .. tab].ssk_chart
+end
+
+local function details(panel)
+  local side = panel.ssk_body.ssk_sidebar
+  return (side or panel).ssk_selected_material
+end
+
+local function fold_button(panel, expanded)
+  local button = assert(find(panel.ssk_bar, "sidebar_toggle"))
+  local children = button.parent.children
+  assert(children[button.get_index_in_parent() + 1].name == "ssk_chart_settings")
+  assert(button.type == "sprite-button" and button.spec.style == "tool_button" and button.toggled == expanded)
+  assert(LOC(button.tooltip) == (expanded and "Hide overview and details" or "Show overview and details"))
+  return button
+end
+
+for _, managed in ipairs({false, true}) do
+  player.mod_settings[setting] = {value=managed}
+  local us = {tab_id="sankey", chart_zoom=2.5, sel=focus_key, pinned=focus_key,
+    plain_names_default=true, readability_defaults=true}
+  storage.ui[1] = us
+  local fx = SK.focus_state(us)
+  fx.focus, fx.zoom, fx.pinned = focus_key, 8, other_key
+  UI.open(player)
+  local full = chart("sankey")
+  local pane = SK.scroll_pane(full)
+  assert(details(full).tags.key == focus_key)
+  local width = pane.style.width
+  if managed then assert(SK.pan_to(player, full, us, 1e6, 1e6)) end
+  local before = us.chart_viewport
+  click(fold_button(full, true))
+  assert(not details(full) and not full.ssk_body.ssk_sidebar)
+  assert(SK.scroll_pane(full) == pane and pane.style.width == width + 336)
+  assert(us.sel == focus_key and us.pinned == focus_key and us.chart_zoom == 2.5)
+  if managed then
+    local v = us.chart_viewport
+    assert(v.x == math.min(before.x, v.max_x) and v.y == math.min(before.y, v.max_y))
+  end
+  local node = assert(find(pane, "node", other_key))
+  click(node, true)
+  local floating = assert(player.gui.screen.ssk_rate_card)
+  assert(floating.tags.key == other_key and floating.tags.tab == "sankey")
+  click(floating.children[1].ssk_rate_card_pin)
+  assert(floating.valid and not player.gui.screen.ssk_rate_card)
+  click(node)
+  assert(us.sel == other_key and not details(full))
+
+  us.tab_id = "focus"
+  UI.open(player, {width=800, height=440})
+  local panel = chart("focus")
+  local side = assert(panel.ssk_body.ssk_sidebar)
+  local overview = assert(side.ssk_overview)
+  assert((overview.ssk_overview_map.ssk_viewport_outline ~= nil) == managed)
+  local detail = details(panel)
+  assert(detail.tags.key == focus_key and not find(detail, "deselect"))
+  assert(not detail.ssk_selection_actions.ssk_selection_focus)
+  local scroll = detail.ssk_selected_scroll
+  assert(scroll.ssk_rate_card_body.ssk_rate_card_history)
+  local text = {}
+  local function captions(element)
+    if element.caption then text[#text + 1] = LOC(element.caption) end
+    for _, child in ipairs(element.children) do captions(child) end
+  end
+  captions(scroll)
+  local lines = table.concat(text, "\n")
+  assert(lines:find("Made by", 1, true) and lines:find("Used by", 1, true))
+  local target = assert(find(overview, "overview_jump", other_key))
+  click(target)
+  assert(fx.focus == focus_key and fx.sel == other_key and not fx.center_pending and not fx.focus_hist)
+  assert(details(panel).tags.key == other_key and details(panel).ssk_selection_actions.ssk_selection_focus)
+  local focus_pane = SK.scroll_pane(panel)
+  if not managed then assert(focus_pane.last_scroll_target) end
+  click(find(focus_pane, "node", other_key), true)
+  local focus_card = assert(player.gui.screen.ssk_rate_card)
+  assert(focus_card.tags.tab == "focus" and floating.valid)
+  click(focus_card.children[1].ssk_rate_card_pin)
+  assert(focus_card.name ~= floating.name)
+  focus_card.destroy()
+  floating.destroy()
+  click(find(details(panel), "deselect"))
+  assert(details(panel).tags.key == focus_key and not fx.sel)
+  local auto_scroll = details(panel).ssk_selected_scroll
+  UI.refresh(player, true)
+  assert(auto_scroll.valid and auto_scroll == details(panel).ssk_selected_scroll)
+  click(fold_button(panel, true))
+  assert(not details(panel) and fx.zoom == 8 and fx.pinned == other_key)
+  if managed then
+    local v = fx.chart_viewport
+    assert(v.max_y > 0 or v.max_x > 0, "Focus fixture must exercise scrolling")
+    SK.pan_to(player, panel, fx, 0, 0)
+    UI.on_chart_page({player_index=1}, 1)
+    assert(v.x == math.min(v.w, v.max_x))
+    player.zoom_limits = {closest={zoom=1}, furthest={zoom=1}, furthest_game_view=1}
+    player.set_zoom_limits = function(_, limits) player.zoom_limits = limits end
+    UI.on_chart_wheel({player_index=1, element=focus_pane.ssk_canvas}, 0, 1e6)
+    assert(v.y == v.max_y)
+    UI.release_chart_zoom(game.tick + 1)
+  end
+  UI.open(player)
+  fold_button(chart("focus"), false)
+  player.mod_settings[setting].value = not managed
+  UI.on_sankey_viewport_setting_changed(player)
+  panel = chart("focus")
+  fold_button(panel, false)
+  assert((panel.ssk_body.ssk_viewport ~= nil) == not managed)
+  player.mod_settings[setting].value = managed
+  us.tab_id = "sankey"
+  UI.open(player)
+  fold_button(chart("sankey"), false)
+  assert(fx.sidebar_folded and us.sidebar_folded)
+  us.canvas_w = 620
+  UI.refresh(player)
+  full = chart("sankey")
+  click(fold_button(full, false))
+  local drawer = assert(details(full))
+  assert(not full.ssk_body.ssk_sidebar and drawer.style.top_margin < 0 and drawer.tags.key == other_key)
+  assert(SK.scroll_pane(full).style.width == 620 - (managed and 12 or 0))
+  click(fold_button(full, true))
+  assert(not details(full) and us.sel == other_key)
+
+  us.tab_id = "focus"
+  UI.refresh(player)
+  panel = chart("focus")
+  click(fold_button(panel, false))
+  assert(details(panel).tags.key == focus_key and not panel.ssk_body.ssk_sidebar)
+  click(find(panel, "f_clear_history"))
+  assert(not details(panel) and not panel.ssk_body.ssk_sidebar and not fx.chart_viewport)
+  assert(not fold_button(panel, true).enabled)
+
+  local balance = player.gui.screen.add{type="flow"}
+  local inspector = SK.balance_state(us)
+  inspector.focus = focus_key
+  SK.fill(player, balance, inspector, 900, 360, true)
+  assert(balance.ssk_sp and not balance.ssk_body and not find(balance, "sidebar_toggle"))
+  balance.destroy()
+end
+
+UI.close(player)
+storage.ui[1] = previous_ui
+player.mod_settings[setting] = previous_setting
+player.zoom_limits, player.set_zoom_limits = previous_limits, previous_set_limits
+UI.open(player)
+print("CHART SIDEBAR OK: separate saved folds, Focus details and jump, native/managed scrolling, narrow drawer")

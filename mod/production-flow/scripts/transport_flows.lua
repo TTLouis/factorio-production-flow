@@ -257,6 +257,7 @@ function F.query(force,surface,tick,seconds,options)
   if not skip_events then
     table.sort(result.events,function(a,b)if a.tick~=b.tick then return a.tick<b.tick end;return a.key<b.key end)
   end
+  result.receipt_stats_excluded=result._stats_excluded
   result._stats_excluded=nil
   return result
 end

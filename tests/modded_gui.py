@@ -68,12 +68,14 @@ def prepare(args):
         hooks.append(('development/gui_ribbon_checks.lua','gui_ribbon_checks.lua'))
     for a,b in hooks:
         shutil.copyfile(TESTS/a,target/'scripts'/b)
+    inspect_keys='{'+','.join(json.dumps(k) for k in args.inspect)+'}' if args.inspect else 'nil'
     (target/'scripts/modded_gui_config.lua').write_text(
         f'return {{warm_seconds={args.warm_seconds},resolution={{{args.width},{args.height}}},'
         f' viewport={str(args.viewport).lower()},reuse_recorded={str(args.reuse_recorded_history).lower()},'
         f' mining_cards={str(getattr(args, "mining_cards", False)).lower()},'
         f' overview_toolbar={str(getattr(args, "overview_toolbar", False)).lower()},'
-        f'persist_warmed={str(not (args.viewport or args.reuse_recorded_history)).lower()}}}\n')
+        f'persist_warmed={str(not (args.viewport or args.reuse_recorded_history)).lower()},'
+        f' inspect={inspect_keys}}}\n')
     if rail:
         # Verify the actual data-stage selection prototype, not only injected area events.
         with (target/'data-final-fixes.lua').open('a', encoding='utf-8') as data:
@@ -146,11 +148,18 @@ def run(stage,manifest,args):
                             'cells-layer-selected-root','cells-layer-selected-one'}
                         names=[case['name'] for case in evidence['cases']]
                         if len(names)!=len(expected) or set(names)!=expected:raise RuntimeError('Incomplete modded case matrix')
-                    elif len(evidence['cases'])!=6:raise RuntimeError('Incomplete modded case matrix')
+                    elif len(evidence['cases'])!=(2 * len(args.inspect) if args.inspect else 10):raise RuntimeError('Incomplete modded case matrix')
                     if evidence['display_scale']!=args.scale:raise RuntimeError('Unexpected actual native GUI scale')
                     shots={}
                     witnesses={}
                     for case in evidence['cases']:
+                        if not rail:
+                            if type(case.get('mining_nodes')) is not int:
+                                raise RuntimeError(f"Missing mining node count: {case['name']}")
+                            if case['tab'] == 'sankey' and not args.viewport and case['mining_nodes'] < 1:
+                                raise RuntimeError(f"Missing Full Sankey mining bar: {case['name']}")
+                            if case.get('mining_expected') and not case.get('selected_mining_node'):
+                                raise RuntimeError(f"Missing inspected mining bar: {case['name']}")
                         shot=stage/'script-output/modded-gui'/f"{case['name']}.png"
                         if not shot.is_file() or shot.stat().st_size<10000:raise RuntimeError(f'Missing native screenshot: {shot}')
                         shots[shot.name]=digest(shot)
@@ -167,13 +176,23 @@ def run(stage,manifest,args):
                         for case in evidence['viewport']:
                             shot=stage/'script-output/modded-gui'/f"viewport-{case['name']}.png"
                             shots[shot.name]=digest(shot)
-                    if not rail:
+                    if not rail and not args.inspect:
                         card=stage/'script-output/modded-gui'/evidence['rate_card']['screenshot']
                         if not card.is_file() or card.stat().st_size<10000:
                             time.sleep(.5)
                             continue
                         shots[card.name]=digest(card)
                     if getattr(args, 'mining_cards', False):
+                        mining_charts = evidence.get('mining_charts', [])
+                        if [case['screenshot'] for case in mining_charts] != [
+                            'sankey-mining.png', 'sankey-mining-overview.png',
+                        ]:
+                            raise RuntimeError('Incomplete Full Sankey mining captures')
+                        for case in mining_charts:
+                            shot = stage/'script-output/modded-gui'/case['screenshot']
+                            if not shot.is_file() or shot.stat().st_size < 10000:
+                                raise RuntimeError(f'Missing mining chart screenshot: {shot}')
+                            shots[shot.name] = digest(shot)
                         for case in evidence['mining_cards']:
                             shot=stage/'script-output/modded-gui'/case['screenshot']
                             if not shot.is_file() or shot.stat().st_size<10000:
@@ -215,8 +234,10 @@ def main():
     parser.add_argument('--height',type=int,default=1440)
     parser.add_argument('--warm-seconds',type=int,default=600)
     parser.add_argument('--timeout',type=int,default=1200)
-    parser.add_argument('--mining-cards',action='store_true',help='Capture mining drill counts and required fluid from the factory')
+    parser.add_argument('--mining-cards',action='store_true',help='Capture mining cards and Full Sankey mining bars from the factory')
     parser.add_argument('--overview-toolbar',action='store_true',help='Capture the overview and Show hidden on the zoom toolbar')
+    parser.add_argument('--inspect',action='append',default=[],metavar='KEY',
+        help='Capture Balance and Focus for this material key, e.g. item/se-junk-data (repeatable)')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--cells-rail',action='store_true',help='Capture Cells rail UI and save an isolated playable copy')
     mode.add_argument('--viewport',action='store_true',help='Check Full Sankey viewport navigation on the warmed save')

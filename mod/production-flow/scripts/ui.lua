@@ -324,7 +324,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   local us = ustate(player.index)
   local id = us.tab_id
-  if id ~= "sankey" then clear_scroll_thumbs(player) end
+  if id ~= "sankey" and id ~= "focus" then clear_scroll_thumbs(player) end
   if id ~= "cells" then CellOutlines.clear(player.index, "map") end
   local c = content(player, id)
   if not c then return end
@@ -355,6 +355,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
     SK.defaults(fx)
     if only_auto and not fx.live then return end
     SK.fill(player, chart_panel(c), fx, us.canvas_w, math.max(100, tab_pane_height(us) - SK.toolbar_height(fx)), full, only_auto, nil, refresh_graph)
+    sync_scroll_thumbs(player)
     return
   end
   if id == "sankey" then
@@ -551,9 +552,9 @@ end
 function UI.is_open(player) return player.gui.screen[WIN] ~= nil end
 
 function UI.on_sankey_viewport_setting_changed(player)
-  if UI.is_open(player) and ustate(player.index).tab_id == "sankey" then
-    UI.refresh(player, false, true)
-  end
+  if not UI.is_open(player) then return end
+  local tab = ustate(player.index).tab_id
+  if tab == "sankey" or tab == "focus" then UI.refresh(player, false, true) end
 end
 
 function UI.on_sankey_ribbon_setting_changed(player)
@@ -562,13 +563,22 @@ function UI.on_sankey_ribbon_setting_changed(player)
   end
 end
 
+function UI.on_sankey_overview_bands_changed(player)
+  if UI.is_open(player) and ustate(player.index).tab_id == "focus" then
+    UI.refresh(player, false, false, true, true)
+  else
+    UI.on_sankey_ribbon_setting_changed(player)
+  end
+end
+
 local function scroll_chart(player)
   if not (player and UI.is_open(player)) then return end
   local us = ustate(player.index)
-  local tab = us.tab_id == "sankey" and content(player, "sankey")
+  local tab = (us.tab_id == "sankey" or us.tab_id == "focus") and content(player, us.tab_id)
+  local state = us.tab_id == "focus" and us.fx or us
   local chart = tab and tab.ssk_chart
   local viewport = chart and chart.ssk_body and chart.ssk_body.ssk_viewport
-  if viewport and us.chart_viewport then return chart, us, us.chart_viewport end
+  if viewport and state.chart_viewport then return chart, state, state.chart_viewport end
 end
 
 sync_scroll_thumbs = function(player)
@@ -586,12 +596,11 @@ sync_scroll_thumbs = function(player)
     local w,h = UI.dimensions(res,scale)
     location = {x=math.floor((res.width-px(w))/2), y=math.floor((res.height-px(h))/2)}
   end
-  -- Match the Full Sankey panel inside the window and tab chrome.
-  -- A pre-upgrade pane can still carry a separate notice before its first refresh.
-  local left = location.x + px(WINDOW_SIDE_CHROME / 2)
-  local top = location.y + px(112) + px(SK.toolbar_height(us))
+  -- Match the chart panel inside the window and tab chrome.
+  local left = (location.x or location[1]) + px(WINDOW_SIDE_CHROME / 2)
+  local top = (location.y or location[2]) + px(112) + px(chart.ssk_bar.style.minimal_height or SK.toolbar_height(us))
   local legacy_notice = chart.ssk_size_notice
-  if legacy_notice and legacy_notice.visible then top = top + px(legacy_notice.style.minimal_height) end
+  if legacy_notice and legacy_notice.visible then top = top + px(legacy_notice.style.minimal_height + 4) end
   for axis,name in pairs(THUMBS) do
     local horizontal = axis == "x"
     local travel = horizontal and viewport.travel_x or viewport.travel_y
@@ -788,7 +797,7 @@ function UI.on_click(e)
   if Cells.on_click(player, el) then return true end
   if MachineStatus.on_click(player, el, UI.close) then return true end
   local us = ustate(e.player_index)
-  if RateCard.on_click(player, el, us) then return true end
+  if RateCard.on_click(player, el, us, UI.close) then return true end
   if e.alt and tags.ssk_card_material then
     return RateCard.toggle(player, us, tags.ssk_card_material)
   end
@@ -903,8 +912,8 @@ function UI.on_click(e)
   elseif a == "help_close" then Help.close(player);player.opened=player.gui.screen[WIN]
   elseif a == "watch" or a == "machine_status" then
     local material = chart.focus
-    if a == "machine_status" and us.tab_id == "sankey" then
-      material = el.tags.key
+    if a == "machine_status" and (us.tab_id == "sankey" or us.tab_id == "focus") then
+      material = el.tags.key or chart.focus
     elseif us.tab_id ~= "balance" and not (us.tab_id == "focus" and a == "machine_status") then
       return true
     end
@@ -944,13 +953,18 @@ function UI.on_click(e)
       if chart.focus and not Watch.available(player.index, us, chart.focus) then Watch.close(player) end
     end
     UI.refresh(player)
-  elseif a == "sankey_material_tab" and us.tab_id == "sankey" then
+  elseif a == "sankey_material_tab" and (us.tab_id == "sankey" or us.tab_id == "focus") then
     local key, target = el.tags.key, el.tags.target
     if type(key) ~= "string" then return true end
     local kind, name = key:match("^(%a+)/(.+)$")
     if (kind ~= "item" and kind ~= "fluid") or not prototypes[kind][name] then return true end
     if target ~= "focus" and target ~= "balance" then return true end
     local fx = target == "balance" and SK.balance_state(us) or SK.focus_state(us)
+    if us.tab_id == target then
+      local previous = fx.focus
+      if SK.select_focus(fx, key) then refresh_material(player, fx, previous, false) end
+      return true
+    end
     if SK.select_focus(fx, key) then fx.pinned = nil end
     if target == "balance" then us.bal_mode = "flow" end
     us.tab_id = target

@@ -159,7 +159,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   local toolbar_height=c.ssk_bar.style.height
   SK.fill(player,c,us,600,360,false)
   local drawer=assert(c.ssk_selected_material)
-  assert(drawer.tags.key==key and SK.scroll_pane(c).style.width==600
+  assert(drawer.tags.key==key and SK.scroll_pane(c).style.width+12==600
     and c.ssk_bar.style.height==toolbar_height,"narrow selection must overlay the chart without resizing it")
   SK.on_click(event(find(drawer,"deselect")),us)
   SK.fill(player,c,us,600,360,false)

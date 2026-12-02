@@ -487,7 +487,8 @@ do
     end
     return saved_find(q)
   end
-  local Mining = assert(loadfile("scripts/mining_details.lua"))()
+  local env = setmetatable({require=TREQ}, {__index=_G})
+  local Mining = assert(loadfile("scripts/mining_details.lua", "t", env))()
   storage.mining_cache = nil
   game.tick = 5000
   local made1 = Mining.sources_and_uses(1, "item/iron-ore", game.forces.player, false)

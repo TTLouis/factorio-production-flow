@@ -89,7 +89,7 @@ end
 local function base_key(key) return (string.gsub(key, "#.*$", "")) end
 
 local function material_key(n)
-  local key = base_key(n.transport and n.transport.material or n.key)
+  local key = base_key(n.mining_material or (n.transport and n.transport.material) or n.key)
   local kind = key:match("^(%a+)/")
   return (kind == "item" or kind == "fluid") and key or nil
 end
@@ -133,7 +133,16 @@ local function external_supply(n)
   return Tooltip.lines(parts)
 end
 
+local function mining_caption(n)
+  local key = n.mining_material
+  local kind, name = key:match("^(%a+)/(.+)$")
+  local proto = prototypes[kind] and prototypes[kind][name]
+  local material = kind == "group" and (n.ginfo.localised_name or n.ginfo.name) or proto and proto.localised_name or name
+  return Loc("mining-flow-caption", material)
+end
+
 local function display_name(n)
+  if n.mining then return mining_caption(n) end
   if n.transport then return transport_caption(n.transport) end
   if n.caption then return n.caption end
   if n.kind == "group" then return Loc(n.flow_kind == "fluid" and "group-fluid-count" or "group-item-count", n.ginfo.localised_name or n.ginfo.name, #n.members) end
@@ -148,6 +157,7 @@ local function units(n)
 end
 
 local function sprite_for(n)
+  if n.mining then return n.mining_sprite or n.mining_material end
   if n.transport then return n.transport.material end
   if n.sprite then return n.sprite end
   if n.kind == "group" then
@@ -158,6 +168,7 @@ local function sprite_for(n)
 end
 
 local function localised_name(n)
+  if n.mining then return mining_caption(n) end
   if n.transport then return transport_caption(n.transport) end
   if n.caption then return n.caption end
   if n.kind == "group" then return n.ginfo.localised_name or n.ginfo.name end
@@ -185,6 +196,33 @@ local function observed_recipe_icons(player, us)
     end
     return icons[key] or nil
   end
+end
+
+local function mining_tooltip(n, seconds)
+  local parts = { mining_caption(n), "\n", Loc("mining-flow-measured",
+    Loc("history-formatted", fmt(n.mining_rate), units(n)), Sampler.duration(seconds)) }
+  local names = {}
+  for name in pairs(n.mining.resources) do names[#names + 1] = name end
+  table.sort(names)
+  for _, name in ipairs(names) do
+    local row = n.mining.resources[name]
+    local resource = prototypes.entity[name]
+    parts[#parts + 1] = Loc.join("\n", resource and resource.localised_name or name)
+    local drills = {}
+    for drill in pairs(row.drills) do drills[#drills + 1] = drill end
+    table.sort(drills)
+    for _, drill in ipairs(drills) do
+      local proto = prototypes.entity[drill]
+      parts[#parts + 1] = Loc.join("\n", Loc("mining-flow-drills", rt("entity/" .. drill),
+        proto and proto.localised_name or drill, row.drills[drill]))
+    end
+    if row.input then
+      parts[#parts + 1] = Loc.join("\n", Loc("mining-flow-required-fluid", rt(row.input),
+        localised_name({ key = row.input })))
+    end
+  end
+  parts[#parts + 1] = Loc.join("\n", Loc("mining-flow-select"))
+  return Tooltip.lines(parts)
 end
 
 local function ribbon_tooltip(link, recipe_icons)
@@ -556,6 +594,10 @@ local function separate_trail_row(us)
   return us and us.view == "focus" and not us.neighborhood and (us.canvas_w or 900) < 1000
 end
 
+local function separate_focus_actions(us)
+  return separate_trail_row(us) and (us.canvas_w or 900) < SIDEBAR_MIN_W
+end
+
 local function history_controls(row, us, trail_row)
   local divider = row.add { type = "line", direction = "vertical" }
   divider.style.height = ROW_H
@@ -581,7 +623,7 @@ local function history_controls(row, us, trail_row)
   recent.enabled = #items > 1
   -- Pin both ends. Only the middle of the trail yields space to toolbar actions.
   local prefix = us.focus_trail_prefix or {}
-  local available = width - (trail_row and 248 or width < 1200 and 908 or 964)
+  local available = width - (trail_row and 248 or width < 1200 and 944 or 1000)
   row = trail_row or row
   local past_count = #prefix + #back
   local first_recent = 2
@@ -647,6 +689,16 @@ local function machine_action(parent, key)
     tags = { ssk_ui = "machine_status", key = key }, tooltip = Loc("sankey-inspect-machines-that-make-or-use-this") }
 end
 
+local function sidebar_button(row, us)
+  local expanded = not us.sidebar_folded
+  local button = row.add{type="sprite-button", name="ssk_sidebar_toggle", style="tool_button",
+    sprite=expanded and "utility/forward_arrow_black" or "utility/backward_arrow_black",
+    tooltip=expanded and Loc("sankey-hide-overview-details") or Loc("sankey-show-overview-details"),
+    tags={ssk_sk="sidebar_toggle"}}
+  button.toggled = expanded
+  button.enabled = us.view ~= "focus" or us.focus ~= nil
+end
+
 local function focus_toolbar(bar, us, player)
   local main = toolbar_strip(bar, us)
   if us.neighborhood then
@@ -658,7 +710,8 @@ local function focus_toolbar(bar, us, player)
     local trail_row = separate_trail_row(us) and option_row(main.parent, "ssk_trail_row") or nil
     history_controls(main, us, trail_row)
   end
-  local actions = right_group(main, us)
+  local action_row = separate_focus_actions(us) and option_row(main.parent, "ssk_focus_actions") or main
+  local actions = right_group(action_row, us)
   if us.neighborhood then
     actions.add { type = "sprite-button", name = "ssk_watch_action", style = "tool_button", sprite = "utility/warning",
       tags = { ssk_ui = "watch" }, tooltip = Loc("sankey-configure-this-material-s-watch") }
@@ -668,6 +721,7 @@ local function focus_toolbar(bar, us, player)
     enabled = us.focus ~= nil, tags = {ssk_ui = "rate_card"}, tooltip = Loc("rate-card-open")}
   zoom_buttons(actions, true, us.zoom or 1)
   label_toggle(actions, us)
+  if not us.neighborhood then sidebar_button(actions, us) end
   settings_button(actions, us)
 end
 
@@ -685,16 +739,18 @@ function SK.update_balance_actions(panel, us, key, player_index)
   if actions.ssk_rate_card_action then actions.ssk_rate_card_action.enabled = key ~= nil end
 end
 
-local function selection_links(row, key)
+local function selection_links(row, key, focus_key)
   local function pair(name)
     local flow = row.add{type="flow", name=name, direction="horizontal"}
     flow.style.horizontal_spacing, flow.style.vertical_align = 4, "center"
     return flow
   end
-  local focus = pair("ssk_selection_focus")
-  focus.add{type="sprite-button", style="tool_button", sprite="utility/right_arrow",
-    tooltip=Loc("sankey-open-material-in-focus"), tags={ssk_ui="sankey_material_tab", target="focus", key=key}}
-  small(focus, Loc("ui-focus")).style.font = "default-small"
+  if key ~= focus_key then
+    local focus = pair("ssk_selection_focus")
+    focus.add{type="sprite-button", style="tool_button", sprite="utility/right_arrow",
+      tooltip=Loc("sankey-open-material-in-focus"), tags={ssk_ui="sankey_material_tab", target="focus", key=key}}
+    small(focus, Loc("ui-focus")).style.font = "default-small"
+  end
   local balance = pair("ssk_selection_balance")
   balance.add{type="sprite-button", style="tool_button", sprite="utility/list_view",
     tooltip=Loc("sankey-open-material-in-balance"), tags={ssk_ui="sankey_material_tab", target="balance", key=key}}
@@ -793,6 +849,7 @@ local function build_toolbar(bar, us, player)
   if nh > 0 then button(actions, Loc("sankey-show-hidden", nh), "unhide_all") end
   zoom_buttons(actions, false, us.render_zoom or 1)
   label_toggle(actions, us)
+  sidebar_button(actions, us)
   settings_button(actions, us)
   return controls
 end
@@ -860,10 +917,10 @@ local function chain_contains_link(chain, from, to)
     or chain.downstream[from] and chain.downstream[to]) == true
 end
 
-local function highlight(st, key)
-  -- Balance is already scoped to the selected material. Keep its colours
-  -- visible while hovering or pinning a neighbour.
-  if not st.dim_nodes then key = nil end
+local function highlight(st, key, mining_hover)
+  -- Balance keeps the neighborhood visible during ordinary selection and
+  -- hover. Hovering a mining source traces its ribbon into the material.
+  if not st.dim_nodes and not mining_hover then key = nil end
   local chain
   if key then
     st.chains = st.chains or {}
@@ -944,12 +1001,16 @@ local function draw_return_markers(canvas, y, stops, zoom)
   end
 end
 
-local function draw_returns(canvas, L, late, width, show_markers, zoom)
+local function draw_returns(canvas, L, late, width, show_markers, zoom, overview_returns)
   for i, route in ipairs(L.returns or {}) do
     local y = L.return_y + (i - 1) * 28
     local origin = route.sources[1]
-    local sprite = S.return_line(origin.color or origin.ginfo.color)
+    local color = origin.color or origin.ginfo.color
+    local sprite = S.return_line(color)
     local function line(x, top, w, h)
+      if overview_returns then
+        overview_returns[#overview_returns + 1] = {kind="bar", x=x, y=top, w=w, h=h, color=color}
+      end
       local element = add_sprite(canvas, sprite)
       element.ignored_by_interaction = true
       place(element, x * zoom, top * zoom, w * zoom, h * zoom)
@@ -1003,12 +1064,16 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom)
   end
 end
 
-local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons)
+local function chart_selection(us)
+  return us.sel or (us.view == "focus" and us.focus or nil)
+end
+
+local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns)
   st.ribbons = {}
   st.node_visuals = {}
   st.chains = nil
   st.dim_nodes = not us.neighborhood
-  st.selected = us.view == "focus" and us.focus or us.sel
+  st.selected = chart_selection(us)
   if us.neighborhood then st.selected=us.pinned end
   local count = 0
   local cx = L.col_x
@@ -1087,10 +1152,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       pieces = {}
       for _, piece in ipairs(route) do pieces[#pieces + 1] = Geometry.scaled_piece(piece, zoom) end
     end
-    if detailed_ribbons or link.transport then
-      if not tooltips[link] then tooltips[link] = ribbon_tooltip(link, recipe_icons) end
+    if detailed_ribbons or link.transport or link.mining then
+      if not tooltips[link] then
+        tooltips[link] = link.mining and mining_tooltip(link.a, L.seconds) or ribbon_tooltip(link, recipe_icons)
+      end
       hover[#hover + 1] = { pieces = pieces, tip = tooltips[link], from = l.from, to = l.to,
-        tags=link.transport and transport_tags(link.transport) }
+        tags=link.transport and transport_tags(link.transport)
+          or link.mining and { ssk_sk = "ribbon", key = link.to, mining_node = link.from,
+            fx = us.view == "focus", ssk_card_material = material_key(link.a) } }
     end
     if POLY then
       local key = Loc.join(l.from, ">", l.to)
@@ -1137,7 +1206,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       end)
   end
   local markers = player and player.mod_settings["ssk-return-direction-markers"]
-  draw_returns(canvas, L, late, W, markers and markers.value, zoom)
+  draw_returns(canvas, L, late, W, markers and markers.value, zoom, overview_returns)
   -- 3. stubs + node bars (sprites); buttons and labels deferred
   for _, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
@@ -1230,7 +1299,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         tooltip[#tooltip+1]=Loc.join(" ", Loc("selected-material-consumed", localised_name(L.nodes[us.focus])))
         if n.kind~="recipe" then tooltip[#tooltip+1]=Loc("sankey-consumer-production", fmt(n.prod), units(n)) end
       end
-      if not n.transport then
+      if not n.transport and not n.mining then
         if read_balance and (n.kind == "item" or n.kind == "fluid") then
           local key = material_key(n)
           if not balance_tooltips[key] then
@@ -1254,7 +1323,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         tooltip[#tooltip + 1] = Loc.join(docked and "\n" or "\n\n", Loc("rate-card-alt-click"))
       end
       local recipe_info
-      if L.details and not n.transport and not n.is_cell then
+      if L.details and not n.transport and not n.mining and not n.is_cell then
         if n.kind == "recipe" then
           recipe_info = RecipeDetails.recipe(L.details, base_key(n.key):sub(8), fmt)
         elseif n.kind == "item" or n.kind == "fluid" then
@@ -1283,6 +1352,10 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         tooltip=transport_tooltip(n.transport,true)
         details=tooltip
         rate=Loc.join(fmt(n.transport.rate)," ",Loc("history-items-s"))
+      elseif n.mining then
+        tooltip = mining_tooltip(n, L.seconds)
+        details = tooltip
+        rate = Loc.join(fmt(n.mining_rate), " ", units(n))
       end
       local function node_bar(x, y, width, height, color, caption, tags)
         local bar
@@ -1300,7 +1373,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         count = count + 1
       end
       local bar_tags = n.transport and transport_tags(n.transport,n,us)
-        or { ssk_sk = "node", key = n.key, fx = (us.view == "focus"), part = "bar", ssk_card_material = pin_key or nil }
+        or { ssk_sk = "node", key = n.mining_target or n.key, mining_node = n.mining and n.key or nil,
+          mining_target_hover = n.has_mining, fx = (us.view == "focus"), part = "bar",
+          ssk_card_material = pin_key or nil }
       if n.is_cell then
         local half = n.width / 2
         local function stack(segments, side, x)
@@ -1368,12 +1443,13 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         stem.ignored_by_interaction = true
         late[#late + 1] = { n.x, iy, View.NODE_W, View.NODE_W,
           { type = "sprite-button", sprite = sprite_for(n), tooltip = tooltip, style = "slot_button",
-            raise_hover_events = true, tags = n.transport and transport_tags(n.transport,n,us) or
-              { ssk_sk = "node", key = n.key, fx = (us.view == "focus"), ssk_card_material = pin_key or nil } },
+            raise_hover_events = true, tags = n.mining and bar_tags or n.transport and transport_tags(n.transport,n,us) or
+              { ssk_sk = "node", key = n.key, mining_target_hover = n.has_mining,
+                fx = (us.view == "focus"), ssk_card_material = pin_key or nil } },
           toggled = (us.sel == n.key), fill = true, node_icon=n.key }
       end
       local show_label = us.show_labels or n.key == us.sel or n.key == us.pinned
-        or n.kind == "group" or n.transport~=nil
+        or n.kind == "group" or n.transport~=nil or n.mining~=nil
         or (us.view == "focus" and base_key(n.key) == us.focus)
       if detailed and L.label_above then
         late[#late + 1] = { n.x, n.top or (iy - 18), label_w, 16,
@@ -1402,7 +1478,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   -- 4. column headers
   for ci, t in ipairs(L.col_tiers) do
     local heading = L.column_labels and L.column_labels[t] or View.tier_label(t)
-    if us.neighborhood then
+    if t == L.mining_column then
+      heading = Loc("mining-flow-heading")
+    elseif us.neighborhood then
       local center = L.center_ci or 2
       local material=us.focus and localised_name({key=us.focus,kind=us.focus:match("^(%a+)/")}) or Loc("sankey-selected-material")
       heading = ci == center and Loc("sankey-selected-material-2") or ci > center and Loc("uses-material-heading", material)
@@ -1440,7 +1518,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   return count, highlight(st, st.selected)
 end
 
-local function render_overview(side, L, us, paths, chain, width, height, player, managed_scroll, overview_bands)
+local function render_overview(side, L, key, paths, chain, width, height, player, managed_scroll, overview_bands, returns)
   local overview = side.ssk_overview
   if not overview then
     overview = side.add{type="frame", name="ssk_overview", style="inside_deep_frame", direction="vertical"}
@@ -1470,7 +1548,7 @@ local function render_overview(side, L, us, paths, chain, width, height, player,
     outline.style.width, outline.style.height = map_w, map_h
   end
   ribbons.clear()
-  local selected = L.nodes[us.sel]
+  local selected = L.nodes[key]
   local selected_key = selected and selected.key
   if not selected then chain = nil end
   if nodes.tags.key ~= selected_key then
@@ -1528,13 +1606,14 @@ local function render_overview(side, L, us, paths, chain, width, height, player,
         end
       end
     end
+    for _, shape in ipairs(returns) do piece(shape, palette.muted(shape.color)) end
     if chain then draw_paths(true) end
   end
   local previous = {}
   local children = nodes.children
   for i = 1, #children, 2 do
     local widget = children[i].children[1]
-    previous[widget.tags.key] = {widget=widget, reset=children[i + 1]}
+    previous[widget.tags.map_key or widget.tags.key] = {widget=widget, reset=children[i + 1]}
   end
   local function dot(n, active)
     local old = previous[n.key]
@@ -1543,7 +1622,7 @@ local function render_overview(side, L, us, paths, chain, width, height, player,
     local color = dim and palette.DIM or (n.color or n.ginfo.color)
     local sprite = S.bar(color)
     local e = old and old.widget or add_sprite(nodes, sprite, Loc("sankey-overview-jump", display_name(n)))
-    if not old then e.tags = {ssk_sk="overview_jump", key=n.key}
+    if not old then e.tags = {ssk_sk="overview_jump", key=n.mining_target or n.key, map_key=n.mining and n.key or nil}
     elseif e.sprite ~= sprite then e.sprite = sprite end
     local w = math.max(active and 6 or 3, View.NODE_W * scale)
     local h = math.max(active and 7 or 4, n.h * scale)
@@ -1552,7 +1631,7 @@ local function render_overview(side, L, us, paths, chain, width, height, player,
     place(e, x, y, w, h, old and old.reset)
   end
   for _, col in ipairs(L.cols) do
-    for _, n in ipairs(col) do if n.key ~= us.sel then dot(n, false) end end
+    for _, n in ipairs(col) do if n.key ~= key then dot(n, false) end end
   end
   if selected then dot(selected, true) end
   for _, obsolete in pairs(previous) do
@@ -1626,26 +1705,30 @@ local function render_viewport(c, st)
       end
     end
   end
-  local overview = c.ssk_body.ssk_sidebar.ssk_overview
-  local outline = overview.ssk_overview_map.ssk_viewport_outline
-  local scale, ox, oy = v.map_scale, v.map_x, v.map_y
-  local left, top = round(ox + x / v.zoom * scale), round(oy + y / v.zoom * scale)
-  local right = round(ox + math.min(v.content_w, (x + v.w) / v.zoom) * scale)
-  local bottom = round(oy + math.min(v.content_h, (y + v.h) / v.zoom) * scale)
-  local w, h = math.max(1, right - left), math.max(1, bottom - top)
-  local t = math.min(2, w, h)
-  local el = outline.children
-  place(el[1].children[1], left, top, w, t, el[2])
-  place(el[3].children[1], left, top + h - t, w, t, el[4])
-  place(el[5].children[1], left, top, t, h, el[6])
-  place(el[7].children[1], left + w - t, top, t, h, el[8])
+  local side = c.ssk_body.ssk_sidebar
+  if side and v.map_scale then
+    local outline = side.ssk_overview.ssk_overview_map.ssk_viewport_outline
+    local scale, ox, oy = v.map_scale, v.map_x, v.map_y
+    local left, top = round(ox + x / v.zoom * scale), round(oy + y / v.zoom * scale)
+    local right = round(ox + math.min(v.content_w, (x + v.w) / v.zoom) * scale)
+    local bottom = round(oy + math.min(v.content_h, (y + v.h) / v.zoom) * scale)
+    local w, h = math.max(1, right - left), math.max(1, bottom - top)
+    local t = math.min(2, w, h)
+    local el = outline.children
+    place(el[1].children[1], left, top, w, t, el[2])
+    place(el[3].children[1], left, top + h - t, w, t, el[4])
+    place(el[5].children[1], left, top, t, h, el[6])
+    place(el[7].children[1], left + w - t, top, t, h, el[8])
+  end
   local chart = c.ssk_body.ssk_viewport
   v.travel_x, v.thumb_x, v.thumb_w = update_track(chart.ssk_scroll_x, "x", v.w, x, v.max_x)
   v.travel_y, v.thumb_y, v.thumb_h = update_track(chart.ssk_viewport_row.ssk_scroll_y, "y", v.h, y, v.max_y)
 end
 
-local function render_selection(parent, L, us, width, height, player, options, drawer_x)
-  local key, sidx = us.sel, us.sidx or player.surface.index
+local function render_selection(parent, L, us, width, height, player, options, drawer_x, inspector_h)
+  local key, sidx = chart_selection(us), us.sidx or player.surface.index
+  local focus = us.view == "focus"
+  local can_deselect = not focus or (us.sel ~= nil and us.sel ~= us.focus)
   local selected = L.nodes[key]
   local material = key and material_key(selected or {key=key})
   if material then
@@ -1654,7 +1737,8 @@ local function render_selection(parent, L, us, width, height, player, options, d
   end
   local summary = parent.ssk_selected_material
   local has_bars = next(L.nodes) ~= nil
-  if summary and (summary.tags.key ~= key or summary.tags.width ~= width or not key and summary.tags.has_bars ~= has_bars) then
+  if summary and (summary.tags.key ~= key or summary.tags.width ~= width or summary.tags.can_deselect ~= can_deselect
+    or not key and summary.tags.has_bars ~= has_bars) then
     summary.destroy()
     summary = nil
   end
@@ -1663,7 +1747,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
   local text_width = width - 36
   if not summary then
     summary = parent.add{type="frame", name="ssk_selected_material", style="inside_deep_frame", direction="vertical",
-      tags={key=key, width=width, has_bars=has_bars}}
+      tags={key=key, width=width, has_bars=has_bars, can_deselect=can_deselect}}
     summary.style.width, summary.style.padding = width, 8
     summary.style.vertically_stretchable = key ~= nil and not drawer_x
     if key then
@@ -1674,14 +1758,18 @@ local function render_selection(parent, L, us, width, height, player, options, d
       local label = header.add{type="label", style="caption_label", caption=title, tooltip=title}
       label.style.single_line, label.style.maximal_width = false, text_width - 22
       header.add{type="empty-widget", ignored_by_interaction=true}.style.horizontally_stretchable = true
-      header.add{type="sprite-button", style="frame_action_button", sprite="utility/close",
-        tooltip=Loc("sankey-deselect"), tags={ssk_sk="deselect"}}
+      if can_deselect then
+        header.add{type="sprite-button", style="frame_action_button", sprite="utility/close",
+          tooltip=Loc("sankey-deselect"), tags={ssk_sk="deselect"}}
+      end
       local row = option_row(summary, "ssk_selection_actions")
       row.style.top_margin = 2
-      if material then selection_links(row, material) end
+      if material then selection_links(row, material, focus and us.focus or nil) end
       row.add{type="empty-widget", ignored_by_interaction=true}.style.horizontally_stretchable = true
-      row.add{type="sprite-button", name="ssk_selection_more", style="tool_button", sprite="utility/expand_dots",
-        tags={ssk_sk="selection_actions"}}
+      if not focus then
+        row.add{type="sprite-button", name="ssk_selection_more", style="tool_button", sprite="utility/expand_dots",
+          tags={ssk_sk="selection_actions"}}
+      end
       local divider = summary.add{type="line", name="ssk_selection_header_divider"}
       divider.style.width, divider.style.top_margin, divider.style.bottom_margin = text_width, 2, 2
     else
@@ -1701,18 +1789,20 @@ local function render_selection(parent, L, us, width, height, player, options, d
   if not key then return end
   if drawer_x then
     -- Cancel the drawer's height so opening a selection leaves the chart in place.
-    local top, drawer_height = -height + 4, height - 8
+    local top, drawer_height = -height + 4, inspector_h - 8
     summary.style.height, summary.style.left_margin = drawer_height, drawer_x
     summary.style.top_margin, summary.style.bottom_margin = top, -(top + drawer_height)
     summary.visible = not us.settings_open
   end
 
+  local pane = summary.ssk_selected_scroll
   local more = summary.ssk_selection_actions.ssk_selection_more
   local menu_open = selected ~= nil and us.selection_actions == key
-  local newly_opened = menu_open and not more.toggled
-  more.enabled, more.toggled = selected ~= nil, menu_open
-  more.tooltip = Loc(selected and "sankey-selection-actions" or "sankey-selection-actions-unavailable")
-  local pane = summary.ssk_selected_scroll
+  local newly_opened = more and menu_open and not more.toggled
+  if more then
+    more.enabled, more.toggled = selected ~= nil, menu_open
+    more.tooltip = Loc(selected and "sankey-selection-actions" or "sankey-selection-actions-unavailable")
+  end
   local menu = pane.ssk_selection_menu
   if menu and (not selected or menu.tags.group ~= selected.group or menu.tags.layout ~= us.layout) then
     menu.destroy()
@@ -1766,13 +1856,14 @@ end
 -- st: runtime per-player render state (ribbon element refs for hover)
 local function rstate(pi, view)
   storage.sk_render = storage.sk_render or {}
-  local k = (view == "focus") and (Loc.join(pi, ":focus")) or pi
+  local k = view == "focus" and (pi .. ":focus") or pi
   storage.sk_render[k] = storage.sk_render[k] or { ribbons = {} }
   return storage.sk_render[k]
 end
 
 function SK.toolbar_height(us)
-  return 2 * STRIP_PAD_Y + FIRST_ROW_H + (separate_trail_row(us) and ROW_H + STRIP_PAD_Y or 0)
+  local extra_rows = separate_focus_actions(us) and 2 or separate_trail_row(us) and 1 or 0
+  return 2 * STRIP_PAD_Y + FIRST_ROW_H + extra_rows * (ROW_H + STRIP_PAD_Y)
 end
 
 -- c: tab content (vertical flow). full=false keeps the scroll-pane (and its scroll position).
@@ -1785,7 +1876,7 @@ end
 function SK.pan_to(player, c, us, x, y)
   local st = rstate(player.index, us.view)
   local v = st.viewport
-  if not (v and c and c.valid and c.ssk_body and c.ssk_body.ssk_sidebar) then return false end
+  if not (v and c and c.valid and c.ssk_body and c.ssk_body.ssk_viewport) then return false end
   x, y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
   if x == v.x and y == v.y then return true end
   SK.clear_hover(player.index)
@@ -1806,6 +1897,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   SK.defaults(us)
   local keep_controls = (only_auto or refresh_graph) and not full
   local full_chart = not source and us.view ~= "focus" and not us.neighborhood
+  local focus_chart = not source and us.view == "focus" and not us.neighborhood
+  local sidebar_chart = full_chart or focus_chart
+  local expanded = sidebar_chart and not us.sidebar_folded and (not focus_chart or us.focus ~= nil)
   local compact_toolbar = full_chart and W < COMPACT_TOOLBAR_W
   local layout_height = viewH
   if compact_toolbar then viewH = math.max(100, viewH - ROW_H) end
@@ -1816,22 +1910,22 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   -- A cell chart fills its plot; a scrollbar takes width only while one is needed.
   local cell_chart = scalable_chart and not full_chart
   local inspector_w = math.min(INSPECTOR_W, W - 16)
-  local sidebar_w = full_chart and W >= SIDEBAR_MIN_W and INSPECTOR_W or 0
+  local sidebar_w = expanded and W >= SIDEBAR_MIN_W and INSPECTOR_W or 0
   local chart_w = W - (sidebar_w > 0 and sidebar_w + 8 or 0)
   local with_sidebar = sidebar_w > 0
   local band_setting = settings.global["ssk-sankey-overview-bands"]
   local overview_bands = with_sidebar and (not band_setting or band_setting.value)
-  local drawer_x = full_chart and not with_sidebar and W - inspector_w - 4
   local setting = player.mod_settings["ssk-live-sankey-overview"]
-  local managed_scroll = with_sidebar and setting ~= nil and setting.value == true
+  local managed_scroll = sidebar_chart and setting ~= nil and setting.value == true
+  local drawer_x = expanded and not with_sidebar and W - inspector_w - (managed_scroll and SCROLLBAR or 4)
   local body = c.ssk_body
-  if full or not SK.scroll_pane(c) or (body ~= nil) ~= with_sidebar
+  if full or not SK.scroll_pane(c) or (body ~= nil) ~= sidebar_chart
     or (body and (body.ssk_viewport ~= nil) ~= managed_scroll) then
     c.clear()
     c.add { type = "scroll-pane", name = "ssk_bar", style = "naked_scroll_pane", horizontal_scroll_policy = "auto", vertical_scroll_policy = "auto" }
     c.ssk_bar.style.height = SK.toolbar_height()
-    local body = c
-    if with_sidebar then
+    body = c
+    if sidebar_chart then
       body = c.add{type="flow", name="ssk_body", direction="horizontal"}
       body.style.horizontal_spacing = 8
     end
@@ -1844,7 +1938,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     end
     local sp = row.add { type = "scroll-pane", name = "ssk_sp", style = "naked_scroll_pane",
                        horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
-    sp.style.horizontally_stretchable = not full_chart
+    sp.style.horizontally_stretchable = not sidebar_chart
     sp.style.height = viewH
     local canvas = sp.add { type = "flow", name = "ssk_canvas", direction = "vertical" }
     canvas.style.vertical_spacing = 0
@@ -1852,39 +1946,71 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       scroll_track(row,"y")
       scroll_track(chart,"x")
     end
-    if with_sidebar then body.add{type="flow", name="ssk_sidebar", direction="vertical"} end
+  end
+  local side = body and body.ssk_sidebar
+  if with_sidebar and not side then
+    side = body.add{type="flow", name="ssk_sidebar", direction="vertical"}
+  elseif side and not with_sidebar then
+    side.destroy()
+    side = nil
+  end
+  if c.ssk_selected_material and (not drawer_x or not chart_selection(us)) then
+    c.ssk_selected_material.destroy()
   end
   c.ssk_bar.visible = not source
   c.ssk_bar.style.width = W
   us.toolbar_width = W
   local pane = SK.scroll_pane(c)
-  pane.style.height = viewH
   pane.vertical_scroll_policy = managed_scroll and "never" or cell_chart and "auto" or "auto-and-reserve-space"
-  if full_chart then pane.style.width = chart_w end
+  if sidebar_chart then pane.style.width = managed_scroll and chart_w - SCROLLBAR or chart_w end
   if not full_chart then c.ssk_bar.style.height = SK.toolbar_height(us) end
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
+  local st = rstate(player.index, us.view)
   if us.view == "focus" and not us.focus then
     if not keep_controls or #c.ssk_bar.children==0 then
       focus_toolbar(c.ssk_bar, us, player)
       settings_panel(c, us, nil, W, viewH)
     end
+    pane.style.height = viewH
+    local empty_w, empty_h = chart_w - SCROLLBAR, viewH - 4
+    local prompt = canvas.ssk_focus_prompt
+    if keep_controls and prompt and prompt.tags.width == empty_w and prompt.tags.height == empty_h then return end
     canvas.clear()
+    st.viewport, us.chart_viewport = nil, nil
+    canvas.style.left_margin, canvas.style.top_margin = 0, 0
+    canvas.style.width, canvas.style.height = empty_w, empty_h
+    pane.horizontal_scroll_policy = "never"
+    if c.ssk_size_notice then c.ssk_size_notice.destroy() end
+    us.oversized = false
+    pane.horizontal_scroll_policy = "never"
+    if managed_scroll then
+      body.ssk_viewport.ssk_scroll_x.visible = false
+      body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = false
+    end
     Canvas.clear(player.index)
-    local l = canvas.add { type = "label", caption = us.neighborhood and Loc("sankey-select-an-item-or-fluid-from-the") or Loc("sankey-pick-an-item-or-fluid-above-or") }
+    local l = canvas.add { type = "label", name = "ssk_focus_prompt", tags={width=empty_w, height=empty_h},
+      caption = us.neighborhood and Loc("sankey-select-an-item-or-fluid-from-the") or Loc("sankey-pick-an-item-or-fluid-above-or") }
     l.style.single_line = false
     place(l, 24, 40, math.max(100, W - 48), 60)
     return
   end
   -- A cell chart lays out inside the width left beside a vertical scrollbar,
   -- so the bar never forces horizontal scrolling; the backdrop still fills the plot.
-  local layout_w = cell_chart and chart_w - SCROLLBAR or chart_w
-  local L, model, unchanged = View.build(player, us, layout_w, layout_height, source, only_auto and not full and #canvas.children > 0)
-  local inspector = full_chart and (with_sidebar and c.ssk_body.ssk_sidebar or c)
+  local layout_w = (cell_chart or focus_chart) and chart_w - SCROLLBAR or chart_w
+  local layout_changed = sidebar_chart and (us.chart_layout_width ~= layout_w or us.chart_layout_height ~= layout_height)
+  if sidebar_chart then
+    if layout_changed then us.layout_snapshot = nil end
+    us.chart_layout_width, us.chart_layout_height = layout_w, layout_height
+  end
+  local L, model, unchanged = View.build(player, us, layout_w, layout_height, source,
+    only_auto and not full and not layout_changed and #canvas.children > 0)
+  local inspector = expanded and (side or c)
+  local inspector_h = drawer_x and us.chart_viewport and us.chart_viewport.h or viewH
   local function update_inspector(layout, read_balance, recipe_icons, fresh)
     local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
       recipe_icons=recipe_icons, plot_height=100, recipe_tables=true, player=player, fresh=fresh}
-    render_selection(inspector, layout, us, inspector_w, viewH, player, options, drawer_x)
+    render_selection(inspector, layout, us, inspector_w, viewH, player, options, drawer_x, inspector_h)
   end
   if not L then
     -- The history clock advances even when every rate and ribbon on the chart is unchanged.
@@ -1910,9 +2036,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     update_size_notice(notice, L.budget)
     if L.budget then
       viewH = math.max(100, viewH - 24)
-      pane.style.height = viewH
     end
   end
+  pane.style.height = viewH
   local zoom = 1
   if scalable_chart then
     zoom = us.chart_zoom or 1
@@ -1930,7 +2056,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local strip = c.ssk_bar.ssk_toolbar_strip
   local rows = strip and strip.ssk_toolbar_rows
   local compact = rows and rows.ssk_toolbar_compact
-  local controls = rows and (compact or rows.ssk_toolbar_main)
+  local controls = rows and (compact or rows.ssk_focus_actions or rows.ssk_toolbar_main)
   local toolbar_changed = full_chart and (compact_toolbar ~= (compact ~= nil) or not (controls and controls.ssk_toolbar_middle))
   if not source and (not keep_controls or size_changed or not controls or toolbar_changed) then
     controls = build_toolbar(c.ssk_bar, us, player)
@@ -1962,8 +2088,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local height = math.ceil(L.content_h * zoom)
   local inner_w = managed_scroll and chart_w - SCROLLBAR
     or cell_chart and chart_w - (height > viewH - 4 and SCROLLBAR or 0)
-    or scalable_chart and chart_w - 18 or chart_w
+    or scalable_chart and chart_w - 18 or focus_chart and layout_w or chart_w
   local inner_h = managed_scroll and viewH - (width > inner_w and SCROLLBAR or 0) or viewH - 4
+  inspector_h = drawer_x and managed_scroll and inner_h or viewH
   local CW = math.max(inner_w, width)
   local CH = math.max(inner_h, height)
   canvas.style.width = CW
@@ -1971,18 +2098,19 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   pane.horizontal_scroll_policy = (not managed_scroll and CW > inner_w) and "auto" or "never"
   if managed_scroll then
     pane.style.width, pane.style.height = inner_w, inner_h
-    c.ssk_body.ssk_viewport.ssk_scroll_x.visible = width > inner_w
+    body.ssk_viewport.ssk_scroll_x.visible = width > inner_w
+    body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = true
   end
   local nn = 0
   for _ in pairs(L.nodes) do nn = nn + 1 end
-  local recipe_icons = full_chart and nn > 0 and observed_recipe_icons(player, us)
+  local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
   local paths = {}
+  local overview_returns = overview_bands and {} or nil
   local chain
-  local st = rstate(player.index, us.view)
   st.viewport = nil
-  if full_chart and not managed_scroll then us.chart_viewport = nil end
+  if sidebar_chart and not managed_scroll then us.chart_viewport = nil end
   local read_balance
-  if not source and model and model.used and model.rates and (nn > 0 or (full_chart and us.sel)) then
+  if not source and model and model.used and model.rates and (nn > 0 or (inspector and chart_selection(us))) then
     read_balance = Balance.material_reader(us.sidx or player.surface.index, model, true)
   end
   if nn == 0 then
@@ -1996,17 +2124,17 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     local l = canvas.add { type = "label", caption = source and source.empty or caption }
     l.style.single_line = false
     local empty_width = chart_w - 48
-    if drawer_x and us.sel and not us.settings_open then
+    if drawer_x and chart_selection(us) and not us.settings_open then
       empty_width = drawer_x - 32
       l.visible = empty_width >= 100
     end
     place(l, 24, 40, math.max(100, empty_width), 80)
   else
-    local _, selection = draw(canvas, L, us, st, player, CW, CH, zoom, recipe_icons, read_balance, detailed_ribbons)
+    local _, selection = draw(canvas, L, us, st, player, CW, CH, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns)
     chain = selection
     paths = st.paths
     if not managed_scroll and (us.center_pending or (us.neighborhood and (us.centered_focus ~= us.focus or full))) then
-      local n=L.nodes[us.view=="focus" and us.focus or us.sel]
+      local n=L.nodes[chart_selection(us)]
       do
         local aw, ah=math.min(chart_w-26,CW), math.min(viewH-24,CH)
         local mx=n and (n.x+View.NODE_W/2)*zoom or (us.fit_pending and aw/2 or width/2)
@@ -2021,34 +2149,33 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       us.fit_pending=nil
     end
   end
-  if with_sidebar then
-    local side = c.ssk_body.ssk_sidebar
+  local map_scale, map_x, map_y
+  if side then
     side.style.width, side.style.height, side.style.vertical_spacing = sidebar_w, viewH, 8
-    local map_scale, map_x, map_y = render_overview(side, L, us, paths, chain, sidebar_w, viewH, player,
-      managed_scroll, overview_bands)
-    if managed_scroll then
-      local previous = us.chart_viewport
-      local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h}
-      local x, y = previous and previous.x or 0, previous and previous.y or 0
-      if us.fit_pending or nn == 0 then
-        x, y = 0, 0
-      elseif us.center_pending and not us.zoom_pending then
-        local n = L.nodes[us.sel]
-        x = (n and (n.x + View.NODE_W / 2) * zoom or width / 2) - v.w / 2
-        y = (n and (n.y + n.h / 2) * zoom or height / 2) - v.h / 2
-      elseif previous and previous.zoom ~= zoom then
-        x = (x + previous.w / 2) * zoom / previous.zoom - v.w / 2
-        y = (y + previous.h / 2) * zoom / previous.zoom - v.h / 2
-      end
-      v.x, v.y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
-      st.viewport, us.chart_viewport = v, v
-      v.content_w, v.content_h, v.has_nodes = L.content_w, L.content_h, nn > 0
-      v.map_scale, v.map_x, v.map_y = map_scale, map_x, map_y
-      local overview = side.ssk_overview
-      overview.ssk_overview_map.ssk_viewport_outline.visible = nn > 0
-      render_viewport(c, st)
-      us.center_pending, us.fit_pending = nil, nil
+    map_scale, map_x, map_y = render_overview(side, L, chart_selection(us), paths, chain, sidebar_w, viewH, player,
+      managed_scroll, overview_bands, overview_returns)
+    if managed_scroll then side.ssk_overview.ssk_overview_map.ssk_viewport_outline.visible = nn > 0 end
+  end
+  if managed_scroll then
+    local previous = us.chart_viewport
+    local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h}
+    local x, y = previous and previous.x or 0, previous and previous.y or 0
+    if us.fit_pending or nn == 0 then
+      x, y = 0, 0
+    elseif us.center_pending and not us.zoom_pending then
+      local n = L.nodes[chart_selection(us)]
+      x = (n and (n.x + View.NODE_W / 2) * zoom or width / 2) - v.w / 2
+      y = (n and (n.y + n.h / 2) * zoom or height / 2) - v.h / 2
+    elseif previous and previous.zoom ~= zoom then
+      x = (x + previous.w / 2) * zoom / previous.zoom - v.w / 2
+      y = (y + previous.h / 2) * zoom / previous.zoom - v.h / 2
     end
+    v.x, v.y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
+    st.viewport, us.chart_viewport = v, v
+    v.content_w, v.content_h, v.has_nodes = L.content_w, L.content_h, nn > 0
+    v.map_scale, v.map_x, v.map_y = map_scale, map_x, map_y
+    render_viewport(c, st)
+    us.center_pending, us.fit_pending = nil, nil
   end
   if inspector then update_inspector(L, read_balance, recipe_icons, not only_auto) end
   us.zoom_pending = nil
@@ -2110,6 +2237,7 @@ function SK.select_focus(us, key)
   if us.focus then table.insert(us.focus_hist, us.focus) end
   trim_history(us.focus_hist, us)
   us.focus = key
+  if not us.neighborhood then us.sel = nil end
   us.focus_forward = {}
   return true
 end
@@ -2124,6 +2252,7 @@ function SK.step_history(us, steps)
     if us.focus then to[#to + 1] = us.focus end
     us.focus = table.remove(from)
   end
+  if not us.neighborhood then us.sel = nil end
   return true
 end
 
@@ -2132,6 +2261,7 @@ function SK.on_click(e, us)
   if tags and tags.ssk_ui=="transport_history" then return nil end
   local a = tags and tags.ssk_sk
   if not a then return nil end
+  if a == "ribbon" and tags.mining_node then a = "node" end
   SK.defaults(us)
   local player = game.get_player(e.player_index)
   local pi = player.index
@@ -2139,7 +2269,9 @@ function SK.on_click(e, us)
     us.pinned = us.pinned ~= tags.key and tags.key or nil
   elseif a == "unpin" then us.pinned=nil; if us.view~="focus" then us.sel=nil end
   elseif a == "center_selection" then us.center_pending=true
-  elseif a == "overview_jump" then us.sel, us.center_pending = tags.key, true
+  elseif a == "overview_jump" then
+    us.sel = (us.view ~= "focus" or tags.key ~= us.focus) and tags.key or nil
+    us.center_pending = true
   elseif a == "node" and us.view == "focus" then
     local k = base_key(tags.key)
     if string.sub(k, 1, 6) == "group/" or string.sub(k, 1, 7) == "recipe/" or k == us.focus then return "none" end
@@ -2155,6 +2287,8 @@ function SK.on_click(e, us)
   elseif a == "chart_settings" then
     us.selection_actions = nil
     us.settings_open = not us.settings_open or nil
+  elseif a == "sidebar_toggle" then
+    us.sidebar_folded = not us.sidebar_folded or nil
   elseif a == "selection_actions" then
     us.settings_open = nil
     us.selection_actions = us.selection_actions ~= us.sel and us.sel or nil
@@ -2312,10 +2446,10 @@ function SK.on_hover(e, entering)
   storage.sk_hover=storage.sk_hover or {}
   if entering then storage.sk_hover[e.player_index]=e.element
   elseif storage.sk_hover[e.player_index]==e.element then SK.clear_hover(e.player_index) end
-  if tags.ssk_sk == "ribbon" then return true end
+  if tags.ssk_sk == "ribbon" and not tags.mining_node then return true end
   local st = rstate(e.player_index, tags.fx and "focus" or nil)
-  local key = entering and tags.key or st.selected
-  highlight(st, key)
+  local key = entering and (tags.mining_node or tags.key) or st.selected
+  highlight(st, key, entering and (tags.mining_node or tags.mining_target_hover))
   return true
 end
 

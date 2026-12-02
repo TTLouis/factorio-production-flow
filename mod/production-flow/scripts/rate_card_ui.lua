@@ -8,6 +8,7 @@ local History = require("scripts.history")
 local HistoryUI = require("scripts.history_ui")
 local ForceScope = require("scripts.force_scope")
 local Mining = require("scripts.mining_details")
+local Patches = require("scripts.resource_patches")
 local Model = require("scripts.model")
 local RecipeDetails = require("scripts.recipe_details")
 local Sampler = require("scripts.sampler")
@@ -16,9 +17,11 @@ local Surfaces = require("scripts.surfaces")
 local R = {NAME = "ssk_rate_card"}
 local PINNED = R.NAME .. "_pinned:"
 local MIN_HISTORY_SECONDS = 600
+local PATCH_LIMIT = 8
 
 local function pinned_name(tags)
-  return PINNED .. tags.surface .. ":" .. (tags.cell or 0) .. ":" .. tags.key
+  local tab = tags.tab and tags.tab .. ":" or ""
+  return PINNED .. tab .. tags.surface .. ":" .. (tags.cell or 0) .. ":" .. tags.key
 end
 
 local function is_pinned(card)
@@ -81,14 +84,19 @@ local function update_fold(button, folded)
   button.tooltip = Loc(folded and "rate-card-expand" or "rate-card-fold")
 end
 
-local function mining_columns(row, consuming)
+local function drill_icons(counts)
   local drill_names = {}
-  for name in pairs(row.drills or {}) do drill_names[#drill_names + 1] = name end
+  for name in pairs(counts or {}) do drill_names[#drill_names + 1] = name end
   table.sort(drill_names)
   local drills = {}
   for _, name in ipairs(drill_names) do
-    drills[#drills + 1] = "[entity=" .. name .. "]×" .. row.drills[name]
+    drills[#drills + 1] = "[entity=" .. name .. "]×" .. counts[name]
   end
+  return drills
+end
+
+local function mining_columns(row, consuming)
+  local drills = drill_icons(row.drills)
   local keys = {}
   for key in pairs(row.resource.products) do keys[#keys + 1] = key end
   table.sort(keys)
@@ -103,6 +111,114 @@ local function mining_columns(row, consuming)
   return #drills > 0 and Loc.join_list(drills, "\n") or "0",
     consuming and Loc.join_list(outputs, "\n") or from,
     input_icon .. " → " .. table.concat(icons, " + ")
+end
+
+local function depletion_duration(seconds)
+  if seconds >= 86400 then
+    return Loc("duration-days-hours", math.floor(seconds / 86400), math.floor(seconds % 86400 / 3600))
+  end
+  return Sampler.duration(seconds)
+end
+
+local function patch_section(body, mines, measured, period_caption, units, width, surface, force)
+  local ranked, groups, names = {}, {}, {}
+  local estimated = 0
+  for _, mine in ipairs(mines) do
+    if mine.patches and #mine.patches > 0 then
+      groups[mine.resource.name] = {mine=mine, visible={}}
+      estimated = estimated + mine.estimated
+      for _, patch in ipairs(mine.patches) do ranked[#ranked + 1] = patch end
+    end
+  end
+  if #ranked == 0 then return end
+  table.sort(ranked, Patches.by_rate)
+  local limit = math.min(#ranked, PATCH_LIMIT)
+  local hidden_rate = 0
+  for i, patch in ipairs(ranked) do
+    local group = groups[patch.resource]
+    if not group.ranked then
+      group.ranked = true
+      names[#names + 1] = patch.resource
+    end
+    if i <= limit then
+      group.visible[#group.visible + 1] = patch
+    else
+      hidden_rate = hidden_rate + patch.rate
+    end
+  end
+
+  body.add{type="line"}
+  local section = body.add{type="flow", direction="vertical", name="ssk_rate_card_patches"}
+  section.style.vertical_spacing = 4
+  local function label(parent, caption, style, max_width, tooltip)
+    local element = parent.add{type="label", caption=caption, style=style, tooltip=tooltip}
+    element.style.single_line, element.style.maximal_width = false, max_width or width
+    return element
+  end
+  local function rate(value, unit)
+    return Loc("rate-card-patch-rate", BalanceUI.format_rate(value), unit or units)
+  end
+  label(section, Loc("rate-card-patches"), "caption_label")
+  label(section, Loc("rate-card-patch-comparison", rate(estimated), period_caption, rate(measured)), "grey_label",
+    width, Loc("rate-card-patch-comparison-tooltip"))
+  local row_index = 0
+  for _, name in ipairs(names) do
+    local group = groups[name]
+    label(section, Loc.join("[entity=" .. name .. "] ", group.mine.resource.caption), "semibold_label")
+    for _, patch in ipairs(group.visible) do
+      row_index = row_index + 1
+      local row = section.add{type="flow", direction="horizontal", name="ssk_rate_card_patch_" .. row_index,
+        tags={resource=name, assigned=patch.assigned, working=patch.working, drills=patch.drills,
+          rate=patch.rate, remaining=patch.remaining, depletion=patch.depletion, yield=patch.yield,
+          fluid=patch.fluid, fluid_rate=patch.fluid_rate}}
+      row.style.horizontal_spacing = 6
+      local x, y = math.floor(patch.x), math.floor(patch.y)
+      local button = row.add{type="sprite-button", name="ssk_rate_card_patch_jump", style="tool_button",
+        sprite="utility/map", tooltip=Loc("rate-card-patch-jump", x, y),
+        tags={ssk_rate_card="patch_jump", surface=surface, force=force.index, x=patch.x, y=patch.y}}
+      button.style.width, button.style.height = 24, 24
+      local details = row.add{type="flow", direction="vertical"}
+      local detail_width = width - 30
+      local drills = Loc.join_list(drill_icons(patch.drills), " ")
+      local idle = patch.working == 0
+      local output = idle and Loc("rate-card-patch-idle") or rate(patch.rate)
+      label(details, Loc("rate-card-patch-drills", drills, patch.working, patch.assigned, output),
+        idle and "grey_label" or nil, detail_width)
+      local reserves, tooltip
+      if patch.yield then
+        reserves = Loc("rate-card-patch-yield", string.format("%.0f", patch.yield * 100))
+      else
+        local remaining = BalanceUI.format_rate(patch.remaining)
+        reserves, tooltip = remaining, Loc("rate-card-patch-remaining", remaining)
+        if not idle then
+          local duration = patch.depletion and depletion_duration(patch.depletion)
+          local depletion = duration and Loc("rate-card-patch-depletion", duration) or Loc("rate-card-patch-no-depletion")
+          tooltip = Loc.join(tooltip, "\n", depletion)
+          if duration then
+            reserves = Loc.join(remaining, " · ", Loc("rate-card-patch-time-left", duration))
+          end
+        end
+      end
+      local reserve_label = label(details, Loc.join(Loc("rate-card-patch-location", x, y), " · ", reserves),
+        "grey_label", detail_width, tooltip)
+      reserve_label.style.font = "default-small"
+      if patch.fluid and patch.fluid_rate > 0 then
+        local fluid = RecipeDetails.material_label("fluid/" .. patch.fluid)
+        label(details, Loc("rate-card-patch-fluid", fluid, rate(patch.fluid_rate, Loc("unit-fluid-rate"))),
+          "grey_label", detail_width)
+      end
+    end
+    if #names > 1 then
+      label(section, Loc("rate-card-patch-subtotal", rate(group.mine.estimated)), "grey_label")
+    end
+    if group.mine.partial then
+      label(section, Loc("rate-card-patch-partial", Patches.DRILL_LIMIT), "grey_label")
+    end
+  end
+  if #ranked > limit then
+    label(section, Loc("rate-card-patch-more", #ranked - limit), "grey_label", width,
+      Loc("rate-card-patch-more-tooltip", rate(hidden_rate)))
+  end
 end
 
 local function recipe_table(body, rows, mines, width, consuming, recipe_icons, observed, surface)
@@ -211,8 +327,10 @@ function R.render_body(body, sidx, key, period, width, options)
   end
   local recipe_context = {rates = rates}
   local mined, mining_uses = {}, {}
+  local force
   if not cell then
-    mined, mining_uses = Mining.sources_and_uses(sidx, key, options.player and ForceScope.view(options.player) or ForceScope.force(), options.fresh ~= false)
+    force = options.player and ForceScope.view(options.player) or ForceScope.force()
+    mined, mining_uses = Mining.sources_and_uses(sidx, key, force, options.fresh ~= false, force ~= nil)
   end
   if options.recipe_tables or #mined + #mining_uses > 0 then
     local made_by = RecipeDetails.material_rows(recipe_context, key, false)
@@ -226,6 +344,7 @@ function R.render_body(body, sidx, key, period, width, options)
       local preview_surface = options.player and sidx
       recipe_table(body, made_by, mined, width, false, options.recipe_icons, observed, preview_surface)
       recipe_table(body, used_by, mining_uses, width, true, options.recipe_icons, observed, preview_surface)
+      patch_section(body, mined, row and row.prod, period_caption, units, width, sidx, force)
     end
     return
   end
@@ -246,6 +365,7 @@ local function refresh_card(player, card, us, bring_forward, models, fresh)
   if not game.surfaces[tags.surface] or not material(tags.key) or tags.force and tags.force ~= ForceScope.view_index(player)
     or tags.cell and (not cell or cell.surface_index ~= tags.surface)
     or not pinned and (not us or us.sidx ~= tags.surface
+      or tags.tab and us.tab_id ~= tags.tab
       or tags.cell and (us.tab_id ~= "cells" or not us.cells or us.cells.selected ~= tags.cell)
       or not tags.cell and us.tab_id == "cells") then
     card.destroy()
@@ -300,9 +420,18 @@ function R.refresh(player, us, bring_forward, fresh)
   end
 end
 
-function R.on_click(player, element, us)
-  local action = element.tags.ssk_rate_card
+function R.on_click(player, element, us, close_all)
+  local tags = element.tags
+  local action = tags.ssk_rate_card
   if not action then return false end
+  if action == "patch_jump" then
+    local surface = game.surfaces[tags.surface]
+    if surface and surface.valid and tags.force == ForceScope.view_index(player) then
+      close_all(player)
+      player.set_controller{type=defines.controllers.remote, surface=surface, position={tags.x, tags.y}}
+    end
+    return true
+  end
   local card = element.parent.parent
   if action == "close" then
     card.destroy()
@@ -340,14 +469,16 @@ function R.toggle(player, us, key)
     if not record or record.surface_index ~= surface or #Flow.ids(surface, cell) > 0 then return false end
   end
   local screen = player.gui.screen
-  local tags = {key=key, surface=surface, cell=cell, force=ForceScope.view_index(player)}
+  local tab = (us.tab_id == "sankey" or us.tab_id == "focus") and us.tab_id or nil
+  local tags = {key=key, surface=surface, cell=cell, tab=tab, force=ForceScope.view_index(player)}
   local pinned = screen[pinned_name(tags)]
   if pinned then
     pinned.bring_to_front()
     return true
   end
   local previous = screen[R.NAME]
-  if previous and previous.tags.key == key and previous.tags.surface == surface and previous.tags.cell == cell then
+  if previous and previous.tags.key == key and previous.tags.surface == surface
+    and previous.tags.cell == cell and previous.tags.tab == tab then
     return R.close(player)
   end
   R.close(player)

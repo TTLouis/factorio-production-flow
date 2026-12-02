@@ -1205,7 +1205,7 @@ function T.tick(UI, Sampler)
     UI.refresh(player,false,false,true)
     local bar=find_named(root,"ssk_bar")
     local chart=bar.parent
-    local toolbar_h,chart_h=bar.style.minimal_height,chart.ssk_sp.style.minimal_height
+    local toolbar_h,chart_h=bar.style.minimal_height,SK.scroll_pane(chart).style.minimal_height
     assert(not chart.ssk_settings,"Chart settings should start closed")
     local list_before=find_named(root,"ssk_bal_root")
     if list_before then
@@ -1213,7 +1213,7 @@ function T.tick(UI, Sampler)
     end
     UI.on_click{player_index=player.index,element=find_action(root,"chart_settings")}
     assert(chart.ssk_settings and find_action(chart.ssk_settings,"f_heights"),"Chart settings did not open")
-    assert(bar.style.minimal_height==toolbar_h and chart.ssk_sp.style.minimal_height==chart_h,"Chart settings moved the chart")
+    assert(bar.style.minimal_height==toolbar_h and SK.scroll_pane(chart).style.minimal_height==chart_h,"Chart settings moved the chart")
     if list_before then assert(list_before.valid,"Chart settings rebuilt Balance list") end
     UI.on_closed{player_index=player.index,element=root}
     assert(root.valid and not chart.ssk_settings and player.opened==root,"Esc must close chart settings before the window")

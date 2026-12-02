@@ -13,7 +13,9 @@ if len(sys.argv) == 1:
     suite = unittest.defaultTestLoader.discover(str(TESTS), pattern="localization_test.py")
     if not unittest.TextTestRunner(verbosity=1).run(suite).wasSuccessful():
         raise SystemExit(1)
-(TESTS / "out").mkdir(exist_ok=True)
+no_output = os.environ.get("PRODUCTION_FLOW_NO_TEST_OUTPUT") == "1"
+if not no_output:
+    (TESTS / "out").mkdir(exist_ok=True)
 sys.path.insert(0, str(TESTS / ".runtime"))
 try:
     from lupa.lua52 import LuaRuntime
@@ -21,6 +23,7 @@ except ImportError:
     raise SystemExit("Install Lua support: python -m pip install --target tests/.runtime lupa")
 
 lua = LuaRuntime()
+lua.globals().NO_TEST_OUTPUT = no_output
 lua.globals().TEST_LOCALE = lua.table_from(catalog)
 lua.globals().LOC = lua.execute((TESTS / "locale_test_support.lua").read_text(encoding="utf-8"))(lua.globals().TEST_LOCALE)
 check = lua.eval("function(s,n) local f,e=load(s,n); if not f then error(e) end end")

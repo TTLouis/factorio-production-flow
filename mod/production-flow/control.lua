@@ -44,6 +44,7 @@ end
 -- Re-baseline statistics because the engine may combine cumulative counters.
 if defines.events.on_forces_merged then
   script.on_event(defines.events.on_forces_merged, function(e)
+    Mining.invalidate()
     local teams = storage.force_production
     local source = teams and teams[e.source_index]
     if not source and e.destination ~= game.forces.player and not ForceScope.team(e.destination) then
@@ -89,6 +90,7 @@ end
 
 script.on_init(function() setup(true) end)
 script.on_configuration_changed(function()
+  Mining.invalidate()
   setup(true)
   UI.sanitize_saved_states()
   ForceScope.each(Cells.prune_transport_adjustments)
@@ -136,7 +138,7 @@ script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
   end
   if e.setting == "ssk-sankey-overview-bands" then
     for _, player in pairs(game.connected_players) do
-      UI.on_sankey_ribbon_setting_changed(player)
+      UI.on_sankey_overview_bands_changed(player)
     end
   end
   if e.setting == "ssk-window-seconds" then ForceScope.each(Sampler.init) end
@@ -197,6 +199,17 @@ for _, name in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_e
 end
 -- removals are handled lazily by the sampler (invalid entities are dropped on visit)
 
+if defines.events.on_resource_depleted then
+  script.on_event(defines.events.on_resource_depleted, function(e)
+    if e.entity.valid then Mining.invalidate(e.entity.surface_index) end
+  end)
+end
+if defines.events.on_surface_cleared then
+  script.on_event(defines.events.on_surface_cleared, function(e)
+    Mining.invalidate(e.surface_index, true)
+  end)
+end
+
 local track_cargo = Transfers.available()
 if track_cargo then
   if defines.events.on_space_platform_changed_state then
@@ -223,7 +236,7 @@ script.on_event(defines.events.on_pre_surface_deleted, function(e)
   UI.on_chart_surface_deleted(e.surface_index)
   ForceScope.each(Sampler.on_surface_deleted, e.surface_index)
   ForceScope.each(Cells.on_surface_deleted, e.surface_index)
-  Mining.invalidate(e.surface_index)
+  Mining.invalidate(e.surface_index, true)
   if track_cargo then Transfers.on_surface_deleted(e) end
 end)
 

@@ -95,15 +95,15 @@ for _, tab in ipairs({ "balance", "focus" }) do
   local bar = find(main, function(e) return e.name == "ssk_bar" end)
   local chart = bar.parent
   assert(not fx.settings_open and not chart.ssk_settings, "chart settings should start closed when the window opens")
-  assert(chart.spec.style == "inside_deep_frame" and chart.ssk_sp.spec.style == "naked_scroll_pane", "toolbar and chart must share one vanilla inset")
+  assert(chart.spec.style == "inside_deep_frame" and SK.scroll_pane(chart).spec.style == "naked_scroll_pane", "toolbar and chart must share one vanilla inset")
   assert(action(bar.children[1], "zoom_in") and action(bar.children[1], "show_labels"), "zoom and labels must remain in the front row")
   local gear = action(main, "chart_settings")
   assert(gear.type == "sprite-button" and gear.sprite == "ssk-gear" and not gear.toggled, "Chart settings must be a vanilla gear toggle")
-  local height, chart_height = SK.toolbar_height(fx), chart.ssk_sp.style.height
+  local height, chart_height = SK.toolbar_height(fx), SK.scroll_pane(chart).style.height
   UI.on_click { element = gear, player_index = 1 }
   local panel = chart.ssk_settings
   assert(fx.settings_open and panel and action(bar, "chart_settings").toggled, "Chart settings did not open")
-  assert(SK.toolbar_height(fx) == height and chart.ssk_sp.style.height == chart_height, "Chart settings must not move the chart")
+  assert(SK.toolbar_height(fx) == height and SK.scroll_pane(chart).style.height == chart_height, "Chart settings must not move the chart")
   assert(panel.style.top_margin + panel.style.height + panel.style.bottom_margin == 0, "Chart settings must take no layout height")
   for _, name in ipairs({ "f_heights", "balance_colors", "f_lines", "live", "reflow", "unpin" }) do
     assert(action(panel, name), "Chart settings lack " .. name)

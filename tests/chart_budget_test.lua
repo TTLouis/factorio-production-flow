@@ -63,6 +63,8 @@ local function display(inputs, outputs, rate, automatic)
 end
 local canvas = display(1, 2, 1)
 assert(not chart.oversized and not holder.ssk_size_notice.visible)
+assert(not holder.ssk_body and not holder.ssk_selected_material and not holder.ssk_bar.visible,
+  "Cells charts keep their own toolbar and full-width plot")
 local child = canvas.children[1]
 assert(display(1, 2, 1, true).children[1] == child, "An identical chart must keep its native elements")
 assert(display(1, 2, 2, true).children[1] ~= child, "A change in displayed rates must redraw")

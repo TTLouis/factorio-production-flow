@@ -437,6 +437,14 @@ grouping apply first. The budget prioritizes the selected or pinned material
 and its connections, then ranks other links by their scaled flow. Sampling and
 saved history retain their full scope.
 
+Mining bars attach to the materials that survive the chart filters and limits.
+Their rates come from measured production after accounting for recipes. The
+current drill census determines which resources qualify. Observed receipts
+are reserved where the transport provider cannot establish that the game
+excluded them from production statistics. If receipt history is incomplete or
+other sources share the production statistic, the remaining rate cannot be
+attributed exclusively to drills.
+
 An oversized chart shows a manual-refresh notice. The map setting **Bypass
 Sankey size limit** permits an uncapped draw when a player refreshes or changes
 the chart. The setting applies across the save. Oversized charts stay on manual

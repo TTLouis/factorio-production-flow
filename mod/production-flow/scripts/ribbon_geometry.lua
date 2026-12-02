@@ -145,6 +145,12 @@ function G.route(l, xa, xb, ya, yb)
   local out, t = {}, l.t
   if xb <= xa or t <= 0 then return out end
   local end_x = xb
+  if l.route == "channel" then
+    curve(out, xa, l.curve_x0, ya, l.channel_y, t)
+    G.rect(out, l.curve_x0, l.channel_y, l.curve_x1 - l.curve_x0, t)
+    curve(out, l.curve_x1, xb, l.channel_y, yb, t)
+    return out
+  end
   if l.route == "late" and l.curve_x0 then
     G.rect(out, xa, ya, l.curve_x0 - xa, t)
     xa = l.curve_x0

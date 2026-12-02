@@ -22,6 +22,7 @@ local Default = require("shared.groups_default")
 local palette = require("shared.palette")
 local Geometry = require("scripts.ribbon_geometry")
 local Neighborhood = require("scripts.neighborhood")
+local Mining = require("scripts.mining_details")
 local Transport = require("scripts.transport_flows")
 local RecipeDetails = require("scripts.recipe_details")
 
@@ -276,6 +277,60 @@ local function build_graph(pi, m, us)
   return nodes, links, reversing, by_recipe
 end
 
+-- Attach evidence before display filters. The model's other_src subtracts
+-- gross recipe products. Reconcile catalysts as the stubs do, and include all
+-- reversing outputs regardless of whether their returns can be routed.
+local function measure_mining(nodes, model, reversing, surface, force, crossings)
+  local returned = {}
+  for _, recipe in ipairs(reversing) do
+    for _, output in ipairs(recipe.outputs) do
+      returned[output.to] = (returned[output.to] or 0) + output.rate
+    end
+  end
+  local rates = model.rates and model.rates.nodes or model.residuals
+  for _, key in ipairs(sorted_keys(rates)) do
+    local totals, node = rates[key], nodes[key]
+    local recipe_output = (node and node.shown_in or 0) + (node and node.catalyst_in or 0)
+      + (returned[key] or 0)
+    local crossing = (crossings.materials or {})[key]
+    local imports = crossing and crossing.imports
+    -- Known out-of-statistics receipts are excluded from the residual already.
+    -- For other providers/versions, reserve observed quantities using the
+    -- production sample denominator. Receipts unavailable to transport history
+    -- and other unattributed production cannot be distinguished in these stats.
+    local received = 0
+    if imports and not crossings.receipt_stats_excluded then
+      received = imports.received and model.seconds > 0 and imports.received / model.seconds
+        or imports.received_rate or 0
+    end
+    local rate = (totals.prod or 0) - recipe_output - received
+    if rate > EPS then
+      local sources = Mining.active_sources(surface, key, force)
+      if sources then
+        node = node or { key = key, kind = kind(key), prod = totals.prod, cons = totals.cons or 0,
+          shown_in = 0, loops = {} }
+        node.mining_source = { rate = rate, resources = sources }
+        nodes[key] = node
+      end
+    end
+  end
+end
+
+local function collect_mining(target, source)
+  local mining = source.mining_source
+  if mining then
+    local combined = target.mining_source or { rate = 0, resources = {} }
+    combined.rate = combined.rate + mining.rate
+    for name, row in pairs(mining.resources) do combined.resources[name] = row end
+    target.mining_source = combined
+  end
+  target.catalyst_in = (target.catalyst_in or 0) + (source.catalyst_in or 0)
+  if source.contrib then
+    target.contrib = target.contrib or {}
+    for _, entry in ipairs(source.contrib) do target.contrib[#target.contrib + 1] = entry end
+  end
+end
+
 local function recipe_rows(nodes, links, recipes)
   local materials, shown = {}, {}
   for _, n in pairs(nodes) do
@@ -374,6 +429,7 @@ local function apply_collapse(pi, nodes, links, collapsed)
       g.prod = g.prod + n.prod
       g.cons = g.cons + n.cons
       collect_imports(g, n)
+      collect_mining(g, n)
       table.insert(g.members, k)
       for _, lp in ipairs(n.loops) do table.insert(g.loops, lp) end
     else
@@ -469,6 +525,7 @@ local function apply_overview(pi, nodes, links, opened)
         g.prod = g.prod + n.prod
         g.cons = g.cons + n.cons
         collect_imports(g, n)
+        collect_mining(g, n)
       end
       table.insert(g.members, k)
     else
@@ -825,7 +882,12 @@ function V.build(player, us, W, viewH, source, automatic)
   else
     m = Model.build(sidx, us.period)
     nodes, links, reversing, recipes = build_graph(pi, m, us)
-    add_transport(nodes, links, Transport.query(ForceScope.view(player), game.surfaces[sidx], game.tick, us.period, { skip_events = true }))
+    if not us.is_cell_chart then
+      local force, surface = ForceScope.view(player), game.surfaces[sidx]
+      local crossings = Transport.query(force, surface, game.tick, us.period, { skip_events = true })
+      measure_mining(nodes, m, reversing, surface, force, crossings)
+      add_transport(nodes, links, crossings)
+    end
   end
   local ff = player.mod_settings["ssk-fluid-scale"].value
   local focused
@@ -835,7 +897,10 @@ function V.build(player, us, W, viewH, source, automatic)
   else focused = (us.view == "focus") and apply_focus(nodes, links, us) end
   if not focused then apply_preset(pi, nodes, links, us.preset) end
   drop_nodes(nodes, links, function(k)
-    return k == us.focus or not us.hidden[k] and not (nodes[k].transport and us.hidden[nodes[k].transport.material])
+    local n = nodes[k]
+    return k == us.focus or not us.hidden[k]
+      and not (n.mining_source and n.group_key and us.hidden[n.group_key])
+      and not (n.transport and us.hidden[n.transport.material])
   end)
   local kmap
   if us.view == "overview" then
@@ -936,11 +1001,19 @@ function V.build(player, us, W, viewH, source, automatic)
     for _, c in ipairs(n.contrib or {}) do
       for _, from in ipairs(c.via) do
         local f = (kmap or {})[from] or from
-        if links[f .. ">" .. n.key] or looped[f] then shown = shown + c.rate; break end
+        -- Grouping removes self-links, but their production is still accounted for.
+        if links[f .. ">" .. n.key] or looped[f] or (n.kind == "group" and f == n.key) then
+          shown = shown + c.rate
+          break
+        end
       end
     end
-    n.stub_in = (n.kind == "item" or n.kind == "fluid")
-      and math.max(0, n.prod - shown - (n.return_in or 0) - cat_in) or 0
+    local available = math.max(0, n.prod - shown - (n.return_in or 0) - cat_in)
+    local mining_rate = n.mining_source and math.min(n.mining_source.rate, available) or 0
+    n.mining_rate = mining_rate > EPS and mining_rate or nil
+    n.stub_in = (n.kind == "item" or n.kind == "fluid" or n.mining_source)
+      and math.max(0, available - (n.mining_rate or 0)) or 0
+    if n.mining_rate then n.accounted_prod = n.prod - available end
     if n.stub_out < EPS then n.stub_out = 0 end
     local key = n.group_key or n.key
     local measured = lab_inputs[key] and m.residuals[key]
@@ -1030,7 +1103,7 @@ function V.build(player, us, W, viewH, source, automatic)
     end
   end
   if us.split_raw ~= false and not focused then
-    local split = V.split_raw(nodes, link_list, pi, budget)
+    local split = V.split_raw(nodes, link_list, pi, budget, sq, ff)
     for _, route in ipairs(returns) do
       for i, n in ipairs(route.sources) do route.sources[i] = split[n] or n end
       for _, target in ipairs(route.targets) do target.node = split[target.node] or target.node end
@@ -1060,7 +1133,11 @@ function V.build(player, us, W, viewH, source, automatic)
 
   -- Raw inputs can move beside a later-tier consumer, leaving their former
   -- column empty. Compact all aligned column indexes before either layout.
-  if not focused and us.split_raw ~= false then
+  local has_mining = false
+  for _, n in pairs(nodes) do
+    if (n.mining_rate or 0) > 0 then has_mining = true; break end
+  end
+  if (not focused and us.split_raw ~= false) or (us.neighborhood and has_mining) then
     local occupied, remap, compact_tiers = {}, {}, {}
     for _, n in pairs(nodes) do occupied[n.ci] = true end
     for ci, tier in ipairs(col_tiers) do
@@ -1072,6 +1149,45 @@ function V.build(player, us, W, viewH, source, automatic)
     col_tiers = compact_tiers
     for _, n in pairs(nodes) do n.ci = remap[n.ci] end
   end
+  local mining_column
+  if has_mining then
+    for _, n in pairs(nodes) do
+      if n.ci == 1 and (n.mining_rate or 0) > 0 then
+        mining_column = col_tiers[1] - 1
+        table.insert(col_tiers, 1, mining_column)
+        for _, member in pairs(nodes) do member.ci = member.ci + 1 end
+        break
+      end
+    end
+    -- Add satellite nodes after tiering, ranking and raw-lane splitting. Each
+    -- copy gets a local source, so its link is always one column wide.
+    for _, key in ipairs(sorted_keys(nodes)) do
+      local n = nodes[key]
+      local rate = n.mining_rate
+      if rate then
+        local id = "mining/" .. key
+        local w = sq(rate * factor_of(n))
+        local bar = { key = id, kind = "mining", flow_kind = n.flow_kind or n.kind,
+          mining = n.mining_source, mining_target = key,
+          mining_material = n.base or n.group_key or key, mining_sprite = n.members and n.members[1],
+          prod = 0, cons = 0,
+          ins = {}, outs = {}, loops = {}, sin = 0, sout = rate, stub_in = 0, stub_out = 0,
+          w_stub_in = 0, w_stub_out = 0, wvalue = w, mining_rate = rate,
+          tier = col_tiers[n.ci - 1], era = n.era, ci = n.ci - 1,
+          group = n.group, ginfo = n.ginfo, lane = n.lane }
+        local link = { from = id, to = key, a = bar, b = n, rate = rate, w = w, mining = true, details = {} }
+        bar.outs[1] = link
+        n.ins[#n.ins + 1] = link
+        n.sin = n.sin + rate
+        n.has_mining = true
+        local win = n.w_stub_in
+        for _, input in ipairs(n.ins) do win = win + input.w end
+        n.wvalue = math.max(n.wvalue, win)
+        nodes[id], link_list[#link_list + 1] = bar, link
+      end
+      n.mining_source, n.mining_rate, n.accounted_prod = nil, nil, nil
+    end
+  end
   local cols = {}
   for i = 1, #col_tiers do cols[i] = {} end
   for _, k in ipairs(sorted_keys(nodes)) do
@@ -1081,7 +1197,7 @@ function V.build(player, us, W, viewH, source, automatic)
 
   local L = { nodes = nodes, links = link_list, cols = cols, col_tiers = col_tiers, all_tiers = all_tiers,
               seconds = m.seconds, recipe_rates=m.rates and m.rates.recipes or {}, W = W, fluid_factor = ff,
-              column_labels = source and source.columns,
+              column_labels = source and source.columns, mining_column = mining_column, has_mining = has_mining or nil,
               min_t = player.mod_settings["ssk-min-ribbon-px"].value }
   -- Recipe details for bar tooltips: the view's rates and the machines behind
   -- them. A cell's graph brings its own rates and members; its All view has none.
@@ -1122,6 +1238,7 @@ function V.build(player, us, W, viewH, source, automatic)
   local signature = { "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
     us.view or "detail", tostring(us.neighborhood), us.layout or "clean", us.heights or "sqrt", us.lines or "metro",
     tostring(focused and us.zoom or 1), tostring(us.reflow), tostring(L.min_t), tostring(ff) }
+  if has_mining then signature[#signature + 1] = "packed-mining" end
   for _, k in ipairs(sorted_keys(nodes)) do
     local n = nodes[k]
     signature[#signature + 1] = k .. ":" .. n.ci .. ":" .. n.group .. (n.is_cell and ":" .. V.CELL_W or "")
@@ -1168,7 +1285,7 @@ function V.build(player, us, W, viewH, source, automatic)
       end
     end
     L.render_fingerprint = Budget.fingerprint(signature, L, {
-      minimum_evidence, source and source.empty, L.column_labels, L.all_tiers, L.details and L.details.rates,
+      minimum_evidence, has_mining and L.seconds, source and source.empty, L.column_labels, L.all_tiers, L.details and L.details.rates,
       L.details and RecipeDetails.machine_counts(L.details), us.sel, us.pinned, us.show_labels,
       us.chart_zoom, us.chart_fit, us.renderer, us.color_mode, player.display_scale, us.detailed_ribbons,
       player.mod_settings["ssk-return-direction-markers"] and player.mod_settings["ssk-return-direction-markers"].value,
@@ -1199,10 +1316,10 @@ end
 -- raw inputs follow their consumers (D30)
 --   A raw input (Raw lane or a pure-source fluid, nothing drawn flowing into it) is split
 --   into one copy per consuming lane. Each copy sits in that lane, one column before its
---   earliest consumer there, in an Loc("group-inputs") sub-lane. Mining (stub_in) is shared out in
+--   earliest consumer there, in an Loc("group-inputs") sub-lane. Mining and other sources are shared out in
 --   proportion; "other uses" stays on the biggest copy.
 ---------------------------------------------------------------------------
-function V.split_raw(nodes, links, pi, budget)
+function V.split_raw(nodes, links, pi, budget, weight, fluid_factor)
   local split = {}
   for _, key in ipairs(sorted_keys(nodes)) do
     local n = nodes[key]
@@ -1255,6 +1372,17 @@ function V.split_raw(nodes, links, pi, budget)
           c.ginfo = { id = c.group, name = Loc("group-inputs"), super = lane,
                       super_name = sup and sup.name or (n.ginfo and n.ginfo.super_name) or lane,
                       color = n.ginfo.color, order = -1, super_order = sup and Default.super_order[lane] or 99 }
+          if n.mining_rate then
+            local mined = n.mining_rate * share
+            if mined > EPS then
+              c.mining_source, c.mining_rate = n.mining_source, mined
+            else
+              c.stub_in = c.stub_in + mined
+              c.w_stub_in = weight(c.stub_in * (c.kind == "fluid" and fluid_factor or 1))
+            end
+            local accounted = n.accounted_prod
+            c.prod = (n.prod - accounted) * share + (i == 1 and accounted or 0)
+          end
           c.origin_ginfo = n.ginfo
           local wout, win = c.w_stub_out, c.w_stub_in
           for _, l in ipairs(g.links) do l.a, l.from = c, ck; wout = wout + l.w end
@@ -1278,6 +1406,72 @@ end
 --   nodes    = stacked per (sub-lane, column); order = player keys, else barycenter
 ---------------------------------------------------------------------------
 local function center(n) return n.y + n.h / 2 end
+
+-- Treat each mining bar and its target as one vertical position. Merge
+-- satellites into each column in target order, retaining the ordinary order
+-- (including any invisible ribbon slots). A shared order across columns lets
+-- us satisfy all spacing constraints in one top-to-bottom pass.
+function V.pack_mining(cols, nodes, top, gap, compact)
+  local entries, by_node, bars = {}, {}, {}
+  for _, col in pairs(cols) do
+    local y = top
+    for _, n in ipairs(col) do
+      if n.mining then
+        bars[#bars + 1] = n
+      else
+        if compact then
+          n.y, n.top = y + (n.y - n.top), y
+          y = y + n.slot + gap
+        end
+        local entry = { node = n, desired = center(n) }
+        by_node[n] = entry
+        entries[#entries + 1] = entry
+      end
+    end
+  end
+  for _, bar in ipairs(bars) do by_node[nodes[bar.mining_target]].bar = bar end
+  table.sort(entries, function(a, b)
+    if a.desired ~= b.desired then return a.desired < b.desired end
+    return a.node.key < b.node.key
+  end)
+  local next_top, bottom = {}, top
+  for ci, col in pairs(cols) do
+    next_top[ci] = top
+    for i = #col, 1, -1 do col[i] = nil end
+  end
+  local function limit(n)
+    return next_top[n.ci] + center(n) - n.top
+  end
+  local function place(n, y)
+    local offset = center(n) - n.top
+    n.top, n.y = y - offset, y - n.h / 2
+    local edge = n.top + n.slot
+    next_top[n.ci] = edge + gap
+    bottom = math.max(bottom, edge)
+    table.insert(cols[n.ci], n)
+  end
+  for _, entry in ipairs(entries) do
+    local n, bar = entry.node, entry.bar
+    local y = math.max(entry.desired, limit(n))
+    if bar then y = math.max(y, limit(bar)); place(bar, y) end
+    place(n, y)
+  end
+  return bottom
+end
+
+-- Keep the incoming stack contiguous. When there is spare bar height, use it
+-- to bring the mining port as close as possible to the centre.
+function V.mining_input_offset(n, inputs, total, default)
+  if not n.has_mining then return default end
+  local before = 0
+  for _, input in ipairs(inputs) do
+    if (input.link or input).mining then
+      return math.max(0, math.min(n.h - total, (n.h - input.t) / 2 - before))
+    end
+    before = before + input.t
+  end
+  return default
+end
 
 -- skyline packing of items {px0, px1, h} (in order) at BIN px resolution, using each box's
 -- real pixel extent (so boxes that only touch neighbouring columns can't overlap)
@@ -1359,7 +1553,7 @@ local function size_nodes(L, scale)
 end
 
 -- sizes + packing; returns total height
-local function measure(L)
+local function measure(L, mining_packed)
   local ncol = #L.cols
   local cx = L.col_x
   for _, ln in ipairs(L.lane_list) do
@@ -1368,14 +1562,16 @@ local function measure(L)
     for _, sb in ipairs(ln.sub_list) do
       sb.px0 = cx[sb.c0] - V.LANE_LEFT + 10
       sb.px1 = cx[sb.c1] + V.NODE_W + V.LANE_RIGHT - 10
-      local h = 0
-      for _, list in pairs(sb.cols) do
-        local s = -V.GAP_IN
-        for _, n in ipairs(list) do s = s + n.slot + V.GAP_IN end
-        if s > h then h = s end
+      if not mining_packed then
+        local h = 0
+        for _, list in pairs(sb.cols) do
+          local s = -V.GAP_IN
+          for _, n in ipairs(list) do s = s + n.slot + V.GAP_IN end
+          if s > h then h = s end
+        end
+        sb.body = h
       end
-      sb.body = h
-      sb.h = h + (ln.titled and V.SUB_HEAD or 0)
+      sb.h = sb.body + (ln.titled and V.SUB_HEAD or 0)
     end
     local body = pack(ln.sub_list, ncol, V.SUB_GAP)
     ln.h = V.LANE_HEAD + body + V.LANE_PAD
@@ -1401,6 +1597,36 @@ local function place_nodes(L)
       end
     end
   end
+end
+
+local function pack_lane_mining(L)
+  for _, ln in ipairs(L.lane_list) do
+    for _, sb in ipairs(ln.sub_list) do
+      local has_mining
+      for _, list in pairs(sb.cols) do
+        for _, n in ipairs(list) do has_mining = has_mining or n.mining end
+      end
+      sb.packed_top = sb.y0 + (ln.titled and V.SUB_HEAD or 0)
+      if has_mining then
+        sb.body = V.pack_mining(sb.cols, L.nodes, sb.packed_top, V.GAP_IN, true) - sb.packed_top
+      end
+    end
+  end
+  L.H = measure(L, true)
+  for _, ln in ipairs(L.lane_list) do
+    ln.y0 = V.PAD_TOP + ln.y
+    ln.y1 = ln.y0 + ln.h
+    for _, sb in ipairs(ln.sub_list) do
+      sb.y0 = ln.y0 + V.LANE_HEAD + sb.y
+      sb.y1 = sb.y0 + sb.h
+      local dy = sb.y0 + (ln.titled and V.SUB_HEAD or 0) - sb.packed_top
+      for _, list in pairs(sb.cols) do
+        for _, n in ipairs(list) do n.top, n.y = n.top + dy, n.y + dy end
+      end
+      sb.packed_top = nil
+    end
+  end
+  for _, col in ipairs(L.cols) do table.sort(col, function(a, b) return a.top < b.top end) end
 end
 
 local function order_bucket(list, us)
@@ -1505,26 +1731,37 @@ end
 function V.route(L, us, keep_header_level)
   local metro = us.lines == "metro"
   local cx = L.col_x
+  local channel_bottom = L.has_mining and L.H and V.PAD_TOP + L.H
   local function overlap(ci0, ci1, y0, y1)
-    local o = 0
+    local o, mining = 0, false
     for ci = ci0, ci1 do
       for _, n in ipairs(L.cols[ci] or {}) do
         local a = math.max(y0, (n.top or n.y) - 4)
         local b = math.min(y1, (n.top or n.y) + n.slot + 4)
-        if b > a then o = o + (b - a) end
+        if b > a then
+          o = o + (b - a)
+          mining = mining or n.mining ~= nil
+        end
       end
     end
-    return o
+    return o, mining
   end
   for _, l in ipairs(L.links) do
     local ca, cb = l.a.ci, l.b.ci
-    if keep_header_level then
+    if keep_header_level and not l.mining then
       l.route = "late"
       l.curve_x0, l.curve_x1 = l.a.x + V.HEADER_W, l.b.x
     elseif cb - ca > 1 then
-      local late = overlap(ca + 1, cb - 1, l.y1, l.y1 + l.t)
-      local early = overlap(ca + 1, cb - 1, l.y2, l.y2 + l.t)
-      if early < late then
+      local late, late_mining = overlap(ca + 1, cb - 1, l.y1, l.y1 + l.t)
+      local early, early_mining = overlap(ca + 1, cb - 1, l.y2, l.y2 + l.t)
+      if channel_bottom and late_mining and early_mining then
+        -- Neither endpoint offers a clear run past the mining slots. Turn
+        -- in the first and last gaps and reserve a through run below the lanes.
+        l.route = "channel"
+        l.channel_y = channel_bottom + V.GAP_IN
+        channel_bottom = l.channel_y + l.t
+        l.curve_x0, l.curve_x1 = cx[ca + 1], cx[cb - 1] + V.NODE_W
+      elseif (not early_mining and late_mining) or (early_mining == late_mining and early < late) then
         l.route = "early"
         l.curve_x0, l.curve_x1 = cx[ca] + V.NODE_W, cx[ca + 1]
       else
@@ -1539,12 +1776,14 @@ function V.route(L, us, keep_header_level)
     else l.cx0, l.cx1 = l.curve_x0 or (cx[ca] + V.NODE_W), l.curve_x1 or cx[ca + 1] end
   end
 
+  if channel_bottom then L.H = channel_bottom - V.PAD_TOP end
+
   -- Rounded bends keep their width through steep runs in either line mode.
   local gaps = {}
   for _, l in ipairs(L.links) do
     local w = l.cx1 - l.cx0
     local D = math.abs(l.y2 - l.y1)
-    l.ortho = Geometry.steep(w, D, l.t, metro) and Geometry.bend(l.t, D, w) or nil
+    l.ortho = not l.mining and l.route ~= "channel" and Geometry.steep(w, D, l.t, metro) and Geometry.bend(l.t, D, w) or nil
     if l.ortho then
       local g = gaps[l.cx0]
       if not g then g = { x0 = l.cx0, x1 = l.cx1, links = {} }; gaps[l.cx0] = g end
@@ -1723,6 +1962,7 @@ function V.layout(L, us, W, viewH)
     sweep(L, us, false)
   end
   if not us.keep_layout then V.optimise(L, us) end
+  if L.has_mining then pack_lane_mining(L) end
 
   -- ribbon stacking at both ends (ordered by the other end's y), then stubs
   L.clamped = 0
@@ -1730,17 +1970,27 @@ function V.layout(L, us, W, viewH)
   for _, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
       table.sort(n.outs, function(a, b) if a.b.y ~= b.b.y then return a.b.y < b.b.y end return a.to < b.to end)
-      table.sort(n.ins, function(a, b) if a.a.y ~= b.a.y then return a.a.y < b.a.y end return a.from < b.from end)
+      table.sort(n.ins, function(a, b)
+        local ay, by = a.a.y, b.a.y
+        if n.has_mining then ay, by = center(a.a), center(b.a) end
+        if ay ~= by then return ay < by end
+        return a.from < b.from
+      end)
       local off = 0
       for _, l in ipairs(n.outs) do l.y1 = n.y + off; off = off + l.t end
       n.stub_out_y = n.y + off
       off = 0
+      if n.has_mining then
+        local total = n.t_stub_in
+        for _, l in ipairs(n.ins) do total = total + l.t end
+        off = V.mining_input_offset(n, n.ins, total, off)
+      end
       for _, l in ipairs(n.ins) do l.y2 = n.y + off; off = off + l.t end
       n.stub_in_y = n.y + off
     end
   end
 
-  V.route(L, us)
+  V.route(L, us, false)
   V.assign_colors(L, us)
 
   -- remember the automatic order (next refresh starts from it) and the displayed order for ▲/▼
@@ -2078,7 +2328,9 @@ function V.layout_focus(L, us, W, viewH, wide)
   --    one straight run), blocks are compacted with real slot sizes, and the four
   --    alignments (left/right neighbours × top/bottom bias) are balanced.
   local function stack_ports(n, list, total, edge)
-    local y = n.y + ((n.is_cell or n.kind == "via") and 0 or (n.h - total) / 2)
+    local offset = (n.is_cell or n.kind == "via") and 0 or (n.h - total) / 2
+    if edge == "y2" then offset = V.mining_input_offset(n, list, total, offset) end
+    local y = n.y + offset
     for _, sg in ipairs(list) do
       local height = n.is_cell and sg.cell_band_h or sg.t
       sg[edge] = y + (height - sg.t) / 2
@@ -2092,7 +2344,11 @@ function V.layout_focus(L, us, W, viewH, wide)
         n.y = bar_y(n)
         local o, i = outs_of(n), ins_of(n)
         table.sort(o, function(a, b) local ya, yb = mid(a.b), mid(b.b); if ya ~= yb then return ya < yb end return a.to < b.to end)
-        table.sort(i, function(a, b) local ya, yb = mid(a.a), mid(b.a); if ya ~= yb then return ya < yb end return a.from < b.from end)
+        table.sort(i, function(a, b)
+          local ya, yb = mid(a.a), mid(b.a)
+          if ya ~= yb then return ya < yb end
+          return a.from < b.from
+        end)
         n.stub_out_y = stack_ports(n, o, n.tout, "y1")
         n.stub_in_y = stack_ports(n, i, n.tin, "y2")
         if n.is_cell and n.return_fins then
@@ -2294,6 +2550,7 @@ function V.layout_focus(L, us, W, viewH, wide)
   end
 
   -- 5. final port positions after balancing the columns
+  if L.has_mining then H = V.pack_mining(cols, L.nodes, V.PAD_TOP, V.F_GAP) end
   ports()
 
   -- 6. Reserve room for rounded bends that would otherwise be too steep at
@@ -2320,7 +2577,7 @@ function V.layout_focus(L, us, W, viewH, wide)
     local bends = {}
     for _, sg in ipairs(gap_segs[ci] or {}) do
       local drop = math.abs(sg.y2 - sg.y1)
-      if Geometry.steep(width, drop, sg.t, metro) then
+      if not sg.link.mining and Geometry.steep(width, drop, sg.t, metro) then
         sg.ortho = Geometry.bend(sg.t, drop, math.huge)
         if sg.ortho then
           need = need + sg.t + 6

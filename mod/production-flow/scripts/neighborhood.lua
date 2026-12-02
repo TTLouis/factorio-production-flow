@@ -129,6 +129,7 @@ function N.layout(L, us, W, viewH, V)
   for ci, col in ipairs(L.cols) do
     table.sort(col, function(a, b)
       local pa, pb = (us.auto_rank or {})[a.key], (us.auto_rank or {})[b.key]
+      if L.has_mining then pa, pb = pa or math.huge, pb or math.huge end
       if pa and pb and pa ~= pb then return pa < pb end
       return a.key < b.key
     end)
@@ -172,11 +173,19 @@ function N.layout(L, us, W, viewH, V)
       y = y + n.slot + V.F_GAP
     end
   end
+  if L.has_mining then
+    H = math.max(H, V.pack_mining(L.cols, L.nodes, top, V.F_GAP) - top)
+  end
   for _, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
-      table.sort(n.ins, function(a, b) return a.a.y < b.a.y end)
+      table.sort(n.ins, function(a, b)
+        if not n.has_mining then return a.a.y < b.a.y end
+        local ay, by = a.a.y + a.a.h / 2, b.a.y + b.a.h / 2
+        if ay ~= by then return ay < by end
+        return a.from < b.from
+      end)
       table.sort(n.outs, function(a, b) return a.b.y < b.b.y end)
-      local off = (n.h - n.tin) / 2
+      local off = V.mining_input_offset(n, n.ins, n.tin, (n.h - n.tin) / 2)
       for _, l in ipairs(n.ins) do l.y2 = n.y + off; off = off + l.t end
       n.stub_in_y = n.y + off
       off = (n.h - n.tout) / 2

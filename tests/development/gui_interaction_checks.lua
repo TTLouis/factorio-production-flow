@@ -89,9 +89,10 @@ function T.inspect(canvas,scale)
         if found~=e then out.obstructions[#out.obstructions+1]={key=e.tags.key,kind=kind,x=x,y=y,
           received_type=found and found.type or "none",received_key=found and found.tags.key} end
         if kind=="icon" then
-          icons[e.tags.key]=b
+          local key = e.tags.mining_node or e.tags.key
+          icons[key]=b
           local col=columns[b.x] or {};columns[b.x]=col
-          col[#col+1]={key=e.tags.key,x=x,y=y,reachable=found==e}
+          col[#col+1]={key=key,x=x,y=y,reachable=found==e}
         end
       end
     end

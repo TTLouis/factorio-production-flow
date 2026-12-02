@@ -593,7 +593,7 @@ local function capture_rate_card(UI,p,s)
     root.auto_center=true
     UI.refresh(p,false,true)
     local drawer=assert(panel.ssk_selected_material)
-    assert(SK.scroll_pane(panel).style.minimal_width==narrow_width and not panel.ssk_body
+    assert(SK.scroll_pane(panel).style.minimal_width==narrow_width and not panel.ssk_body.ssk_sidebar
       and drawer.tags.key==key and drawer.style.top_margin<0 and card_body(drawer).ssk_card_net_plot)
     s.card_stage='narrow'
   elseif s.card_stage=='scroll_narrow' then

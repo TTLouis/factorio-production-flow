@@ -1,5 +1,7 @@
--- Read current drill targets only when a surface rate card needs mining details.
+-- Cache current drill targets for surface charts and rate cards.
 local Mining = {}
+local Patches = require("scripts.resource_patches")
+local PatchMath = require("scripts.resource_patch_math")
 
 local by_material
 local DRILL_CACHE_TICKS = 300
@@ -32,7 +34,9 @@ local function index_resources()
   return materials
 end
 
-function Mining.invalidate(sidx)
+function Mining.invalidate(sidx, discard)
+  Patches.invalidate(sidx, discard)
+  if not sidx then by_material = nil end
   local cache = storage and storage.mining_cache
   if not cache then return end
   if not sidx then
@@ -45,7 +49,7 @@ function Mining.invalidate(sidx)
   end
 end
 
-local function drill_counts(surface, force, fresh)
+local function drill_census(surface, force, fresh)
   local target_force = force or (game.forces and game.forces.player) or "player"
   local force_key = type(target_force) == "string" and target_force or target_force.index
   local cache_key = surface.index .. ":" .. tostring(force_key)
@@ -55,45 +59,78 @@ local function drill_counts(surface, force, fresh)
     if not cache then cache = {}; storage.mining_cache = cache end
   end
   local entry = cache and cache[cache_key]
-  if entry and entry.surface == surface and game.tick >= entry.tick then
+  if entry and entry.targets and entry.surface == surface and game.tick >= entry.tick then
     local age = game.tick - entry.tick
     if (fresh and age == 0) or (not fresh and age < DRILL_CACHE_TICKS) then
-      return entry.counts
+      return entry
     end
   end
-  local counts = {}
+  local counts, targets = {}, {}
   for _, drill in ipairs(surface.find_entities_filtered{type="mining-drill", force=target_force}) do
     local target = drill.mining_target
     if target and target.valid and target.type == "resource" then
       local types = counts[target.name]
       if not types then types = {}; counts[target.name] = types end
       types[drill.name] = (types[drill.name] or 0) + 1
+      local drills = targets[target.name]
+      if not drills then drills = {}; targets[target.name] = drills end
+      drills[#drills + 1] = drill
     end
   end
+  entry = {tick=game.tick, surface=surface, counts=counts, targets=targets}
   if cache then
     for k, v in pairs(cache) do
       if v.surface and v.surface.valid == false then cache[k] = nil end
     end
-    cache[cache_key] = { tick = game.tick, surface = surface, counts = counts }
+    cache[cache_key] = entry
   end
-  return counts
+  return entry
 end
 
-function Mining.sources_and_uses(sidx, key, force, fresh)
+function Mining.active_sources(surface, key, force)
+  if not by_material then by_material = index_resources() end
+  local definitions = by_material[key]
+  if not definitions or not surface then return end
+  local census = drill_census(surface, force)
+  local sources = {}
+  for name, resource in pairs(definitions) do
+    if resource.products[key] and census.counts[name] then
+      sources[name] = { drills = census.counts[name], input = resource.input }
+    end
+  end
+  if next(sources) then return sources end
+end
+
+function Mining.sources_and_uses(sidx, key, force, fresh, include_patches)
   if not by_material then by_material = index_resources() end
   local made, used = {}, {}
   local definitions = by_material[key]
   local surface = definitions and game.surfaces[sidx]
   if not surface then return made, used end
-  local counts = drill_counts(surface, force, fresh)
+  local census = drill_census(surface, force, fresh)
   for name, resource in pairs(definitions) do
-    local row = {resource=resource, drills=counts[name]}
+    local row = {resource=resource, drills=census.counts[name]}
     if resource.products[key] then made[#made + 1] = row end
     if resource.input == key and row.drills then used[#used + 1] = row end
   end
   local function by_name(a, b) return a.resource.name < b.resource.name end
   table.sort(made, by_name)
   table.sort(used, by_name)
+  if include_patches then
+    for _, row in ipairs(made) do
+      if row.drills then
+        local name = row.resource.name
+        local snapshots, partial = Patches.read(surface, force, name, census.targets[name])
+        local amount, eligible = PatchMath.product(prototypes.entity[name].mineable_properties, key)
+        row.patches, row.partial, row.estimated = {}, partial, 0
+        for _, snapshot in ipairs(snapshots) do
+          local rate = snapshot.output * amount + snapshot.productivity * eligible
+          row.patches[#row.patches + 1] = setmetatable({rate=rate}, {__index=snapshot})
+          row.estimated = row.estimated + rate
+        end
+      end
+    end
+  end
   return made, used
 end
 

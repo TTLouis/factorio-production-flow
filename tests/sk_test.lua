@@ -11,6 +11,7 @@ end
 local function canvas() return find(player.gui.screen, function(e) return e.name == "ssk_canvas" end)[1] end
 local function info() local L=TREQ("scripts.view").build(player,storage.ui[1],1200,800);return string.format("%d flows · %.0f s recorded",#L.links,L.seconds) end
 local function dumpc(path)
+  if NO_TEST_OUTPUT then return end
   local cv = canvas(); local f = io.open(path, "w")
   f:write(string.format("canvas %d %d 0\n", cv.style.width, cv.style.height))
   for _, e in ipairs(cv.children) do local s = e.style

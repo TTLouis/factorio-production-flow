@@ -1,7 +1,12 @@
 -- Injected into the private reporter-save mod copy only. Uses the factory's
 -- actual sampler/history; it never substitutes production rates or recipes.
 local T = {}
+local Util = require("util")
 local SK = require("scripts.sankey_ui")
+local Mining = require("scripts.mining_details")
+local Model = require("scripts.model")
+local View = require("scripts.view")
+local ForceScope = require("scripts.force_scope")
 local Check = require("scripts.gui_interaction_checks")
 local Canvas = require("scripts.canvas")
 local Config = require("scripts.modded_gui_config")
@@ -11,9 +16,20 @@ local PERIOD = Config.period or 600
 local WARM_SECONDS = Config.warm_seconds or 600
 local RESOLUTION = Config.resolution or { 2560, 1440 }
 local cases = {}
-for _, renderer in ipairs({ "poly", "sprites" }) do
-  for _, tab in ipairs({ "balance", "focus", "sankey" }) do
-    cases[#cases + 1] = { tab=tab, renderer=renderer, name=tab .. "-" .. renderer }
+if Config.inspect then
+  for _, key in ipairs(Config.inspect) do
+    local name = "inspect-" .. key:gsub("[^%w%-]", "-")
+    cases[#cases + 1] = { tab="balance", renderer="sprites", inspect=key, name=name }
+    cases[#cases + 1] = { tab="focus", renderer="sprites", inspect=key, name=name .. "-focus" }
+  end
+else
+  for _, renderer in ipairs({ "poly", "sprites" }) do
+    for _, tab in ipairs({ "balance", "focus", "sankey" }) do
+      cases[#cases + 1] = { tab=tab, renderer=renderer, name=tab .. "-" .. renderer }
+      if tab ~= "balance" then
+        cases[#cases + 1] = { tab=tab, renderer=renderer, folded=true, name=tab .. "-" .. renderer .. "-folded" }
+      end
+    end
   end
 end
 
@@ -205,12 +221,56 @@ local function mining_step(UI, player, state)
       end
     end
     assert(found, "The selected material card did not display the mining row")
+    local patches = {}
+    if expected and not case.consuming then
+      local section = assert(body.ssk_rate_card_patches, "The mined material card has no resource patches section")
+      local first
+      local comparisons = 0
+      local comparison
+      for _, row in ipairs(section.children) do
+        if row.tags.resource then
+          local jump = assert(row.ssk_rate_card_patch_jump, "Patch row is missing its map button")
+          assert(jump.type == "sprite-button" and jump.sprite == "utility/map"
+            and jump.tags.surface == game.surfaces[case.surface].index, "Patch jump targets the wrong surface")
+          local patch = row.tags
+          assert(patch.assigned >= patch.working and patch.rate >= 0, "Patch row has invalid drill totals or rate")
+          assert(patch.remaining or patch.yield, "Patch row has no remaining amount or yield")
+          patches[#patches + 1] = patch
+          first = first or row
+        elseif row.type == "label" then
+          local caption = row.caption
+          if type(caption) == "table" and caption[1] == "production-flow.rate-card-patch-comparison" then
+            comparisons = comparisons + 1
+            assert(row == section.children[2], "The production comparison must directly follow the patch heading")
+            comparison = helpers.table_to_json({caption})
+          end
+        end
+      end
+      assert(first, "The resource patches section has no patch rows")
+      assert(comparisons == 1, "The resource patches section must show one material production comparison")
+      pane.scroll_to_element(section, "top-third")
+      state.mining_comparison = comparison
+    end
     state.mining_capture={key=case.key,surface=case.surface,resource=case.name,fluid=case.fluid,
       consuming=case.consuming,drills=expected and expected.types or {},total=expected and expected.total or 0,
-      screenshot="mining-card-"..index..".png"}
-  else
+      patches=patches,comparison=state.mining_comparison,screenshot="mining-card-"..index..".png"}
+    state.mining_comparison=nil
+  elseif not state.mining_capture.shot then
     local capture=state.mining_capture
     game.take_screenshot{player=player,path="modded-gui/"..capture.screenshot,
+      resolution=RESOLUTION,show_gui=true,force_render=true}
+    capture.shot=true
+    if capture.comparison then
+      local root=player.gui.screen.ssk_main
+      local inspector=assert(find(root,function(e) return e.name=="ssk_selected_material" end))
+      inspector.ssk_selected_scroll.scroll_to_bottom()
+    else
+      state.mining_cards[index],state.mining_capture=capture,nil
+    end
+  else
+    local capture=state.mining_capture
+    capture.bottom_screenshot="mining-card-"..index.."-bottom.png"
+    game.take_screenshot{player=player,path="modded-gui/"..capture.bottom_screenshot,
       resolution=RESOLUTION,show_gui=true,force_render=true}
     state.mining_cards[index],state.mining_capture=capture,nil
   end
@@ -218,27 +278,247 @@ local function mining_step(UI, player, state)
   return true
 end
 
+
+-- Samples drill status over time and compares the patch formula with the engine's flow.
+local function mining_probe_step(player, state, Sampler)
+  local case = state.mining_cases and state.mining_cases[1]
+  if not case or case.consuming then return false end
+  local probe = state.mining_probe
+  if probe and probe.done then return false end
+  local surface = game.surfaces[case.surface]
+  if not probe then
+    probe = {key=case.key, resource=case.name, samples=0, statuses={}, prototypes={}, start_tick=game.tick}
+    state.mining_probe = probe
+    local stats = player.force.get_item_production_statistics(surface)
+    local name = case.key:match("^item/(.+)$")
+    probe.start_output = stats.get_output_count(name)
+    probe.start_input = stats.get_input_count(name)
+    probe.progress, probe.cycles = {}, 0
+  end
+  if (probe.ticks_seen or 0) % 60 ~= 0 then
+    probe.ticks_seen = probe.ticks_seen + 1
+    for _, drill in ipairs(state.mining_probe_drills) do
+      if drill.valid then
+        local id, value = drill.unit_number, drill.mining_progress
+        local last = probe.progress[id]
+        if last and value < last then probe.cycles = probe.cycles + 1 end
+        probe.progress[id] = value
+      end
+    end
+    state.next_tick = game.tick + 1
+    return true
+  end
+  probe.ticks_seen = (probe.ticks_seen or 0) + 1
+  state.mining_probe_drills = {}
+  local resource = prototypes.entity[case.name]
+  local formula, working = 0, 0
+  for _, drill in ipairs(surface.find_entities_filtered{type="mining-drill", force=player.force}) do
+    local target = drill.mining_target
+    if target and target.valid and target.name == case.name then
+      state.mining_probe_drills[#state.mining_probe_drills + 1] = drill
+      local status = drill.status
+      local status_name = "other"
+      for k, v in pairs(defines.entity_status) do if v == status then status_name = k end end
+      probe.statuses[status_name] = (probe.statuses[status_name] or 0) + 1
+      local proto = probe.prototypes[drill.name]
+      if not proto then
+        proto = {mining_speed=drill.prototype.mining_speed, count=0, speed_bonus=0, productivity_bonus=0,
+          drain=drill.prototype.resource_drain_rate_percent}
+        probe.prototypes[drill.name] = proto
+      end
+      if probe.samples == 0 then
+        proto.count = proto.count + 1
+        proto.speed_bonus = proto.speed_bonus + drill.speed_bonus
+        proto.productivity_bonus = proto.productivity_bonus + drill.productivity_bonus
+      end
+      if status == defines.entity_status.working then
+        working = working + 1
+        formula = formula + drill.prototype.mining_speed * (1 + drill.speed_bonus)
+          / resource.mineable_properties.mining_time * (1 + drill.productivity_bonus)
+      end
+    end
+  end
+  probe.samples = probe.samples + 1
+  probe.formula_sum = (probe.formula_sum or 0) + formula
+  probe.working_sum = (probe.working_sum or 0) + working
+  if probe.samples >= 30 then
+    local name = case.key:match("^item/(.+)$")
+    local stats = player.force.get_item_production_statistics(surface)
+    local ticks = game.tick - probe.start_tick
+    probe.measured_rate = (stats.get_output_count(name) - probe.start_output) / (ticks / 60)
+    probe.input_rate = (stats.get_input_count(name) - probe.start_input) / (ticks / 60)
+    probe.cycles_per_second = probe.cycles / (ticks / 60)
+    local function flow(index)
+      return stats.get_flow_count{name=name, category="input", precision_index=index, count=false}
+    end
+    local fpi = defines.flow_precision_index
+    probe.engine_flow = {one_minute=flow(fpi.one_minute), ten_minutes=flow(fpi.ten_minutes), one_hour=flow(fpi.one_hour)}
+    probe.sampler = {}
+    for _, seconds in ipairs({60, 600, 3600}) do
+      local node = Sampler.rates(surface.index, seconds).nodes[case.key]
+      probe.sampler[tostring(seconds)] = node and {prod=node.prod, cons=node.cons} or false
+    end
+    probe.progress, state.mining_probe_drills = nil, nil
+    probe.formula_avg = probe.formula_sum / probe.samples
+    probe.working_avg = probe.working_sum / probe.samples
+    probe.mining_time = resource.mineable_properties.mining_time
+    probe.ticks, probe.done = ticks, true
+    for _, proto in pairs(probe.prototypes) do
+      if proto.count > 0 then
+        proto.speed_bonus = proto.speed_bonus / proto.count
+        proto.productivity_bonus = proto.productivity_bonus / proto.count
+      end
+    end
+    log("MODDED GUI MINING PROBE " .. helpers.table_to_json(probe))
+    return false
+  end
+  state.next_tick = game.tick + 1
+  return true
+end
+
 local function open_case(UI, player, state, case)
   hide_other_screen_roots(player, state)
   if not storage.ui[player.index] then UI.open(player) end
   local us = storage.ui[player.index]
-  us.tab_id, us.surface, us.period = case.tab, state.surface, PERIOD
+  local surface = case.inspect and state.inspect_surfaces[case.inspect] or state.surface
+  local focus_key = case.inspect or state.focus
+  us.tab_id, us.surface, us.period = case.tab, surface, PERIOD
   us.view, us.preset, us.tier_mode = "detail", "all", "depth"
   us.bal_filter, us.bal_group, us.bal_sort = "all", nil, "priority"
   us.bal_mode, us.bal_details = "flow", false
   reset_chart(us, case.renderer)
+  us.view, us.layout = case.view or us.view, case.layout or us.layout
   local balance, focus = SK.balance_state(us), SK.focus_state(us)
   for _, chart in ipairs({ balance, focus }) do
     reset_chart(chart, case.renderer)
-    chart.view, chart.focus, chart.focus_steps, chart.input_depth = "focus", state.focus, 2, 1
+    chart.view, chart.focus, chart.focus_steps, chart.input_depth = "focus", focus_key, 2, 1
     chart.focus_hist, chart.focus_forward = {}, {}
   end
   balance.neighborhood, focus.neighborhood = true, nil
+  us.sidebar_folded, focus.sidebar_folded = nil, nil
+  if case.tab == "sankey" and case.name then us.sel = focus_key end
   local profiler=helpers.create_profiler()
   UI.open(player)
   profiler.stop()
   state.open_profile=tostring(profiler)
+  if case.folded then
+    local button = assert(find(player.gui.screen.ssk_main, function(e) return e.name == "ssk_sidebar_toggle" end))
+    assert(button.toggled and UI.on_click{element=button, player_index=player.index, button=defines.mouse_button_type.left})
+  end
+  if case.inspect and case.tab == "balance" then
+    -- Select the material the way a Balance row's inspect button does.
+    local root = player.gui.screen.ssk_main
+    local button = find(root, function(e)
+      return e.tags and e.tags.ssk_ui == "focus_item" and e.tags.key == case.inspect end)
+    if button then
+      assert(UI.on_click{element=button, player_index=player.index, button=defines.mouse_button_type.left})
+    else
+      SK.select_focus(SK.balance_state(us), case.inspect)
+      UI.refresh(player, false, true)
+    end
+    assert(SK.balance_state(us).focus == case.inspect, "Balance inspector did not select " .. case.inspect)
+  end
   player.gui.screen.ssk_main.bring_to_front()
+end
+
+local mining_chart_cases = {
+  {view="detail", screenshot="sankey-mining.png"},
+  {view="overview", screenshot="sankey-mining-overview.png"},
+}
+
+local function mining_chart_step(UI, player, state)
+  state.mining_charts = state.mining_charts or {}
+  local index = #state.mining_charts + 1
+  local case = mining_chart_cases[index]
+  local pi = player.index
+  local player_settings = settings.get_player_settings(player)
+  local overview_setting = "ssk-live-sankey-overview"
+  if not case then
+    if not state.mining_chart_original then return false end
+    storage.ui[pi], state.mining_chart_original = state.mining_chart_original, nil
+    player_settings[overview_setting] = {value=state.mining_chart_overview_setting}
+    state.mining_chart_overview_setting = nil
+    UI.open(player)
+    state.next_tick = game.tick + 25
+    return true
+  end
+  if state.mining_chart_capture then
+    game.take_screenshot{player=player,path="modded-gui/"..case.screenshot,
+      resolution=RESOLUTION,show_gui=true,force_render=true}
+    state.mining_charts[index] = state.mining_chart_capture
+    state.mining_chart_capture = nil
+    state.next_tick = game.tick + 25
+    return true
+  end
+  if index == 1 then
+    state.mining_chart_original = storage.ui[pi]
+    storage.ui[pi] = Util.table.deepcopy(storage.ui[pi])
+    state.mining_chart_overview_setting = player_settings[overview_setting].value
+    player_settings[overview_setting] = {value=true}
+  end
+  local us = storage.ui[pi]
+  us.overview_open = {}
+  local layout
+  local build = View.build
+  View.build = function(...)
+    local L, model, skipped = build(...)
+    layout = L
+    return L, model, skipped
+  end
+  local ok, err = pcall(open_case, UI, player, state,
+    {tab="sankey", renderer="sprites", layout="lanes", view=case.view})
+  View.build = build
+  assert(ok, err)
+  assert(layout, "Missing rendered mining chart layout")
+  local bars, distances, chosen, best = {}, {}, nil, nil
+  for ci, col in ipairs(layout.cols) do
+    local previous_y, previous_target_y = -math.huge, -math.huge
+    for _, bar in ipairs(col) do
+      if bar.mining then
+        local target = layout.nodes[bar.mining_target]
+        for _, other in ipairs(col) do
+          assert(bar == other or math.min(bar.top + bar.slot, other.top + other.slot)
+            <= math.max(bar.top, other.top) + 1e-6, "Mining slot overlaps " .. other.key)
+        end
+        local y, target_y = bar.y + bar.h / 2, target.y + target.h / 2
+        assert(y > previous_y and target_y > previous_target_y,
+          "Mining ribbons cross in column " .. ci .. " at " .. bar.key)
+        previous_y, previous_target_y = y, target_y
+        local distance = math.abs(y - target_y)
+        assert(distance <= 40, ("%s is %.1f chart pixels from its target"):format(bar.key, distance))
+        bars[#bars + 1] = {key=bar.key,target=target.key,rate=bar.mining_rate,column=ci,
+          bar_y_centre=y,target_y_centre=target_y,distance=distance}
+        distances[#distances + 1] = distance
+        local copper = case.view == "detail" and bar.mining_material == "item/copper-ore"
+        if not best or (copper and not best.copper) or (copper == best.copper and
+          (bar.mining_rate > best.rate or bar.mining_rate == best.rate and bar.key < chosen.key)) then
+          chosen, best = bar, {rate=bar.mining_rate,copper=copper}
+        end
+      end
+    end
+  end
+  assert(chosen or case.view == "overview", "Full Sankey has no measured mining bar to capture")
+  local median, maximum, viewport
+  if chosen then
+    table.sort(distances)
+    local mid = math.floor((#distances + 1) / 2)
+    median = (distances[mid] + distances[math.ceil((#distances + 1) / 2)]) / 2
+    maximum = distances[#distances]
+    local target = layout.nodes[chosen.mining_target]
+    local panel = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_sankey.ssk_chart
+    local v = assert(us.chart_viewport)
+    local left, right = chosen.x * v.zoom, (target.x + View.NODE_W) * v.zoom
+    local top = math.min(chosen.top, target.top) * v.zoom
+    local bottom = math.max(chosen.y + chosen.h, target.y + target.h) * v.zoom
+    assert(SK.pan_to(player,panel,us,(left + right - v.w) / 2,(top + bottom - v.h) / 2))
+    assert(left >= v.x - 1 and right <= v.x + v.w + 1
+      and top >= v.y - 1 and bottom <= v.y + v.h + 1, "Mining pair is outside the capture viewport")
+    viewport = {x=v.x,y=v.y,w=v.w,h=v.h,zoom=v.zoom}
+  end
+  state.mining_chart_capture = {view=case.view,screenshot=case.screenshot,bars=bars,
+    median_distance=median,max_distance=maximum,selected=chosen and chosen.key,viewport=viewport}
+  state.next_tick = game.tick + 25
+  return true
 end
 
 local function overview_paths(panel)
@@ -424,6 +704,29 @@ function T.tick(UI, Sampler)
     state.focus, state.recorded_seconds = choose_material(rates), recorded
     state.focus_rates_at_warmup = rates.nodes[state.focus]
     state.phase, state.next_tick = "open", game.tick + 1
+    if Config.inspect then
+      state.inspect_surfaces, state.inspect_rates, state.inspect_mined = {}, {}, {}
+      for _, key in ipairs(Config.inspect) do
+        local best, activity, mined = state.surface, -1, false
+        for _, candidate in pairs(game.surfaces) do
+          if candidate.name ~= "ssk-canvas" then
+            local node = Sampler.rates(candidate.index, PERIOD).nodes[key]
+            local total = node and ((node.prod or 0) + (node.cons or 0)) or 0
+            local active = false
+            if node and node.prod > 0 and Mining.active_sources(candidate, key, ForceScope.view(player)) then
+              local residual = Model.build(candidate.index, PERIOD).residuals[key]
+              active = (residual and residual.other_src or node.prod) > 1e-4
+            end
+            if (active and not mined) or (active == mined and total > activity) then
+              best, activity, mined = candidate.name, total, active
+            end
+          end
+        end
+        state.inspect_surfaces[key], state.inspect_rates[key], state.inspect_mined[key] = best, activity, mined
+      end
+      log("MODDED GUI INSPECT SURFACES " .. helpers.table_to_json({ surfaces=state.inspect_surfaces,
+        activity=state.inspect_rates }))
+    end
     if Config.persist_warmed~=false then
       state.warmed_save="_autosave-production-flow-modded-warmed.zip"
       game.auto_save("production-flow-modded-warmed")
@@ -465,9 +768,11 @@ function T.tick(UI, Sampler)
       state.viewport = state.viewport or {}
       if viewport_step(UI, player, state) then return end
     end
+    if Config.mining_cards and mining_chart_step(UI,player,state) then return end
     if Config.mining_cards and mining_step(UI,player,state) then return end
+    if Config.mining_cards and mining_probe_step(player,state,Sampler) then return end
     if Config.overview_toolbar and overview_toolbar_step(UI,player,state) then return end
-    if not state.rate_card then
+    if not state.rate_card and not Config.inspect then
       open_case(UI, player, state, {tab="sankey", renderer="sprites"})
       local root = player.gui.screen.ssk_main
       local function material_bar(element, key)
@@ -496,8 +801,10 @@ function T.tick(UI, Sampler)
       state.next_tick = game.tick + 20
       return
     end
-    game.take_screenshot{player=player,path="modded-gui/" .. state.rate_card.screenshot,
-      resolution=RESOLUTION,show_gui=true,force_render=true}
+    if state.rate_card then
+      game.take_screenshot{player=player,path="modded-gui/" .. state.rate_card.screenshot,
+        resolution=RESOLUTION,show_gui=true,force_render=true}
+    end
     local actual_mods = {}
     for name, version in pairs(script.active_mods) do actual_mods[name] = version end
     local result = { cases=state.cases, coverage=state.coverage, saved_coverage=state.saved_coverage, warm_ticks=state.warm_ticks,
@@ -512,7 +819,10 @@ function T.tick(UI, Sampler)
     result.viewport=state.viewport
     result.rate_card=state.rate_card
     result.mining_cards=state.mining_cards
+    result.mining_charts=state.mining_charts
+    result.mining_probe=state.mining_probe
     result.hidden_toolbar=state.hidden_toolbar
+    result.inspect_surfaces, result.inspect_rates = state.inspect_surfaces, state.inspect_rates
     write(player, "results", result)
     state.done = true
     assert(#state.failures == 0, "Reporter native GUI checks failed; see modded-gui/results.json")
@@ -528,10 +838,36 @@ function T.tick(UI, Sampler)
   hide_other_screen_roots(player, state)
   local root = assert(player.gui.screen.ssk_main, "Production Flow closed before native capture")
   root.bring_to_front()
-  local canvas = assert(find(root, function(e) return e.name == "ssk_canvas" end), "Native chart canvas is missing")
+  local tab = root.ssk_inner.ssk_tabs["content_" .. case.tab]
+  local chart = tab.ssk_chart
+  local canvas = assert(chart and SK.scroll_pane(chart).ssk_canvas
+    or find(tab, function(e) return e.name == "ssk_canvas" end), "Native chart canvas is missing")
+  if chart then
+    local fold = assert(find(chart.ssk_bar, function(e) return e.name == "ssk_sidebar_toggle" end))
+    assert(fold.toggled == not case.folded, "Unexpected sidebar fold state")
+    local details = find(chart, function(e) return e.name == "ssk_selected_material" end)
+    assert((details ~= nil) == not case.folded, "Unexpected details pane visibility")
+  end
   local profiler=helpers.create_profiler()
   local result = Check.inspect(canvas, player.display_scale)
   profiler.stop()
+  local mining_nodes = {}
+  local function count_mining(element)
+    local tags = element.tags
+    if tags and tags.mining_node and tags.part == "bar" then mining_nodes[tags.mining_node] = true end
+    for _, child in ipairs(element.children) do count_mining(child) end
+  end
+  count_mining(canvas)
+  result.mining_nodes = 0
+  for _ in pairs(mining_nodes) do result.mining_nodes = result.mining_nodes + 1 end
+  if case.inspect then
+    result.mining_expected = state.inspect_mined[case.inspect]
+    result.selected_mining_node = mining_nodes["mining/" .. case.inspect] == true
+  end
+  if case.tab == "sankey" and not Config.viewport and result.mining_nodes == 0
+    or result.mining_expected and not result.selected_mining_node then
+    state.failures[#state.failures + 1] = { name=case.name, error="Expected a visible mining source bar" }
+  end
   result.inspect_profile=tostring(profiler)
   result.open_profile=state.open_profile
   local function check_geometry(sample)
@@ -544,7 +880,8 @@ function T.tick(UI, Sampler)
   end
   local ok, error_message = pcall(check_geometry, result)
   result.name, result.tab, result.renderer, result.passed = case.name, case.tab, case.renderer, ok
-  result.tick, result.focus, result.surface = game.tick, state.focus, state.surface
+  result.tick, result.focus, result.surface = game.tick, case.inspect or state.focus,
+    case.inspect and state.inspect_surfaces[case.inspect] or state.surface
   result.coverage, result.engine_mouse_input = Sampler.coverage(state.surface_index, PERIOD), false
   result.display_scale, result.display_resolution = player.display_scale, player.display_resolution
   result.controller_type,result.render_mode=player.controller_type,player.render_mode
@@ -574,7 +911,8 @@ function T.tick(UI, Sampler)
   end
   if not ok then
     result.error = tostring(error_message)
-    state.failures[#state.failures + 1] = { name=case.name, error=result.error }
+    -- Inspector captures document layouts, including known-bad baselines.
+    if not case.inspect then state.failures[#state.failures + 1] = { name=case.name, error=result.error } end
   end
   write(player, case.name, result)
   game.take_screenshot { player=player, path="modded-gui/" .. case.name .. ".png",

@@ -33,11 +33,11 @@ return function(handlers)
   local icon=assert(find(panel,function(e)return e.type=='sprite-button' and e.tags.ssk_sk=='node' end))
   assert(SK.on_hover({element=icon,player_index=p.index},true))
   assert(storage.sk_hover[p.index]==icon,'Hovered GUI reference must be persisted')
-  local order,canvas=fx.last_order,panel.ssk_sp.ssk_canvas
+  local order,canvas=fx.last_order,SK.scroll_pane(panel).ssk_canvas
   local fresh=reload('scripts/sankey_ui.lua')
   fresh.fill(p,panel,fx,fx.canvas_w,fx.canvas_h,false,true)
   UI.auto_refresh()
-  assert(icon.valid and fx.last_order==order and panel.ssk_sp.ssk_canvas==canvas,
+  assert(icon.valid and fx.last_order==order and SK.scroll_pane(panel).ssk_canvas==canvas,
     'Reloading mid-hover changed the saved auto-refresh skip decision')
   assert(fresh.on_hover({element=icon,player_index=p.index},false))
   fresh.fill(p,panel,fx,fx.canvas_w,fx.canvas_h,false,true)

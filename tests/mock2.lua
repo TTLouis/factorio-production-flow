@@ -255,7 +255,11 @@ RenderTest.on_click({element={valid=true,tags={ssk_rt="randomize"}},player_index
 RenderTest.on_closed({element=player.gui.screen.ssk_test_frame,player_index=1})
 handlers.cc()
 Diag.export(player,"manual")
-local f=io.open(TESTDIR .. "/out/latest.json","w");f:write(WRITES["production-flow/latest.json"]);f:close()
+if not NO_TEST_OUTPUT then
+  local f = assert(io.open(TESTDIR .. "/out/latest.json", "w"))
+  f:write(WRITES["production-flow/latest.json"])
+  f:close()
+end
 dofile(TESTDIR .. "/sk_test.lua")
 dofile(TESTDIR .. "/bal_test.lua")
 dofile(TESTDIR .. "/groups_test.lua")
@@ -293,9 +297,12 @@ dofile(TESTDIR .. "/cells_ratio_test.lua")
 dofile(TESTDIR .. "/transfers_ui_test.lua")
 dofile(TESTDIR .. "/se_logistics_ui_test.lua")
 dofile(TESTDIR .. "/gui_state_lifecycle_test.lua")(handlers)
+dofile(TESTDIR .. "/chart_sidebar_test.lua")
 dofile(TESTDIR .. "/force_scope_test.lua")(handlers)
 dofile(TESTDIR .. "/localization_test.lua")
 dofile(TESTDIR .. "/audit_perf_test.lua")
+dofile(TESTDIR .. "/resource_patches_test.lua")(handlers, root())
+dofile(TESTDIR .. "/mining_graph_test.lua")
 print("ALL OK")
 
 -- Return overlays share the Full Sankey zoom transform.

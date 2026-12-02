@@ -51,6 +51,8 @@ local function expected(p)
     stats * prob, math.max(0, stats - ign) * prob
 end
 
+G.expected_product = expected
+
 -- recipes that undo other recipes: excluded from tiering, rendered as loop-backs (D4)
 local function is_reversing(rp, categories)
   for _, category in ipairs(categories) do
