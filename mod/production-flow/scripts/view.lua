@@ -260,7 +260,7 @@ local function build_graph(pi, m, us)
       local via = {}
       for _, i in ipairs(x.ins) do node(i.from); link(i.from, o.to, i.rate, r); via[#via + 1] = i.from end
       pn.contrib = pn.contrib or {}
-      table.insert(pn.contrib, { rate = o.rate, via = via })
+      table.insert(pn.contrib, { rate = o.rate, via = via, recipe = r })
     elseif #x.outs > 1 then
       local rn = node(r)
       for _, i in ipairs(x.ins) do node(i.from); link(i.from, r, i.rate, r) end
@@ -280,7 +280,8 @@ end
 -- Attach evidence before display filters. The model's other_src subtracts
 -- gross recipe products. Reconcile catalysts as the stubs do, and include all
 -- reversing outputs regardless of whether their returns can be routed.
-local function measure_mining(nodes, model, reversing, surface, force, crossings)
+local function measure_mining(nodes, model, reversing, surface, force, crossings, period, pin_enabled)
+  local shares = {}
   local returned = {}
   for _, recipe in ipairs(reversing) do
     for _, output in ipairs(recipe.outputs) do
@@ -311,6 +312,57 @@ local function measure_mining(nodes, model, reversing, surface, force, crossings
           shown_in = 0, loops = {} }
         node.mining_source = { rate = rate, resources = sources }
         nodes[key] = node
+        shares[key] = rate / totals.prod
+      end
+    end
+  end
+  if pin_enabled then
+    local pinned = Mining.pins(surface, force, period or Sampler.DEFAULT_PERIOD, shares)
+    for key in pairs(pinned) do
+      nodes[key].mined_pin = true
+      nodes[key].mining_share = shares[key]
+    end
+  end
+end
+
+-- A condensed ribbon is measured in ingredient units. Keep an explicit
+-- recipe node when a potential mining return needs a distinct product rate.
+local function expand_mining_recipes(nodes, links, recipes, kmap)
+  for _, key in ipairs(sorted_keys(nodes)) do
+    local n = nodes[key]
+    if n.mined_pin then
+      for _, contribution in ipairs(n.contrib or {}) do
+        local recipe = contribution.recipe
+        local r = recipes[recipe]
+        if r and #r.ins > 0 and (#r.ins > 1 or r.ins[1].rate ~= contribution.rate) then
+          local expanded
+          for _, input in ipairs(r.ins) do
+            local from = kmap[input.from] or input.from
+            local id = from .. ">" .. key
+            local old = links[id]
+            if old then
+              local remaining, removed = {}, 0
+              for _, detail in ipairs(old.details) do
+                if detail.recipe == recipe then
+                  local incoming = add_link(links, from, recipe, detail.rate)
+                  incoming.details[#incoming.details + 1] = detail
+                  removed = removed + detail.rate
+                else
+                  remaining[#remaining + 1] = detail
+                end
+              end
+              old.details, old.rate = remaining, old.rate - removed
+              if #remaining == 0 then links[id] = nil end
+              if removed > 0 then expanded = true end
+            end
+          end
+          if expanded then
+            nodes[recipe] = { key=recipe, kind="recipe", prod=0, cons=0, shown_in=math.huge, loops={} }
+            add_link(links, recipe, key, contribution.rate).details[1] =
+              {from=recipe, to=key, rate=contribution.rate, recipe=recipe}
+            contribution.via = {recipe}
+          end
+        end
       end
     end
   end
@@ -324,6 +376,10 @@ local function collect_mining(target, source)
     for name, row in pairs(mining.resources) do combined.resources[name] = row end
     target.mining_source = combined
   end
+  if source.mined_pin then
+    target.mined_members = target.mined_members or {}
+    target.mined_members[source.key] = source.mining_share
+  end
   target.catalyst_in = (target.catalyst_in or 0) + (source.catalyst_in or 0)
   if source.contrib then
     target.contrib = target.contrib or {}
@@ -331,7 +387,7 @@ local function collect_mining(target, source)
   end
 end
 
-local function recipe_rows(nodes, links, recipes)
+local function recipe_rows(nodes, links, returns, recipes)
   local materials, shown = {}, {}
   for _, n in pairs(nodes) do
     if n.kind == "item" or n.kind == "fluid" then
@@ -345,12 +401,14 @@ local function recipe_rows(nodes, links, recipes)
     shown[key] = shown[key] or {made={}, used={}}
     shown[key][direction][recipe] = true
   end
-  for _, l in ipairs(links) do
+  local function mark_details(l)
     for _, item in ipairs(l.details or {}) do
       mark(item.from, "used", item.recipe)
       mark(item.to, "made", item.recipe)
     end
   end
+  for _, l in ipairs(links) do mark_details(l) end
+  for _, route in ipairs(returns) do mark_details(route) end
   local function add(recipe, edges, endpoint, direction)
     local totals = {}
     for _, edge in ipairs(edges) do
@@ -579,15 +637,48 @@ end
 --          (a producer from a LATER era, e.g. Vulcanus molten iron → iron plate, is a
 --           late alternative and is shown as a loop badge, not a backwards ribbon)
 --          d(n) = longest chain of same-E inputs;  tier = E + d / (D_E + 1)
+local function record_feedback(nodes, link)
+  local from, to, rate = link.from, link.to, link.rate
+  table.insert(nodes[to].loops, { what=from, rate=rate, back=true })
+  table.insert(nodes[from].loops, { what=to, rate=rate, back=true, out=true, details=link.details })
+  nodes[from].loop_out = (nodes[from].loop_out or 0) + rate
+end
+
+local function tier_adjacency(links)
+  local adj = {}
+  for _, id in ipairs(sorted_keys(links)) do
+    local l = links[id]
+    adj[l.from] = adj[l.from] or {}
+    table.insert(adj[l.from], l.to)
+  end
+  return adj
+end
+
+local function reaches(adj, start, target)
+  local pending, seen = {start}, {[start]=true}
+  while #pending > 0 do
+    local key = table.remove(pending)
+    if key == target then return true end
+    for _, to in ipairs(adj[key] or {}) do
+      if not seen[to] then seen[to] = true; pending[#pending + 1] = to end
+    end
+  end
+  return false
+end
+
 local function tiers(nodes, links, mode)
   local verts = sorted_keys(nodes)
-  local adjset = {}
-  for _, l in pairs(links) do
-    adjset[l.from] = adjset[l.from] or {}
-    adjset[l.from][l.to] = true
+  -- Set aside recipe feeds before SCC breaking so the ore's real
+  -- downstream chain cannot be chosen as the recycling return.
+  local deferred, placements = {}, {}
+  for _, id in ipairs(sorted_keys(links)) do
+    local l = links[id]
+    if nodes[l.to].mined_pin then
+      deferred[#deferred + 1] = {id=id, link=l}
+      links[id] = nil
+    end
   end
-  local adj = {}
-  for k, s in pairs(adjset) do adj[k] = sorted_keys(s) end
+  local adj = tier_adjacency(links)
   local comp, ncomp = Model._tarjan(verts, adj)
   local members = {}
   for _, v in ipairs(verts) do
@@ -599,7 +690,8 @@ local function tiers(nodes, links, mode)
   -- Break each cycle with a minimal-weight feedback set (Eades–Lin–Smyth, rate-weighted):
   -- feedback links are drawn separately from the forward ribbons.
   local inner = {}
-  for id, l in pairs(links) do
+  for _, id in ipairs(sorted_keys(links)) do
+    local l = links[id]
     if comp[l.from] == comp[l.to] then
       local c = comp[l.from]
       inner[c] = inner[c] or {}
@@ -655,22 +747,26 @@ local function tiers(nodes, links, mode)
     for _, id in ipairs(ids) do
       local l = links[id]
       if pos[l.from] >= pos[l.to] then
-        table.insert(nodes[l.to].loops, { what = l.from, rate = l.rate, back = true })
-        table.insert(nodes[l.from].loops, { what = l.to, rate = l.rate, back = true, out = true })
-        nodes[l.from].loop_out = (nodes[l.from].loop_out or 0) + l.rate
+        record_feedback(nodes, l)
         links[id] = nil
       end
     end
   end
 
-  -- recompute on the now acyclic graph
-  adjset = {}
-  for _, l in pairs(links) do
-    adjset[l.from] = adjset[l.from] or {}
-    adjset[l.from][l.to] = true
+  -- Insert fluid requirements into the DAG in material-key order. They
+  -- participate in placement only and never enter the ribbon table.
+  adj = tier_adjacency(links)
+  for _, key in ipairs(verts) do
+    local n = nodes[key]
+    local fluid = n.mining_fluid
+    if fluid and nodes[fluid] and not reaches(adj, key, fluid) then
+      placements[#placements + 1] = {from=fluid, to=key, placement=true}
+      adj[fluid] = adj[fluid] or {}
+      table.insert(adj[fluid], key)
+      nodes[fluid].mining_fluid_anchor = true
+      n.placed_after_fluid = true
+    end
   end
-  adj = {}
-  for k, s in pairs(adjset) do adj[k] = sorted_keys(s) end
   comp, ncomp = Model._tarjan(verts, adj)
   members = {}
   for _, v in ipairs(verts) do
@@ -680,11 +776,13 @@ local function tiers(nodes, links, mode)
   end
   -- predecessors per component (topological order = ncomp .. 1)
   local preds = {}
-  for _, l in pairs(links) do
+  local function add_pred(l)
     local d = comp[l.to]
     preds[d] = preds[d] or {}
     table.insert(preds[d], l)
   end
+  for _, id in ipairs(sorted_keys(links)) do add_pred(links[id]) end
+  for _, l in ipairs(placements) do add_pred(l) end
 
   local ctier = {}
   if mode ~= "tech" then
@@ -696,7 +794,7 @@ local function tiers(nodes, links, mode)
       if not preds[c] then
         for _, v in ipairs(members[c]) do
           local nd = g.nodes[nodes[v].base or v]
-          if nd and nd.depth and nd.depth > t then t = nd.depth end
+          if not nodes[v].mined_pin and nd and nd.depth and nd.depth > t then t = nd.depth end
         end
       end
       for _, l in ipairs(preds[c] or {}) do
@@ -712,14 +810,14 @@ local function tiers(nodes, links, mode)
     for c = ncomp, 1, -1 do
       local e = math.huge
       for _, v in ipairs(members[c]) do
-        local x = node_era(g, nodes[v])
+        local x = nodes[v].mined_pin and 0 or node_era(g, nodes[v])
         if x < e then e = x end
       end
       cera[c] = (e == math.huge) and 0 or e
       local t = cera[c]
       for _, l in ipairs(preds[c] or {}) do
         local pc = comp[l.from]
-        if cera[pc] <= cera[c] and E[pc] > t then t = E[pc] end
+        if (l.placement or cera[pc] <= cera[c]) and E[pc] > t then t = E[pc] end
       end
       E[c] = t
     end
@@ -750,14 +848,32 @@ local function tiers(nodes, links, mode)
     end
   end
 
+  for _, pending in ipairs(deferred) do
+    local l = pending.link
+    if nodes[l.from].tier < nodes[l.to].tier then
+      links[pending.id] = l
+    else
+      record_feedback(nodes, l)
+      local from = nodes[l.from]
+      from.mining_feedback_out = (from.mining_feedback_out or 0) + l.rate
+    end
+  end
+
   local last = -1
   for _, n in pairs(nodes) do
     if not n.cell_output then last = math.max(last, n.tier) end
   end
-  local set, list = {}, {}
+  local set, list, rounded = {}, {}, {}
+  local collision
+  for _, n in pairs(nodes) do
+    local key = math.floor(n.tier * 1000 + 0.5) / 1000
+    if rounded[key] and rounded[key] ~= n.tier then collision = true end
+    rounded[key] = n.tier
+  end
   for _, n in pairs(nodes) do
     if n.cell_output then n.tier = last + 1 end
     local key = math.floor(n.tier * 1000 + 0.5) / 1000
+    if collision then key = n.tier end
     n.tier = key
     if not set[key] then set[key] = true; list[#list + 1] = key end
   end
@@ -815,7 +931,7 @@ local function visible_returns(nodes, kmap, reversing, fuel_returns, cell_return
     for _, lp in ipairs(n.loops) do
       local target = lp.back and lp.out and resolve(lp.what)
       if target then
-        routes[#routes + 1] = { sources = { n }, targets = { { node = target, rate = lp.rate } }, rate = lp.rate }
+        routes[#routes + 1] = { sources = { n }, targets = { { node = target, rate = lp.rate } }, rate = lp.rate, details = lp.details }
         lp.routed = true
         for _, incoming in ipairs(target.loops) do
           if incoming.back and not incoming.out and incoming.what == (n.base or n.key) then incoming.routed = true end
@@ -885,7 +1001,8 @@ function V.build(player, us, W, viewH, source, automatic)
     if not us.is_cell_chart then
       local force, surface = ForceScope.view(player), game.surfaces[sidx]
       local crossings = Transport.query(force, surface, game.tick, us.period, { skip_events = true })
-      measure_mining(nodes, m, reversing, surface, force, crossings)
+      local pin_enabled = not us.neighborhood
+      measure_mining(nodes, m, reversing, surface, force, crossings, us.period, pin_enabled)
       add_transport(nodes, links, crossings)
     end
   end
@@ -917,6 +1034,33 @@ function V.build(player, us, W, viewH, source, automatic)
   drop_nodes(nodes, links, function(k)
     return k == us.focus or not us.hidden[k] and not us.hidden[(k:gsub("#fluid$", ""))]
   end)
+  if not source and not us.is_cell_chart and not us.neighborhood then
+    -- A collapsed node may only turn minor recipe supply of its mined
+    -- members into returns. Keep any other member's external feed forward.
+    for _, n in pairs(nodes) do
+      if n.kind == "group" and n.mined_members and n.mining_source and n.prod > 0 then
+        n.mined_pin = n.mining_source.rate / n.prod >= 0.5
+      end
+    end
+    for _, l in pairs(links) do
+      local n = nodes[l.to]
+      if n.kind == "group" and n.mined_pin then
+        for _, detail in ipairs(l.details) do
+          if (n.mined_members[detail.to] or 0) <= 0.5 then
+            n.mined_pin = nil
+            break
+          end
+        end
+      end
+    end
+    for _, n in pairs(nodes) do
+      if n.mined_pin then
+        local fluid = Mining.required_fluid(n.mining_source.resources)
+        n.mining_fluid = fluid and (kmap[fluid] or fluid)
+      end
+    end
+    expand_mining_recipes(nodes, links, recipes, kmap)
+  end
   if us.top_n and us.top_n > 0 then apply_top_n(nodes, links, us.top_n, ff) end
   -- A group's members span tech eras. Production depth keeps the overview's
   -- raw inputs before their groups instead of hiding them as later-era sources.
@@ -939,7 +1083,8 @@ function V.build(player, us, W, viewH, source, automatic)
   for _, l in pairs(links) do touched[l.from] = true; touched[l.to] = true end
   drop_nodes(nodes, links, function(k)
     local n = nodes[k]
-    return n.is_cell or n.cell_output or us.neighborhood and k == us.focus or touched[k]
+    return n.is_cell or n.cell_output or n.placed_after_fluid or n.mining_fluid_anchor
+      or n.kind == "recipe" and (n.loop_out or 0) > 0 or us.neighborhood and k == us.focus or touched[k]
       or n.prod > EPS or n.cons > EPS or (n.catalyst or 0) > EPS
   end)
 
@@ -1232,7 +1377,7 @@ function V.build(player, us, W, viewH, source, automatic)
   end
   local return_room = 28 * #L.returns
   if return_room > 0 then viewH = math.max(100, viewH - math.min(return_room, math.floor(viewH / 5))) end
-  if recipes and us.view ~= "focus" and not us.neighborhood then recipe_rows(nodes, link_list, recipes) end
+  if recipes and us.view ~= "focus" and not us.neighborhood then recipe_rows(nodes, link_list, returns, recipes) end
   -- Rates change every sample; topology and explicit layout controls define when
   -- it is useful to optimise again. Renderer changes do not invalidate geometry.
   local signature = { "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
@@ -1241,7 +1386,9 @@ function V.build(player, us, W, viewH, source, automatic)
   if has_mining then signature[#signature + 1] = "packed-mining" end
   for _, k in ipairs(sorted_keys(nodes)) do
     local n = nodes[k]
-    signature[#signature + 1] = k .. ":" .. n.ci .. ":" .. n.group .. (n.is_cell and ":" .. V.CELL_W or "")
+    local mining_placement = n.mined_pin and ":mined:" .. tostring(n.mining_fluid) or ""
+    signature[#signature + 1] = k .. ":" .. n.ci .. ":" .. n.group .. mining_placement
+      .. (n.is_cell and ":" .. V.CELL_W or "")
   end
   for _, l in ipairs(link_list) do signature[#signature + 1] = l.from .. ">" .. l.to end
   for _, field in ipairs({ "pos", "gpos", "lpos" }) do
@@ -1349,6 +1496,8 @@ function V.split_raw(nodes, links, pi, budget, weight, fluid_factor)
         return a < b
       end)
       local total = n.sout
+      -- Mining feedback belongs to the same copy as the outgoing return.
+      local feedback = math.min(n.mining_feedback_out or 0, math.max(0, n.cons - total - n.stub_out))
       local copies = #order
       if not budget or Budget.reserve_copies(budget, copies - 1) then
         nodes[key] = nil
@@ -1359,14 +1508,17 @@ function V.split_raw(nodes, links, pi, budget, weight, fluid_factor)
           local sup = Default.supers[lane]
           local c = {
             key = ck, base = key, kind = n.kind, loops = (i == 1) and n.loops or {}, members = nil,
-            prod = n.prod * share, cons = g.rate + ((i == 1) and n.stub_out or 0),
+            prod = n.prod * share, cons = g.rate + (i == 1 and n.stub_out + feedback or 0),
+            loop_out = i == 1 and n.loop_out or nil,
             total_prod = n.prod, total_cons = n.cons, copies = copies, share = share,
             stub_in = n.stub_in * share, stub_out = (i == 1) and n.stub_out or 0,
             lab_use = i == 1 and n.lab_use or nil,
             w_stub_in = n.w_stub_in * share, w_stub_out = (i == 1) and n.w_stub_out or 0,
             ins = (i == 1) and n.ins or {}, outs = g.links, sin = (i == 1) and n.sin or 0, sout = g.rate,
             tier = n.tier, era = n.era, shown_in = n.shown_in,
-            ci = math.max(1, g.ci - 1),
+            mined_pin = n.mined_pin, mining_fluid = n.mining_fluid,
+            -- Keep both ends of a fluid requirement in their assigned columns.
+            ci = (n.mined_pin or n.mining_fluid_anchor) and n.ci or math.max(1, g.ci - 1),
             group = "inputs@" .. lane, lane = lane,
           }
           c.ginfo = { id = c.group, name = Loc("group-inputs"), super = lane,

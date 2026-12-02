@@ -2,6 +2,53 @@
 local Mining = {}
 local Patches = require("scripts.resource_patches")
 local PatchMath = require("scripts.resource_patch_math")
+local Sampler = require("scripts.sampler")
+
+local periods = {}
+for _, period in ipairs(Sampler.PERIODS) do periods[period] = true end
+
+-- Keep only latched materials, independently for each measured window.
+-- No player, layout, or filter is part of the key.
+function Mining.pins(surface, force, period, shares)
+  local saved = storage.mining_pins
+  local index = force and (force.index or force.name or 0)
+  local tracked = surface and index and periods[period]
+  local scoped = tracked and saved and saved[surface.index]
+  local scope = scoped and scoped[index]
+  local previous = scope and scope[period]
+  local pinned = {}
+  for key, share in pairs(shares) do
+    if share >= (previous and previous[key] and 0.4 or 0.5) then pinned[key] = true end
+  end
+  if tracked and next(pinned) then
+    saved = saved or {}
+    storage.mining_pins = saved
+    scoped = scoped or {}
+    saved[surface.index] = scoped
+    scope = scope or {}
+    scoped[index] = scope
+    scope[period] = pinned
+  elseif scope then
+    scope[period] = nil
+    if not next(scope) then scoped[index] = nil end
+    if not next(scoped) then saved[surface.index] = nil end
+  end
+  return pinned
+end
+
+function Mining.required_fluid(sources)
+  local best, fluid, count
+  for name, row in pairs(sources) do
+    local drills = 0
+    for _, n in pairs(row.drills) do drills = drills + n end
+    if not best or drills > count or drills == count and (
+      not row.input and fluid or (row.input == nil) == (fluid == nil) and name < best
+    ) then
+      best, fluid, count = name, row.input, drills
+    end
+  end
+  return fluid
+end
 
 local by_material
 local DRILL_CACHE_TICKS = 300
@@ -34,8 +81,18 @@ local function index_resources()
   return materials
 end
 
-function Mining.invalidate(sidx, discard)
+function Mining.invalidate(sidx, discard, merged_source, merged_destination)
   Patches.invalidate(sidx, discard)
+  if merged_source and storage.mining_pins then
+    for index, scoped in pairs(storage.mining_pins) do
+      scoped[merged_source], scoped[merged_destination] = nil, nil
+      if not next(scoped) then storage.mining_pins[index] = nil end
+    end
+  elseif not sidx then
+    storage.mining_pins = nil
+  elseif discard and storage.mining_pins then
+    storage.mining_pins[sidx] = nil
+  end
   if not sidx then by_material = nil end
   local cache = storage and storage.mining_cache
   if not cache then return end

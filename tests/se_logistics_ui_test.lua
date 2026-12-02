@@ -129,6 +129,12 @@ assert(tagged(panel().se_tabs.se_flow.viewport.body,"history",function(t)return 
   "An Items material selection hid an unrelated incoming cargo route")
 local q=Data.query(player.force,origin,game.tick,600,{material="iron-plate",timing="either"})
 assert(#q.records==1 and q.records[1].sent[1].count==1000 and q.records[1].received==nil)
+local function flow_body() return panel().se_tabs.se_flow.viewport.body end
+local function grouping() return assert(find(flow_body(),function(e) return e.name=="se_group" end),"Flow has no grouping switch") end
+assert(us.se_logistics.group==nil and grouping().switch_state=="right","Unset grouping must display Items")
+us.se_logistics.group="transport"
+UI.refresh(player)
+assert(grouping().switch_state=="left","An explicit saved Transport choice must survive refresh")
 local card=assert(find(panel().se_tabs.se_flow.viewport.body,function(e) return e.name=="se_route_card" end),"Flow has no route card")
 local head,first=card.rows.children[1],card.rows.children[2]
 assert(card.heading.route_name and card.heading.route_history.tags.se_logistics=="history"
@@ -136,8 +142,6 @@ assert(card.heading.route_name and card.heading.route_history.tags.se_logistics=
   and LOC(head.children[3].caption)=="Sent" and LOC(head.children[4].caption)=="Received",
   "Route cards need one History action in the name strip and a Sent/Received heading over the method rows")
 -- The Flow switch regroups each surface card's rows by item; surfaces stay the first level.
-local function flow_body() return panel().se_tabs.se_flow.viewport.body end
-local function grouping() return assert(find(flow_body(),function(e) return e.name=="se_group" end),"Flow has no grouping switch") end
 assert(grouping().spec.type=="switch" and grouping().spec.allow_none_state==false and grouping().switch_state=="left"
   and LOC(grouping().spec.left_label_caption)=="Transport" and LOC(grouping().spec.right_label_caption)=="Items")
 us.se_logistics.exports_page=2

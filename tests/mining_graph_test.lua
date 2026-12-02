@@ -13,7 +13,7 @@ local surface, force = player.surface, player.force
 local old_build, old_query, old_filter = Model.build, Transport.query, prototypes.get_entity_filtered
 local old_find, old_groups = surface.find_entities_filtered, Groups.of
 local old_mining, old_patches = storage.mining_cache, storage.resource_patch_cache
-local old_tick = game.tick
+local old_tick, old_pins = game.tick, storage.mining_pins
 
 local ore, iron, oil = "item/copper-ore", "item/iron-ore", "fluid/crude-oil"
 local water, plate, circuit = "fluid/water", "item/copper-plate", "item/electronic-circuit"
@@ -30,16 +30,20 @@ prototypes.get_entity_filtered = function(filters)
   if filters[1].type == "resource" then return resources end
   return old_filter(filters)
 end
-local active, finds = true, 0
+local active, finds, dry_drills, drill_force = true, 0, 0, force
 surface.find_entities_filtered = function(filter)
   if filter.type ~= "mining-drill" then return old_find(filter) end
   finds = finds + 1
-  if not active or filter.force ~= force then return {} end
-  return {
+  if not active or filter.force ~= drill_force then return {} end
+  local drills = {
     {name="electric-mining-drill", mining_target={valid=true, type="resource", name="deposit"}},
     {name="electric-mining-drill", mining_target={valid=true, type="resource", name="deposit"}},
     {name="pumpjack", mining_target={valid=true, type="resource", name="oilfield"}},
   }
+  for _ = 1, dry_drills do
+    drills[#drills+1] = {name="electric-mining-drill", mining_target={valid=true, type="resource", name="dry"}}
+  end
+  return drills
 end
 Mining.invalidate()
 local totals = {
@@ -91,7 +95,8 @@ end
 local full = build()
 local copper = source(full, ore, 6)
 conservation(copper, 4, 6)
-near(copper.sin, 10)
+near(copper.sin, 6)
+near(copper.sin + copper.loops[1].rate, 10) -- The recipe supply now arrives as a return.
 source(full, iron, 3)
 local _, pump = source(full, oil, 80)
 near(pump.outs[1].w, 80 * player.mod_settings["ssk-fluid-scale"].value)
@@ -174,7 +179,9 @@ for key, n in pairs(split.nodes) do
   if n.base == ore then
     local mined = 6 * n.share
     source(split, key, mined)
-    conservation(n, n.sin-mined, mined)
+    local returned = 0
+    for _, loop in ipairs(n.loops) do if loop.back and not loop.out then returned = returned + loop.rate end end
+    conservation(n, n.sin-mined+returned, mined)
     split_total, prod_total, copies = split_total + mined, prod_total + n.prod, copies + 1
   end
 end
@@ -217,6 +224,7 @@ local function check_placement(L, require_leading, require_interior)
   assert(not require_leading or leading >= require_leading, "Missing leading mining fixture")
   assert(not require_interior or interior >= require_interior, "Missing interior mining fixture")
 end
+totals[ore].prod = 6
 for _, layout in ipairs({"lanes", "clean"}) do
   local options = {layout=layout, split_raw=true}
   local us = chart(options)
@@ -226,8 +234,46 @@ for _, layout in ipairs({"lanes", "clean"}) do
   check_placement(build({layout=layout, view="overview"}), 2, 1)
   check_placement(build({layout=layout, collapsed={[copper_group]=true}}), 2, 1)
 end
+totals[ore].prod = 10
+-- The legacy raw split places every copy immediately before its own lane's
+-- earliest consumer, even when the original material has a recipe feed.
+-- Include measured catalyst use so a raw residual would overstate the copy.
+totals[ore].prod, totals[ore].cons = 7, 9.5
+edges[#edges+1] = {from=ore,to="recipe/fixture-ore-catalyst",rate=0.5}
+edges[#edges+1] = {from="recipe/fixture-ore-catalyst",to=ore,rate=0.5}
+edges[#edges+1] = {from=plate,to="recipe/fixture-plate-circuit",rate=1}
+edges[#edges+1] = {from="recipe/fixture-plate-circuit",to=circuit,rate=1}
+local unpinned = build({split_raw=true})
+local raw_copies, consumption, has_input, moved = 0, 0, false, false
+for _, n in pairs(unpinned.nodes) do
+  if n.base == ore then
+    raw_copies = raw_copies + 1
+    assert(not n.mined_pin and #n.outs == 1)
+    assert(n.ci == n.outs[1].b.ci - 1, "Unpinned raw copy must keep its legacy column")
+    near(n.cons, n.sout + n.stub_out)
+    consumption = consumption + n.cons
+    has_input = has_input or #n.ins > 1 -- Includes the mining source.
+    moved = moved or n.outs[1].b.tier > n.tier + 1
+  end
+end
+assert(raw_copies == 2 and has_input and moved, "Expected two copies, a recipe feed, and a later consumer")
+near(consumption, 9)
+for _ = 1, 4 do edges[#edges] = nil end
+totals[ore].prod, totals[ore].cons = 10, 8
+
+-- Water feeds a pinned ore through a return and a plate through a forward
+-- ribbon. The split copy includes its own return and the unchanged stub.
+edges[#edges+1] = {from=water,to="recipe/fixture-water-plate",rate=1}
+edges[#edges+1] = {from="recipe/fixture-water-plate",to=plate,rate=1}
+totals[water].cons = 6
+local feedback_water = build({split_raw=true}).nodes[water]
+assert(feedback_water.base == water)
+near(feedback_water.stub_out, 1)
+near(feedback_water.cons, 6)
+edges[#edges], edges[#edges-1] = nil, nil
+totals[water].cons = 4
 local raw_lane = build({layout="lanes"})
-check_placement(raw_lane, 2, 1)
+check_placement(raw_lane, 3)
 assert(raw_lane.nodes["mining/"..ore].sub == raw_lane.nodes["mining/"..iron].sub,
   "Fixture must place multiple mining bars in the same sub-lane")
 Groups.of = old_groups
@@ -420,8 +466,294 @@ for _, renderer in ipairs({"poly","sprites"}) do
   assert(find(canvas,function(tags) return tags.mining_node == "mining/"..ore and tags.part=="bar" end))
 end
 canvas.destroy()
+-- Dirty-water recycling: both 0.10 ore outputs should return from the
+-- recycler even though washing creates a much heavier loop through dirty water.
+local acid, recycle = "fluid/sulfuric-acid", "recipe/fixture-dirty-recycle"
+local dirty = "fluid/fixture-dirty-water"
+local Graph = TREQ("scripts.graph")
+local graph = Graph.get()
+local old_acid = graph.nodes[acid]
+graph.nodes[acid] = {depth=2, era=4}
+totals = {
+  [ore]={prod=0.10/0.07, cons=1.2}, [iron]={prod=0.10/0.07, cons=0},
+  [dirty]={prod=100, cons=100}, [plate]={prod=1, cons=0}, [acid]={prod=1, cons=1},
+}
+edges = {
+  {from=ore,to="recipe/fixture-smelt",rate=1},
+  {from="recipe/fixture-smelt",to=plate,rate=1},
+  {from=ore,to="recipe/fixture-wash",rate=0.2},
+  {from="recipe/fixture-wash",to=dirty,rate=100},
+  {from=dirty,to=recycle,rate=100},
+  {from=recycle,to=ore,rate=0.10},
+  {from=recycle,to=iron,rate=0.10},
+}
 Mining.invalidate()
-storage.mining_cache, storage.resource_patch_cache = old_mining, old_patches
+local function forward(L)
+  for _, l in ipairs(L.links) do
+    assert(l.a.ci < l.b.ci, l.from .. " does not precede " .. l.to)
+  end
+end
+local function returned(L, from, to, rate)
+  for _, route in ipairs(L.returns) do
+    for _, target in ipairs(route.targets) do
+      if route.sources[1].key == from and target.node.key == to then
+        near(target.rate, rate)
+        return
+      end
+    end
+  end
+  error("Missing return " .. from .. " -> " .. to)
+end
+local k2 = build()
+assert(k2.nodes[ore].tier == 0 and k2.nodes[iron].tier == 0)
+assert(k2.nodes[plate].tier == 1 and k2.nodes[dirty].tier == 1 and k2.nodes[recycle].tier == 2)
+returned(k2, recycle, ore, 0.10)
+returned(k2, recycle, iron, 0.10)
+near(k2.nodes[recycle].loop_out, 0.20)
+near(k2.nodes[ore].recipe_rows.made[1].rate, 0.10)
+forward(k2)
+local split_k2 = build({split_raw=true})
+local split_count = 0
+for key, n in pairs(split_k2.nodes) do
+  if n.base == ore then
+    assert(n.tier == 0 and n.ci == k2.nodes[ore].ci)
+    source(split_k2, key, (totals[ore].prod - 0.10) * n.share)
+    split_count = split_count + 1
+  end
+end
+assert(split_count == 2)
+forward(split_k2)
+local focused_k2 = build({view="focus",focus=ore,focus_steps=2})
+assert(focused_k2.nodes[ore].tier == 0 and focused_k2.nodes[plate].tier == 1)
+returned(focused_k2, recycle, ore, 0.10)
+
+Groups.of = function(pi, key)
+  if key == ore or key == iron then return copper_group end
+  if key == plate then return iron_group end
+  return old_groups(pi, key)
+end
+local group_key = "group/"..copper_group
+local grouped_k2 = build({collapsed={[copper_group]=true}})
+assert(grouped_k2.nodes[group_key].tier == 0)
+returned(grouped_k2, recycle, group_key, 0.20)
+local overview_k2 = build({view="overview"})
+local overview_key = "group/@"..Groups.info(player.index, copper_group).super
+assert(overview_k2.nodes[overview_key].tier == 0)
+returned(overview_k2, recycle, overview_key, 0.20)
+-- A group with a majority of mining still keeps the primary external
+-- production of a non-mined member forward.
+local external = "item/fixture-external-feed"
+Groups.of = function(pi, key)
+  if key == ore or key == iron or key == plate then return copper_group end
+  return old_groups(pi, key)
+end
+edges[#edges+1] = {from=external,to="recipe/fixture-external-plate",rate=0.25}
+edges[#edges+1] = {from="recipe/fixture-external-plate",to=plate,rate=0.25}
+totals[external] = {prod=0.25,cons=0.25}
+totals[plate].prod = 1.25
+local mixed_group = build({collapsed={[copper_group]=true}})
+assert(not mixed_group.nodes[group_key].mined_pin)
+forward(mixed_group)
+local primary_preserved
+for _, l in ipairs(mixed_group.links) do
+  if l.from == external and l.to == group_key then primary_preserved = true end
+end
+assert(primary_preserved)
+edges[#edges], edges[#edges-1] = nil, nil
+totals[external] = nil
+totals[plate].prod = 1
+Groups.of = old_groups
+
+-- Below half enters unpinned, half enters pinned, 45% retains the pin,
+-- and 39% releases it. The alternative producer may be core fragments.
+local function share(value) totals[ore].prod = 0.10 / (1 - value) end
+local us = chart()
+local function refresh(automatic)
+  local L = View.build(player, us, 1400, 900, nil, automatic)
+  forward(L)
+  return L, us.layout_snapshot.signature
+end
+Mining.invalidate()
+share(0.49)
+local low, low_sig = refresh()
+assert(not low.nodes[ore].mined_pin)
+share(0.50)
+us.render_fingerprint = low.render_fingerprint
+local half, half_sig = refresh(true)
+assert(half.nodes[ore].mined_pin and low_sig ~= half_sig)
+share(0.45)
+assert(refresh().nodes[ore].mined_pin)
+assert(not build({period=60}).nodes[ore].mined_pin)
+local second_player = setmetatable({index=player.index+1}, {__index=player})
+assert(View.build(second_player, chart(), 1400, 900).nodes[ore].mined_pin)
+local second_force = {index=88,name="second-mining-force",valid=true}
+drill_force = second_force
+second_player.force = second_force
+game.tick = game.tick + 300
+assert(not View.build(second_player, chart(), 1400, 900).nodes[ore].mined_pin)
+drill_force = force
+game.tick = game.tick + 300
+assert(refresh().nodes[ore].mined_pin)
+share(0.39)
+assert(not refresh().nodes[ore].mined_pin)
+local core = "item/fixture-core-fragment"
+edges[#edges+1] = {from=core,to="recipe/fixture-core-processing",rate=1}
+edges[#edges+1] = {from="recipe/fixture-core-processing",to=ore,rate=1}
+totals[core] = {prod=1,cons=1}
+totals[ore].prod = 1.2
+local core_majority = refresh()
+assert(not core_majority.nodes[ore].mined_pin and core_majority.nodes[ore].tier > core_majority.nodes[core].tier)
+edges[#edges], edges[#edges-1] = nil, nil
+totals[core] = nil
+share(0.93)
+assert(refresh().nodes[ore].mined_pin)
+Mining.invalidate(surface.index, true)
+share(0.45)
+assert(not refresh().nodes[ore].mined_pin)
+share(0.93)
+assert(refresh().nodes[ore].mined_pin)
+Mining.invalidate(nil, nil, second_force.index, force.index or force.name or 0)
+share(0.45)
+assert(not refresh().nodes[ore].mined_pin)
+
+-- Acid is on the chart via an independent use. It orders the ore
+-- without a link of its own. Tech mode keeps the lifted processing chain.
+share(0.93)
+edges[#edges+1] = {from=acid,to="recipe/fixture-use-acid",rate=1}
+edges[#edges+1] = {from="recipe/fixture-use-acid",to=circuit,rate=1}
+totals[circuit] = {prod=1, cons=0}
+local wet = build()
+assert(wet.nodes[ore].tier == wet.nodes[acid].tier + 1)
+source(wet, ore, totals[ore].prod-0.10)
+for _, l in ipairs(wet.links) do assert(l.from ~= acid or l.to ~= ore) end
+local function check_fluid_columns(L, fluid_copies)
+  local acids, ores, rightmost_fluid, leftmost_ore = 0, 0, 0, math.huge
+  for key, n in pairs(L.nodes) do
+    if (n.base or key) == acid then
+      acids = acids + 1
+      assert((n.base ~= nil) == (fluid_copies > 1))
+      rightmost_fluid = math.max(rightmost_fluid, n.ci)
+    elseif (n.base or key) == ore then
+      ores = ores + 1
+      assert(n.base == ore and n.mined_pin)
+      leftmost_ore = math.min(leftmost_ore, n.ci)
+    end
+  end
+  assert(acids == fluid_copies and ores == 2 and rightmost_fluid < leftmost_ore)
+end
+Groups.of = function(pi, key)
+  if key == circuit or key == acid then return iron_group end
+  return old_groups(pi, key)
+end
+local acid_feed = "item/fixture-acid-feed"
+totals[acid_feed] = {prod=1,cons=1}
+edges[#edges+1] = {from=acid_feed,to="recipe/fixture-produce-acid",rate=1}
+edges[#edges+1] = {from="recipe/fixture-produce-acid",to=acid,rate=1}
+check_fluid_columns(build({split_raw=true}), 1)
+edges[#edges], edges[#edges-1] = nil, nil
+totals[acid_feed] = nil
+-- A later consumer would pull one fluid copy to the ore's column under
+-- the ordinary raw split rule.
+edges[#edges+1] = {from=acid,to="recipe/fixture-acid-plate",rate=1}
+edges[#edges+1] = {from="recipe/fixture-acid-plate",to=plate,rate=1}
+check_fluid_columns(build({split_raw=true}), 2)
+edges[#edges], edges[#edges-1] = nil, nil
+Groups.of = old_groups
+local wet_tech = build({tier_mode="tech"})
+assert(wet_tech.nodes[ore].era == 4 and wet_tech.nodes[acid].tier < wet_tech.nodes[ore].tier)
+assert(wet_tech.nodes[plate].tier > wet_tech.nodes[ore].tier)
+assert(wet_tech.nodes[recycle].tier > wet_tech.nodes[ore].tier)
+forward(wet_tech)
+assert(build({hidden={[acid]=true}}).nodes[ore].tier == 0)
+edges[#edges+1] = {from=acid,to="recipe/fixture-ore-from-acid",rate=0.05}
+edges[#edges+1] = {from="recipe/fixture-ore-from-acid",to=ore,rate=0.05}
+local lower = build()
+local lower_feed
+for _, l in ipairs(lower.links) do
+  if l.from == acid and l.to == ore then near(l.rate, 0.05); lower_feed = true end
+end
+assert(lower_feed, "A recipe feed from a strictly lower tier should stay forward")
+returned(lower, recycle, ore, 0.10)
+forward(lower)
+edges[#edges], edges[#edges-1] = nil, nil
+edges[#edges+1] = {from=plate,to="recipe/fixture-acid-from-ore",rate=1}
+edges[#edges+1] = {from="recipe/fixture-acid-from-ore",to=acid,rate=1}
+assert(build().nodes[ore].tier == 0, "A transitive dependency must cancel placement")
+edges[#edges], edges[#edges-1] = nil, nil
+
+resources.dry = {name="dry", mineable_properties={minable=true, products={product(ore)}}}
+dry_drills = 1
+local old_force_index = force.index
+force.index = force.index or 87
+Mining.invalidate()
+local uncached = build()
+assert(uncached.nodes[ore].tier > 0, "Two wet drills should beat one dry drill")
+-- A complete fresh patch sample would favour the dry source by rate.
+-- Its presence and expiration must leave the drill-count choice unchanged.
+local census = storage.mining_cache[surface.index .. ":" .. tostring(force.index)]
+local function patch(name, output)
+  return {census=census.targets[name], tick=game.tick, output=output, productivity=0}
+end
+local before_cache = storage.resource_patch_cache
+local old_deposit, old_dry = prototypes.entity.deposit, prototypes.entity.dry
+prototypes.entity.deposit, prototypes.entity.dry = resources.deposit, resources.dry
+resources.deposit.mineable_properties.products[1].amount = 1
+resources.dry.mineable_properties.products[1].amount = 1
+storage.resource_patch_cache = {[surface.index]={[force.index]={
+  deposit=patch("deposit", 1), dry=patch("dry", 100),
+}}}
+local fresh = build()
+assert(fresh.nodes[ore].mining_fluid == acid and fresh.nodes[ore].ci > fresh.nodes[acid].ci)
+assert(fresh.nodes[ore].ci == uncached.nodes[ore].ci)
+game.tick = game.tick + 60
+local expired = build()
+assert(expired.nodes[ore].mining_fluid == acid and expired.nodes[ore].ci == fresh.nodes[ore].ci)
+storage.resource_patch_cache = before_cache
+prototypes.entity.deposit, prototypes.entity.dry = old_deposit, old_dry
+dry_drills = 2
+game.tick = game.tick + 300
+assert(build().nodes[ore].tier == 0, "An equal dry source wins")
+dry_drills = 3
+game.tick = game.tick + 300
+assert(build().nodes[ore].tier == 0, "The largest dry source wins")
+force.index = old_force_index
+-- Two ores need fluids made from one another. The first ore by key
+-- keeps its constraint; adding the second would create a placement cycle.
+dry_drills = 0
+resources.deposit.mineable_properties.products = {product(ore)}
+resources.iron_deposit = {name="iron_deposit", mineable_properties={
+  minable=true, products={product(iron)}, required_fluid="water", fluid_amount=1}}
+local previous_drills = surface.find_entities_filtered
+surface.find_entities_filtered = function(filter)
+  local drills = previous_drills(filter)
+  if filter.type == "mining-drill" and filter.force == force then
+    drills[#drills+1] = {name="electric-mining-drill",
+      mining_target={valid=true, type="resource", name="iron_deposit"}}
+  end
+  return drills
+end
+edges[#edges+1] = {from=ore,to="recipe/fixture-ore-water",rate=1}
+edges[#edges+1] = {from="recipe/fixture-ore-water",to=water,rate=1}
+edges[#edges+1] = {from=iron,to="recipe/fixture-iron-acid",rate=1}
+edges[#edges+1] = {from="recipe/fixture-iron-acid",to=acid,rate=1}
+totals[water] = {prod=1,cons=0}
+Mining.invalidate()
+local mutual = build()
+assert(mutual.nodes[iron].tier == 0)
+assert(mutual.nodes[ore].tier == mutual.nodes[acid].tier + 1)
+forward(mutual)
+
+-- A single-output recycling recipe previously collapsed to a ribbon
+-- measured in dirty-water units still returns exactly 0.10 ore/s.
+table.remove(edges, 7)
+local single = build()
+returned(single, recycle, ore, 0.10)
+near(single.nodes[recycle].loop_out, 0.10)
+forward(single)
+graph.nodes[acid] = old_acid
+print("MINING TIERS PASS: dirty water, hysteresis, force and period scope, groups, Focus, fluid constraints and tech")
+Mining.invalidate()
+storage.mining_cache, storage.resource_patch_cache, storage.mining_pins = old_mining, old_patches, old_pins
 game.tick = old_tick
 Model.build, Transport.query, prototypes.get_entity_filtered = old_build, old_query, old_filter
 surface.find_entities_filtered = old_find

@@ -345,7 +345,7 @@ local function flow(parent,player,surface,state,width,height,data)
   local center_w=zone_rows and math.min(300,math.floor(width*.22)) or math.min(240,math.floor(width*.20))
   local cx=math.floor((width-center_w)/2)
   local available=math.max(160,gh-80);local row_count=1
-  local grouping=state.group=="items" and "items" or "transport"
+  local grouping=state.group or "items"
   local card_rows={};local slots,top={},{}
   if grouping=="items" then slots,top=item_slots(data.groups) end
   for side,groups in pairs(data.groups or {}) do for _,g in ipairs(groups) do
@@ -627,7 +627,8 @@ function UI.on_switch(e,state)
   if not (el and el.valid and el.tags and el.tags.se_logistics=="group") then return false end
   if el.switch_state~="left" and el.switch_state~="right" then return false end
   local grouping=el.switch_state=="right" and "items" or "transport"
-  if (state.group or "transport")~=grouping then state.group=grouping;state.imports_page,state.exports_page=1,1 end
+  if (state.group or "items")~=grouping then state.imports_page,state.exports_page=1,1 end
+  state.group=grouping
   return true
 end
 function UI.on_checked(e,state) return Items.on_checked(e,state) end

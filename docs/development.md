@@ -12,6 +12,18 @@ The focused suites run separately with `python tests/run_lua.py` followed by
 `tests/history_data_test.lua`, `tests/transfers_test.lua` or
 `tests/machine_status_test.lua`.
 
+Surface Full Sankey, Groups and Focus pin mining-dominant materials at 50%
+and release the pin below 40%. The share is the measured mining residual divided
+by the material's full measured production. Recipe outputs include measured
+catalysts and recipe returns. Recorded imports included in production statistics
+reduce the mining residual. The latch is evaluated when the chart reads a
+production window and is saved per force, surface, supported period and material.
+Grouped bars apply the combined 50% threshold and preserve other members'
+external recipe feeds. A dominant resource's required fluid sets a minimum tier
+when the fluid is visible and the dependency is acyclic. This adds no ribbon.
+Mixed sources are compared by drill target counts. A tie favours fluid-free mining.
+Recycling products cut from the forward graph appear on the existing return lines.
+
 Optional native checks (Windows, a local licensed Factorio installation required):
 
 Keep test and review sessions muted. Automated clients use `--disable-audio`;

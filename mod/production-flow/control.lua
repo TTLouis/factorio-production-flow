@@ -44,7 +44,7 @@ end
 -- Re-baseline statistics because the engine may combine cumulative counters.
 if defines.events.on_forces_merged then
   script.on_event(defines.events.on_forces_merged, function(e)
-    Mining.invalidate()
+    Mining.invalidate(nil, nil, e.source_index, e.destination.index)
     local teams = storage.force_production
     local source = teams and teams[e.source_index]
     if not source and e.destination ~= game.forces.player and not ForceScope.team(e.destination) then
