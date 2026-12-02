@@ -83,6 +83,7 @@ end
 local function rt(key)
   local t, n = string.match(key, "^(%a+)/(.+)$")
   if t == "group" then return "▣" end
+  if t == "utility" then return Loc.join("[img=", key, "]") end
   return Loc.join("[", t, "=", n, "]")
 end
 
@@ -193,8 +194,19 @@ local function ribbon_tooltip(link, recipe_icons)
     return { "", rt(sprite_for(node)), " ", localised_name(node) }
   end
   local material = link.a.kind == "recipe" and link.b or link.a
+  -- A ribbon can carry only part of the folded node's total.
+  local rate_units
+  if material.kind ~= "folded" then
+    rate_units = units(material)
+  elseif link.fluid_rate == link.rate then
+    rate_units = Loc("unit-fluid-rate")
+  elseif link.fluid_rate == 0 then
+    rate_units = Loc("history-items-s")
+  end
+  local rate = string.format("%.5g", link.rate)
   local parts = { name(link.a), " → ", name(link.b),
-    Loc("sankey-total-flow", string.format("%.5g", link.rate), units(material)) }
+    Loc("sankey-total-flow", rate_units and rate or Loc("rate-per-second", rate), rate_units or "") }
+  if not rate_units then parts[#parts + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
   local details = link.details or {}
   if #details > 0 then parts[#parts + 1] = Loc("sankey-flow-by-recipe") end
   table.sort(details, function(a, b)
@@ -1070,6 +1082,8 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   local meshes, mesh_order, tooltips, hover = {}, {}, {}, {}
   local function ribbon_color(link)
     local src, dst = link.a, link.b
+    if src.kind == "folded" then return src.color end
+    if dst.kind == "folded" then return dst.color end
     local endpoint
     if src.is_cell or dst.is_cell then
       endpoint = src.is_cell and dst or src
@@ -1210,14 +1224,30 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
           end
         end
       end
+      local members
       if n.members then
         local parts = {}
-        for _, mk in ipairs(n.members) do parts[#parts + 1] = rt(mk) end
-        tip[#tip + 1] = Loc("sankey-members", Loc.join_list(parts, " "))
+        local consumed = n.member_rates and n.ci > L.center_ci and L.nodes[us.focus]
+        for _, mk in ipairs(n.members) do
+          if n.member_rates then
+            local row = n.member_rates[mk]
+            local member = { key = mk, kind = mk:match("^(%a+)/"), transport = row.transport }
+            parts[#parts + 1] = Loc.join(rt(sprite_for(member)), " ", localised_name(member), "  ",
+              Loc("history-formatted", fmt(row.rate), units(consumed or member)))
+          else
+            parts[#parts + 1] = rt(mk)
+          end
+        end
+        members = Loc("sankey-members", Loc.join_list(parts, n.member_rates and "\n" or " "))
+        tip[#tip + 1] = members
       end
       local details = Loc.join_list(tip, "\n")
       local shown = (n.prod > 0) and n.prod or n.cons
       local rate = n.rate_line or n.caption and n.context or n.kind == "recipe" and Loc("machine-status-recipe") or (Loc.join(fmt(shown), " ", units(n)))
+      if n.folded_rate then
+        rate = n.flow_kind == "mixed" and Loc("rate-per-second", fmt(n.folded_rate))
+          or Loc("history-formatted", fmt(n.folded_rate), units(n))
+      end
       local usage = not n.transport and us.neighborhood and n.selected_usage
       if usage then
         local material=L.nodes[us.focus]
@@ -1225,6 +1255,10 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         details=Loc("sankey-consumes-selected", display_name(material), rate, details)
       end
       local tooltip = { "", rt(sprite_for(n)), " ", localised_name(n), "\n", rate }
+      if n.member_rates then
+        if n.flow_kind == "mixed" then tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
+        tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-kept"), "\n\n", members)
+      end
       if n.note then tooltip[#tooltip + 1] = Loc.join("\n", n.note) end
       if usage then
         tooltip[#tooltip+1]=Loc.join(" ", Loc("selected-material-consumed", localised_name(L.nodes[us.focus])))
@@ -1300,7 +1334,8 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         count = count + 1
       end
       local bar_tags = n.transport and transport_tags(n.transport,n,us)
-        or { ssk_sk = "node", key = n.key, fx = (us.view == "focus"), part = "bar", ssk_card_material = pin_key or nil }
+        or { ssk_sk = "node", key = n.key, fx = (us.view == "focus"), part = "bar",
+             ssk_card_material = pin_key or nil, ssk_folded = n.kind == "folded" or nil }
       if n.is_cell then
         local half = n.width / 2
         local function stack(segments, side, x)
@@ -1351,7 +1386,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if not detailed then
         local selected = n.key == st.selected
         local height = selected and 18 or 12
-        local width = math.min(W, selected and 260 or math.floor(label_w * zoom))
+        local width = math.min(W, selected and not us.neighborhood and 260 or math.floor(label_w * zoom))
         local header = n.y - (n.top or (iy - 18))
         if selected or (us.show_labels and width >= 28 and header * zoom >= height + 1) then
           local x = math.min(n.x * zoom, W - width) / zoom
@@ -1369,15 +1404,17 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         late[#late + 1] = { n.x, iy, View.NODE_W, View.NODE_W,
           { type = "sprite-button", sprite = sprite_for(n), tooltip = tooltip, style = "slot_button",
             raise_hover_events = true, tags = n.transport and transport_tags(n.transport,n,us) or
-              { ssk_sk = "node", key = n.key, fx = (us.view == "focus"), ssk_card_material = pin_key or nil } },
+              { ssk_sk = "node", key = n.key, fx = (us.view == "focus"),
+                ssk_card_material = pin_key or nil, ssk_folded = n.kind == "folded" or nil } },
           toggled = (us.sel == n.key), fill = true, node_icon=n.key }
       end
       local show_label = us.show_labels or n.key == us.sel or n.key == us.pinned
-        or n.kind == "group" or n.transport~=nil
+        or n.kind == "group" or n.kind == "folded" or n.transport~=nil
         or (us.view == "focus" and base_key(n.key) == us.focus)
       if detailed and L.label_above then
         late[#late + 1] = { n.x, n.top or (iy - 18), label_w, 16,
-          { type = "label", caption = localised_name(n), tooltip = Loc.join(localised_name(n), "\n", details),
+          { type = "label", caption = localised_name(n),
+            tooltip = n.kind == "folded" and tooltip or Loc.join(localised_name(n), "\n", details),
             visible = show_label == true, tags = { ssk_label = n.key } },
           font = "default-small-bold", node_label=n.key }
         if usage or (n.kind ~= "recipe" and n.kind ~= "group") then
@@ -2132,6 +2169,7 @@ function SK.on_click(e, us)
   if tags and tags.ssk_ui=="transport_history" then return nil end
   local a = tags and tags.ssk_sk
   if not a then return nil end
+  if a == "node" and tags.ssk_folded then return "none" end
   SK.defaults(us)
   local player = game.get_player(e.player_index)
   local pi = player.index

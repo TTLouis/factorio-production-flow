@@ -11,9 +11,17 @@ local PERIOD = Config.period or 600
 local WARM_SECONDS = Config.warm_seconds or 600
 local RESOLUTION = Config.resolution or { 2560, 1440 }
 local cases = {}
-for _, renderer in ipairs({ "poly", "sprites" }) do
-  for _, tab in ipairs({ "balance", "focus", "sankey" }) do
-    cases[#cases + 1] = { tab=tab, renderer=renderer, name=tab .. "-" .. renderer }
+if Config.inspect then
+  -- Balance selected-material inspector captures for named materials.
+  for _, key in ipairs(Config.inspect) do
+    cases[#cases + 1] = { tab="balance", renderer="sprites", inspect=key,
+      name="inspect-" .. key:gsub("[^%w%-]", "-") }
+  end
+else
+  for _, renderer in ipairs({ "poly", "sprites" }) do
+    for _, tab in ipairs({ "balance", "focus", "sankey" }) do
+      cases[#cases + 1] = { tab=tab, renderer=renderer, name=tab .. "-" .. renderer }
+    end
   end
 end
 
@@ -222,7 +230,9 @@ local function open_case(UI, player, state, case)
   hide_other_screen_roots(player, state)
   if not storage.ui[player.index] then UI.open(player) end
   local us = storage.ui[player.index]
-  us.tab_id, us.surface, us.period = case.tab, state.surface, PERIOD
+  local surface = case.inspect and state.inspect_surfaces[case.inspect] or state.surface
+  local focus_key = case.inspect or state.focus
+  us.tab_id, us.surface, us.period = case.tab, surface, PERIOD
   us.view, us.preset, us.tier_mode = "detail", "all", "depth"
   us.bal_filter, us.bal_group, us.bal_sort = "all", nil, "priority"
   us.bal_mode, us.bal_details = "flow", false
@@ -230,7 +240,7 @@ local function open_case(UI, player, state, case)
   local balance, focus = SK.balance_state(us), SK.focus_state(us)
   for _, chart in ipairs({ balance, focus }) do
     reset_chart(chart, case.renderer)
-    chart.view, chart.focus, chart.focus_steps, chart.input_depth = "focus", state.focus, 2, 1
+    chart.view, chart.focus, chart.focus_steps, chart.input_depth = "focus", focus_key, 2, 1
     chart.focus_hist, chart.focus_forward = {}, {}
   end
   balance.neighborhood, focus.neighborhood = true, nil
@@ -238,6 +248,19 @@ local function open_case(UI, player, state, case)
   UI.open(player)
   profiler.stop()
   state.open_profile=tostring(profiler)
+  if case.inspect then
+    -- Select the material the way a Balance row's inspect button does.
+    local root = player.gui.screen.ssk_main
+    local button = find(root, function(e)
+      return e.tags and e.tags.ssk_ui == "focus_item" and e.tags.key == case.inspect end)
+    if button then
+      assert(UI.on_click{element=button, player_index=player.index, button=defines.mouse_button_type.left})
+    else
+      SK.select_focus(SK.balance_state(us), case.inspect)
+      UI.refresh(player, false, true)
+    end
+    assert(SK.balance_state(us).focus == case.inspect, "Balance inspector did not select " .. case.inspect)
+  end
   player.gui.screen.ssk_main.bring_to_front()
 end
 
@@ -424,6 +447,22 @@ function T.tick(UI, Sampler)
     state.focus, state.recorded_seconds = choose_material(rates), recorded
     state.focus_rates_at_warmup = rates.nodes[state.focus]
     state.phase, state.next_tick = "open", game.tick + 1
+    if Config.inspect then
+      state.inspect_surfaces, state.inspect_rates = {}, {}
+      for _, key in ipairs(Config.inspect) do
+        local best, activity = state.surface, -1
+        for _, candidate in pairs(game.surfaces) do
+          if candidate.name ~= "ssk-canvas" then
+            local node = Sampler.rates(candidate.index, PERIOD).nodes[key]
+            local total = node and ((node.prod or 0) + (node.cons or 0)) or 0
+            if total > activity then best, activity = candidate.name, total end
+          end
+        end
+        state.inspect_surfaces[key], state.inspect_rates[key] = best, activity
+      end
+      log("MODDED GUI INSPECT SURFACES " .. helpers.table_to_json({ surfaces=state.inspect_surfaces,
+        activity=state.inspect_rates }))
+    end
     if Config.persist_warmed~=false then
       state.warmed_save="_autosave-production-flow-modded-warmed.zip"
       game.auto_save("production-flow-modded-warmed")
@@ -467,7 +506,7 @@ function T.tick(UI, Sampler)
     end
     if Config.mining_cards and mining_step(UI,player,state) then return end
     if Config.overview_toolbar and overview_toolbar_step(UI,player,state) then return end
-    if not state.rate_card then
+    if not state.rate_card and not Config.inspect then
       open_case(UI, player, state, {tab="sankey", renderer="sprites"})
       local root = player.gui.screen.ssk_main
       local function material_bar(element, key)
@@ -496,8 +535,10 @@ function T.tick(UI, Sampler)
       state.next_tick = game.tick + 20
       return
     end
-    game.take_screenshot{player=player,path="modded-gui/" .. state.rate_card.screenshot,
-      resolution=RESOLUTION,show_gui=true,force_render=true}
+    if state.rate_card then
+      game.take_screenshot{player=player,path="modded-gui/" .. state.rate_card.screenshot,
+        resolution=RESOLUTION,show_gui=true,force_render=true}
+    end
     local actual_mods = {}
     for name, version in pairs(script.active_mods) do actual_mods[name] = version end
     local result = { cases=state.cases, coverage=state.coverage, saved_coverage=state.saved_coverage, warm_ticks=state.warm_ticks,
@@ -513,6 +554,7 @@ function T.tick(UI, Sampler)
     result.rate_card=state.rate_card
     result.mining_cards=state.mining_cards
     result.hidden_toolbar=state.hidden_toolbar
+    result.inspect_surfaces, result.inspect_rates = state.inspect_surfaces, state.inspect_rates
     write(player, "results", result)
     state.done = true
     assert(#state.failures == 0, "Reporter native GUI checks failed; see modded-gui/results.json")
@@ -544,7 +586,8 @@ function T.tick(UI, Sampler)
   end
   local ok, error_message = pcall(check_geometry, result)
   result.name, result.tab, result.renderer, result.passed = case.name, case.tab, case.renderer, ok
-  result.tick, result.focus, result.surface = game.tick, state.focus, state.surface
+  result.tick, result.focus, result.surface = game.tick, case.inspect or state.focus,
+    case.inspect and state.inspect_surfaces[case.inspect] or state.surface
   result.coverage, result.engine_mouse_input = Sampler.coverage(state.surface_index, PERIOD), false
   result.display_scale, result.display_resolution = player.display_scale, player.display_resolution
   result.controller_type,result.render_mode=player.controller_type,player.render_mode
@@ -574,7 +617,8 @@ function T.tick(UI, Sampler)
   end
   if not ok then
     result.error = tostring(error_message)
-    state.failures[#state.failures + 1] = { name=case.name, error=result.error }
+    -- Inspector captures document layouts, including known-bad baselines.
+    if not case.inspect then state.failures[#state.failures + 1] = { name=case.name, error=result.error } end
   end
   write(player, case.name, result)
   game.take_screenshot { player=player, path="modded-gui/" .. case.name .. ".png",
