@@ -1971,9 +1971,11 @@ local function folded_panel(inspector, name, caption, height)
   pane.style.height = math.max(60, inspector.height - height - 4)
   local header = panel.add { type = "flow", style = "frame_header_flow" }
   header.style.vertical_align, header.style.horizontally_stretchable = "center", true
+  header.style.width = inspector.width - 8
   local title = header.add { type = "label", style = "caption_label", caption = caption, tooltip = caption }
-  title.style.horizontally_stretchable = true
+  title.style.horizontally_squashable = true
   title.style.maximal_width = math.max(120, inspector.width - 56)
+  header.add { type = "empty-widget" }.style.horizontally_stretchable = true
   header.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close",
     tooltip = Loc("help-close"), tags = { ssk_sk = "inspector_close" } }
   return panel
@@ -2004,7 +2006,7 @@ local function show_folded_members(inspector, key, bucket)
         tags = { ssk_sk = "inspector_member", kind = "mining", key = member.mining_target, index = i,
           ssk_card_material = member.mining_target } }
     end
-    row.add { type = "label", style = "grey_label", caption = rate, ignored_by_interaction = true }
+    row.add { type = "label", style = "grey_label", caption = rate, ignored_by_interaction = true }.style.left_margin = 8
   end
 end
 

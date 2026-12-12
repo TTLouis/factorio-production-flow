@@ -839,7 +839,7 @@ function UI.on_click(e)
   local r = SK.on_click(e, chart)
   if r then
     if r ~= "none" then
-      local action = el.tags.ssk_sk
+      local action = tags.ssk_sk
       local graph_only = action == "zoom_in" or action == "zoom_out" or action == "zoom_fit"
         or action == "center_selection" or action == "reflow"
       refresh_material(player, chart, previous, false, graph_only)
