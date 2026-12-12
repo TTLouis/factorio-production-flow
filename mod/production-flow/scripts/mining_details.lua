@@ -106,7 +106,7 @@ function Mining.invalidate(sidx, discard, merged_source, merged_destination)
   end
 end
 
-local function drill_census(surface, force, fresh)
+local function drill_census(surface, force, fresh, revalidate)
   local target_force = force or (game.forces and game.forces.player) or "player"
   local force_key = type(target_force) == "string" and target_force or target_force.index
   local cache_key = surface.index .. ":" .. tostring(force_key)
@@ -116,7 +116,7 @@ local function drill_census(surface, force, fresh)
     if not cache then cache = {}; storage.mining_cache = cache end
   end
   local entry = cache and cache[cache_key]
-  if entry and entry.targets and entry.surface == surface and game.tick >= entry.tick then
+  if not revalidate and entry and entry.targets and entry.surface == surface and game.tick >= entry.tick then
     local age = game.tick - entry.tick
     if (fresh and age == 0) or (not fresh and age < DRILL_CACHE_TICKS) then
       return entry
@@ -158,13 +158,13 @@ function Mining.active_sources(surface, key, force)
   if next(sources) then return sources end
 end
 
-function Mining.sources_and_uses(sidx, key, force, fresh, include_patches)
+function Mining.sources_and_uses(sidx, key, force, fresh, include_patches, patch_to_validate)
   if not by_material then by_material = index_resources() end
   local made, used = {}, {}
   local definitions = by_material[key]
   local surface = definitions and game.surfaces[sidx]
   if not surface then return made, used end
-  local census = drill_census(surface, force, fresh)
+  local census = drill_census(surface, force, fresh, patch_to_validate ~= nil)
   for name, resource in pairs(definitions) do
     local row = {resource=resource, drills=census.counts[name]}
     if resource.products[key] then made[#made + 1] = row end
@@ -177,7 +177,7 @@ function Mining.sources_and_uses(sidx, key, force, fresh, include_patches)
     for _, row in ipairs(made) do
       if row.drills then
         local name = row.resource.name
-        local snapshots, partial = Patches.read(surface, force, name, census.targets[name])
+        local snapshots, partial = Patches.read(surface, force, name, census.targets[name], name == patch_to_validate)
         local amount, eligible = PatchMath.product(prototypes.entity[name].mineable_properties, key)
         row.patches, row.partial, row.estimated = {}, partial, 0
         for _, snapshot in ipairs(snapshots) do

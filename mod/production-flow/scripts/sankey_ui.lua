@@ -1718,12 +1718,12 @@ end
 
 local SCROLLBAR = 12
 
-local function chart_viewport_size(w, h, content_w, content_h)
+local function chart_viewport_size(w, h, content_w, content_h, reserve_horizontal)
   -- Start with neither track. Each axis can only add overflow to the other.
   local x = content_w > w
-  local y = content_h > h - (x and SCROLLBAR or 0)
+  local y = content_h > h - ((x or reserve_horizontal) and SCROLLBAR or 0)
   x = x or content_w > w - (y and SCROLLBAR or 0)
-  return w - (y and SCROLLBAR or 0), h - (x and SCROLLBAR or 0), x, y
+  return w - (y and SCROLLBAR or 0), h - ((x or reserve_horizontal) and SCROLLBAR or 0), x, y
 end
 
 local function scroll_track(parent, axis)
@@ -1803,12 +1803,15 @@ local function render_viewport(c, st)
   local chart = c.ssk_body.ssk_viewport
   local track_x = chart.ssk_scroll_x
   v.travel_x, v.thumb_x, v.thumb_w = update_track(track_x, "x", v.w, x, v.max_x)
-  local corner, reset = track_x.children[7], track_x.children[8]
-  local show_corner = v.max_x > 0 and v.max_y > 0
-  corner.visible, reset.visible = show_corner, show_corner
-  if show_corner then
-    track_x.style.width = v.w + SCROLLBAR
-    place(corner.children[1], v.w, 0, SCROLLBAR, SCROLLBAR, reset)
+  local background, reset = track_x.children[7], track_x.children[8]
+  local empty_track = v.reserve_horizontal and v.max_x == 0
+  local show_background = empty_track or (v.max_x > 0 and v.max_y > 0)
+  background.visible, reset.visible = show_background, show_background
+  if show_background then
+    local width = v.w + (v.max_y > 0 and SCROLLBAR or 0)
+    local left = empty_track and 0 or v.w
+    track_x.style.width = width
+    place(background.children[1], left, 0, width - left, SCROLLBAR, reset)
   end
   v.travel_y, v.thumb_y, v.thumb_h = update_track(chart.ssk_viewport_row.ssk_scroll_y, "y", v.h, y, v.max_y)
 end
@@ -1960,6 +1963,12 @@ local function close_folded_panel(inspector)
   end
 end
 
+local function folded_scope_matches(inspector, player, us)
+  return inspector and us.neighborhood and inspector.parent.valid and inspector.pane and inspector.pane.valid
+    and inspector.pane == inspector.parent.ssk_sp and inspector.focus == us.focus and inspector.period == us.period
+    and inspector.surface == (us.sidx or player.surface.index) and inspector.force == ForceScope.view_index(player)
+end
+
 local function folded_panel(inspector, name, caption, height)
   close_folded_panel(inspector)
   local parent = inspector.parent
@@ -2048,6 +2057,17 @@ function SK.pan_to(player, c, us, x, y)
 end
 
 function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph)
+  local st = rstate(player.index, us.view)
+  local folded = st.folded_inspector
+  if folded then
+    if folded.parent ~= c or not folded_scope_matches(folded, player, us) then
+      close_folded_panel(folded)
+      st.folded_inspector = nil
+      SK.clear_hover(player.index)
+    elseif only_auto and not full and not refresh_graph and (c.ssk_inspector_overflow or c.ssk_inspector_recipe) then
+      return
+    end
+  end
   if only_auto and not full and us.oversized then return end
   local hovered=storage.sk_hover and storage.sk_hover[player.index]
   if hovered and hovered.valid then
@@ -2079,6 +2099,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local overview_bands = with_sidebar and (not band_setting or band_setting.value)
   local setting = player.mod_settings["ssk-live-sankey-overview"]
   local managed_scroll = sidebar_chart and setting ~= nil and setting.value == true
+  -- Keep the plot height steady when filtering causes the custom track to appear or disappear.
+  local reserve_horizontal = full_chart and managed_scroll
+  if reserve_horizontal then layout_height = viewH - SCROLLBAR end
   local drawer = expanded and not with_sidebar
   local body = c.ssk_body
   if full or not SK.scroll_pane(c) or (body ~= nil) ~= sidebar_chart
@@ -2128,7 +2151,6 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   if not full_chart then c.ssk_bar.style.height = SK.toolbar_height(us) end
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
-  local st = rstate(player.index, us.view)
   if not only_auto or not us.focus or not us.neighborhood then
     close_folded_panel(st.folded_inspector)
     st.folded_inspector = nil
@@ -2267,14 +2289,14 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local height = math.ceil(L.content_h * zoom)
   local inner_w, inner_h, scroll_x, scroll_y
   if sidebar_chart then
-    inner_w, inner_h, scroll_x, scroll_y = chart_viewport_size(chart_w, viewH, width, height)
+    inner_w, inner_h, scroll_x, scroll_y = chart_viewport_size(chart_w, viewH, width, height, reserve_horizontal)
     position_drawer(inner_w, inner_h)
     pane.style.width, pane.style.height = chart_w, viewH
     pane.horizontal_scroll_policy = (not managed_scroll and scroll_x) and "always" or "never"
     pane.vertical_scroll_policy = (not managed_scroll and scroll_y) and "always" or "never"
     if managed_scroll then
       pane.style.width, pane.style.height = inner_w, inner_h
-      body.ssk_viewport.ssk_scroll_x.visible = scroll_x
+      body.ssk_viewport.ssk_scroll_x.visible = scroll_x or reserve_horizontal
       body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = scroll_y
     end
   else
@@ -2294,7 +2316,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     if n.folded_members then buckets[n.key] = { caption = n.caption, members = n.folded_members } end
   end
   if next(buckets) then
-    st.folded_inspector = { parent = c, pane = pane, focus = us.focus, width = inner_w - 8, height = viewH, buckets = buckets }
+    st.folded_inspector = { parent = c, pane = pane, focus = us.focus, period = us.period,
+      surface = us.sidx or player.surface.index, force = ForceScope.view_index(player),
+      width = inner_w - 8, height = viewH, buckets = buckets }
   end
   local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
   local paths = {}
@@ -2354,7 +2378,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   end
   if managed_scroll then
     local previous = us.chart_viewport
-    local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h}
+    local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h,
+      reserve_horizontal=reserve_horizontal}
     local x, y = previous and previous.x or 0, previous and previous.y or 0
     if us.fit_pending or nn == 0 then
       x, y = 0, 0
@@ -2465,8 +2490,7 @@ function SK.on_click(e, us)
   local pi = player.index
   if a == "inspector_folded" or a == "inspector_member" or a == "inspector_close" then
     local inspector = us.neighborhood and rstate(pi, us.view).folded_inspector
-    if not inspector or inspector.focus ~= us.focus or not inspector.parent.valid
-      or not inspector.pane or not inspector.pane.valid or inspector.pane ~= inspector.parent.ssk_sp then return "none" end
+    if not folded_scope_matches(inspector, player, us) then return "none" end
     local ancestor = e.element
     while ancestor and ancestor ~= inspector.parent do ancestor = ancestor.parent end
     if not ancestor then return "none" end

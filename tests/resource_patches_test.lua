@@ -3,11 +3,12 @@ local Math = TREQ("scripts.resource_patch_math")
 
 return function(handlers, gui_root)
   local prev_cache, prev_mining_cache, prev_status = storage.resource_patch_cache, storage.mining_cache, defines.entity_status
+  local prev_pins = storage.mining_pins
   local prev_tick = game.tick
   local prev_ore, prev_oil = rawget(prototypes.entity, "test-patch-ore"), rawget(prototypes.entity, "test-patch-oil")
   local ore, oil = "test-patch-ore", "test-patch-oil"
   prototypes.entity[ore] = {
-    mineable_properties={mining_time=2, required_fluid="sulfuric-acid", fluid_amount=10,
+    mineable_properties={minable=true, mining_time=2, required_fluid="sulfuric-acid", fluid_amount=10,
       products={{type="item", name=ore, amount_min=2, amount_max=4, independent_probability=0.5},
         {type="item", name=ore, amount=4, shared_probability={min=0, max=0.25}},
         {type="item", name="other", amount=99}}}
@@ -255,6 +256,8 @@ return function(handlers, gui_root)
   assert(jump.tags.x == 9 and first_hidden.tags.rate == 2 and second_hidden.tags.rate == 1)
   assert(LOC(first_hidden.children[2].children[2].caption) == "(9, 0) · 100 · No depletion estimate")
   assert(LOC(third_hidden.children[2].children[1].caption) == "[entity=test-drill]×1 · 0/1 working · Idle")
+  assert(third_hidden.children[2].children[1].spec.style == nil and third_hidden.children[2].children[2].spec.style == nil,
+    "Idle overflow rows need normal label contrast on the lighter frame")
   assert(scroll.children[#scroll.children].caption[1] == "production-flow.rate-card-patch-partial")
   assert(RateCard.render_body(body, scope.index, "item/" .. ore, 0, 290, options) == false)
   assert(overflow.valid and more.valid and pane.last_scroll_target == more)
@@ -294,12 +297,50 @@ return function(handlers, gui_root)
     "Focus details must render Resource patches through the shared rate card")
   chart.destroy()
 
+  -- Exercise the card, drill census and patch cache together. Removing a whole
+  -- patch leaves other drills on the same resource, so the old cached row still
+  -- exists even after the drill census itself has refreshed.
+  Mining.sources_and_uses = old_mining
+  Mining.invalidate()
+  local old_filter, old_surface = prototypes.get_entity_filtered, game.surfaces[surface.index]
+  prototypes.get_entity_filtered = function(filters)
+    if filters[1].type == "resource" then return {[ore]=prototypes.entity[ore]} end
+    return old_filter(filters)
+  end
+  surface.name, surface.valid = "patch-fixture", true
+  game.surfaces[surface.index] = surface
+  local find = surface.find_entities_filtered
+  surface.find_entities_filtered = function(query)
+    if query.type ~= "mining-drill" then return find(query) end
+    assert(query.force == force)
+    return a.valid and {a, d} or {d}
+  end
+  RateCard.render_body(body, surface.index, "item/" .. ore, 600, 290, options)
+  local live_section = assert(body.ssk_rate_card_patches)
+  local first_jump = live_section.ssk_rate_card_patch_1.ssk_rate_card_patch_jump
+  local second_jump = live_section.ssk_rate_card_patch_2.ssk_rate_card_patch_jump
+  local gone = first_jump.tags.id == a.unit_number and first_jump or second_jump
+  local kept = gone == first_jump and second_jump or first_jump
+  a.valid = false
+  game.tick = game.tick + 1
+  local ordinary = Mining.sources_and_uses(surface.index, "item/" .. ore, force, true, true)
+  assert(#ordinary[1].patches == 2, "Ordinary card samples must retain the 60-tick cache gate")
+  closed, destination = false, nil
+  assert(RateCard.on_click(player, gone, nil, close_all))
+  assert(not closed and not destination, "A cached patch removed within one sample interval must not be a jump target")
+  assert(RateCard.on_click(player, kept, nil, close_all))
+  assert(closed and destination.surface == surface and destination.position[1] == d.position.x)
+  card.destroy()
+  Mining.invalidate()
+  prototypes.get_entity_filtered, game.surfaces[surface.index] = old_filter, old_surface
+
   table.sort = sort
   defines.controllers = old_controllers
   History.card_rates, Mining.sources_and_uses = old_history, old_mining
 
   game.tick, defines.entity_status = prev_tick, prev_status
   storage.resource_patch_cache, storage.mining_cache = prev_cache, prev_mining_cache
+  storage.mining_pins = prev_pins
   rawset(prototypes.entity, ore, prev_ore)
   rawset(prototypes.entity, oil, prev_oil)
   print("resource patches OK")

@@ -563,6 +563,7 @@ local function capture_rate_card(UI,p,s)
     assert(SK.scroll_pane(panel).style.minimal_height==height,'Hiding a material changed the chart height')
     click(restore)
     assert(not next(us.hidden) and not find(panel,function(el)return el.tags.ssk_sk=='unhide_all' end))
+    assert(SK.scroll_pane(panel).style.minimal_height==height,'Restoring a hidden material changed the chart height')
     click(chart_control(p,'node',key))
     click(chart_control(p,'selection_actions'))
     s.stopped=true

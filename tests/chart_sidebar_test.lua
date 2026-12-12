@@ -163,9 +163,9 @@ do
   local original_build = View.build
   local panel = player.gui.screen.add{type="flow"}
   local L = {nodes={}, cols={}, seconds=60}
-  local build_width
-  View.build = function(_, _, width)
-    build_width = width
+  local build_width, build_height
+  View.build = function(_, _, width, height)
+    build_width, build_height = width, height
     return L
   end
   for _, managed in ipairs({false, true}) do
@@ -177,17 +177,21 @@ do
         local chart_w = mode == "expanded" and W - 328 or W
         local us = {view=view, focus=view == "focus" and focus_key or nil, sel=focus_key,
           sidebar_folded=mode == "folded"}
+        local reserve_horizontal = managed and view == "detail"
+        local content_h = reserve_horizontal and H - 12 or H
         local seen_width
         for _, case in ipairs({
           {0, 0, false, false}, {1, -12, true, false}, {-12, 1, false, true},
           {1, 0, true, true}, {0, 1, true, true}, {-1, -1, false, false},
         }) do
           local x, y = case[3], case[4]
-          local inner_w, inner_h = chart_w - (y and 12 or 0), H - (x and 12 or 0)
-          L.content_w, L.content_h = chart_w + case[1], H + case[2]
+          if reserve_horizontal then y = case[2] > 0 end
+          local inner_w, inner_h = chart_w - (y and 12 or 0), H - ((x or reserve_horizontal) and 12 or 0)
+          L.content_w, L.content_h = chart_w + case[1], content_h + case[2]
           SK.fill(player, panel, us, W, input_h, seen_width == nil)
           seen_width = seen_width or build_width
           assert(build_width == seen_width, "Overflow must not change the layout width")
+          if reserve_horizontal then assert(build_height == H - 12, "Layout must account for the reserved track") end
           local pane = SK.scroll_pane(panel)
           assert(panel.ssk_body.style.horizontal_spacing == 0, "Chart and sidebar must meet")
           assert(pane.style.width == (managed and inner_w or chart_w))
@@ -197,9 +201,10 @@ do
           if managed then
             local track = panel.ssk_body.ssk_viewport
             local v = us.chart_viewport
-            assert(track.ssk_scroll_x.visible == x and track.ssk_viewport_row.ssk_scroll_y.visible == y)
-            assert(track.ssk_scroll_x.children[7].visible == (x and y))
-            assert(track.ssk_scroll_x.style.width == inner_w + (x and y and 12 or 0))
+            local track_visible = x or reserve_horizontal
+            assert(track.ssk_scroll_x.visible == track_visible and track.ssk_viewport_row.ssk_scroll_y.visible == y)
+            assert(track.ssk_scroll_x.children[7].visible == ((x and y) or (reserve_horizontal and not x)))
+            assert(track.ssk_scroll_x.style.width == inner_w + (track_visible and y and 12 or 0))
             assert(v.w == inner_w and v.h == inner_h)
             assert(v.max_x == math.max(0, L.content_w - inner_w) and v.max_y == math.max(0, L.content_h - inner_h))
           else

@@ -163,6 +163,7 @@ end
 
 local function patch_rows(section, groups, names, list, scope, units, width)
   local row_index = 0
+  local secondary_style = list == "visible" and "grey_label" or nil
   for _, name in ipairs(names) do
     local group = groups[name]
     local rows = group[list]
@@ -188,7 +189,7 @@ local function patch_rows(section, groups, names, list, scope, units, width)
       local idle = patch.working == 0
       local output = idle and Loc("rate-card-patch-idle") or patch_rate(patch.rate, units)
       patch_label(details, Loc("rate-card-patch-drills", drills, patch.working, patch.assigned, output),
-        idle and "grey_label" or nil, detail_width)
+        idle and secondary_style or nil, detail_width)
       local reserves, tooltip
       if patch.yield then
         reserves = Loc("rate-card-patch-yield", string.format("%.0f", patch.yield * 100))
@@ -207,19 +208,19 @@ local function patch_rows(section, groups, names, list, scope, units, width)
         end
       end
       local reserve_label = patch_label(details, Loc.join(Loc("rate-card-patch-location", x, y), " · ", reserves),
-        "grey_label", detail_width, tooltip)
+        secondary_style, detail_width, tooltip)
       reserve_label.style.font = "default-small"
       if patch.fluid and patch.fluid_rate > 0 then
         local fluid = RecipeDetails.material_label("fluid/" .. patch.fluid)
         patch_label(details, Loc("rate-card-patch-fluid", fluid, patch_rate(patch.fluid_rate, Loc("unit-fluid-rate"))),
-          "grey_label", detail_width)
+          secondary_style, detail_width)
       end
     end
     if list == "visible" and #names > 1 then
       patch_label(section, Loc("rate-card-patch-subtotal", patch_rate(group.mine.estimated, units)), "grey_label", width)
     end
     if group.mine.partial and (list == "visible" or #rows > 0) then
-      patch_label(section, Loc("rate-card-patch-partial", Patches.DRILL_LIMIT), "grey_label", width)
+      patch_label(section, Loc("rate-card-patch-partial", Patches.DRILL_LIMIT), secondary_style, width)
     end
   end
 end
@@ -283,7 +284,7 @@ local function open_patch_overflow(player, button)
   header.add{type="empty-widget", ignored_by_interaction=true}.style.horizontally_stretchable = true
   header.add{type="sprite-button", name="ssk_rate_card_patch_overflow_close", style="frame_action_button",
     sprite="utility/close", tooltip=Loc("rate-card-patch-overflow-close"), tags={ssk_rate_card="patch_close"}}
-  patch_label(frame, Loc("rate-card-patch-hidden-rate", patch_rate(hidden_rate, units)), "grey_label", width - 16)
+  patch_label(frame, Loc("rate-card-patch-hidden-rate", patch_rate(hidden_rate, units)), nil, width - 16)
   local scroll = frame.add{type="scroll-pane", name="ssk_rate_card_patch_overflow_scroll", style="naked_scroll_pane",
     horizontal_scroll_policy="never", vertical_scroll_policy="auto-and-reserve-space", direction="vertical"}
   scroll.style.vertically_stretchable = true
@@ -304,7 +305,7 @@ local function jump_to_patch(player, button, close_all)
   if tags.surface ~= scope.surface or tags.force ~= scope.force or tags.key ~= scope.key then return end
   if not overflow and frame.parent and frame.parent.visible == false then return end
   if button.parent.visible == false or section.visible == false or frame.visible == false then return end
-  local mines = Mining.sources_and_uses(tags.surface, tags.key, force, true, true)
+  local mines = Mining.sources_and_uses(tags.surface, tags.key, force, true, true, tags.resource)
   for _, mine in ipairs(mines) do
     if mine.resource.name == tags.resource then
       for _, patch in ipairs(mine.patches or {}) do

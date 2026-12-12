@@ -168,9 +168,9 @@ local function resource_entry(surface, force, name)
   return scope[name]
 end
 
-function P.read(surface, force, name, entities)
+function P.read(surface, force, name, entities, revalidate)
   local entry = resource_entry(surface, force, name)
-  if entry.tick and game.tick - entry.tick < P.SAMPLE_TICKS then return entry.rows, entry.partial end
+  if not revalidate and entry.tick and game.tick - entry.tick < P.SAMPLE_TICKS then return entry.rows, entry.partial end
 
   if entry.dirty or entry.census ~= entities then
     local drills, max_radius, partial = ordered_drills(entities)

@@ -227,17 +227,30 @@ local function test_folded_navigation()
     local list = assert(c.ssk_inspector_overflow.ssk_inspector_members)
     assert(list.vertical_scroll_policy == "auto-and-reserve-space")
     assert(find(list, "inspector_member", ore, "item") and find(list, "inspector_member", ore, "mining"))
+    local fingerprint = us.render_fingerprint
+    local rate_change = source.links["item/source-1>" .. focus]
+    rate_change.rate = rate_change.rate + 0.125
+    SK.fill(player, c, us, 950, 780, false, true, source)
+    assert(c.ssk_inspector_overflow.ssk_inspector_members == list and us.render_fingerprint == fingerprint)
     assert(click("inspector_close") == "none" and not c.ssk_inspector_overflow and us.focus == focus)
+    assert(c.ssk_sp.style.height == 780)
+    SK.fill(player, c, us, 950, 780, false, true, source)
+    assert(us.render_fingerprint ~= fingerprint, "Closing overflow must resume graph updates")
     click("inspector_folded", "folded/2")
     assert(click("inspector_member", recipe, "recipe") == "none")
-    assert(c.ssk_inspector_recipe.tags.key == recipe and not c.ssk_inspector_overflow and us.focus == focus)
-    SK.fill(player, c, us, 950, 780, false, false, source)
-    assert(not c.ssk_inspector_recipe)
+    local detail = assert(c.ssk_inspector_recipe)
+    assert(detail.tags.key == recipe and not c.ssk_inspector_overflow and us.focus == focus)
+    rate_change.rate = rate_change.rate + 0.125
+    SK.fill(player, c, us, 950, 780, false, true, source)
+    assert(c.ssk_inspector_recipe == detail)
+    us.period = 3600
+    SK.fill(player, c, us, 950, 780, false, true, source)
+    assert(not c.ssk_inspector_recipe, "Changing scope must dismiss open recipe details")
     click("inspector_folded", "folded/0")
     local stale_member = assert(find(c, "inspector_member", ore, "item"))
     us.focus = retained_ore
     assert(SK.on_click({element = stale_member, player_index = player.index}, us) == "none" and us.focus == retained_ore)
-    SK.fill(player, c, us, 950, 780, false, false, source)
+    SK.fill(player, c, us, 950, 780, false, true, source)
     assert(not c.ssk_inspector_overflow and not stale_member.valid)
     us.focus = focus
     SK.fill(player, c, us, 950, 780, true, false, source)
