@@ -1932,7 +1932,8 @@ local function close_folded_panel(inspector)
   local panel = parent.ssk_inspector_overflow or parent.ssk_inspector_recipe
   if panel then
     panel.destroy()
-    parent.ssk_sp.style.height = inspector.height
+    local pane = inspector.pane
+    if pane and pane.valid and pane == parent.ssk_sp then pane.style.height = inspector.height end
   end
 end
 
@@ -1946,7 +1947,7 @@ local function folded_panel(inspector, name, caption, height)
   panel.style.padding = 4
   pane.style.height = math.max(60, inspector.height - height - 4)
   local header = panel.add { type = "flow", style = "frame_header_flow" }
-  header.style.vertical_align = "center"
+  header.style.vertical_align, header.style.horizontally_stretchable = "center", true
   local title = header.add { type = "label", style = "caption_label", caption = caption, tooltip = caption }
   title.style.horizontally_stretchable = true
   title.style.maximal_width = math.max(120, inspector.width - 56)
@@ -1965,7 +1966,7 @@ local function show_folded_members(inspector, key, bucket)
   list.style.vertical_spacing = 2
   for i, member in ipairs(bucket.members) do
     local row = list.add { type = "flow", direction = "horizontal" }
-    row.style.vertical_align = "center"
+    row.style.vertical_align, row.style.horizontally_stretchable = "center", true
     local rate, display = folded_member_rate(member), localised_name(member)
     local tags = member.transport and transport_tags(member.transport, member)
       or { ssk_sk = "inspector_member", key = member.key, kind = member.kind, index = i,
@@ -2104,7 +2105,10 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
   local st = rstate(player.index, us.view)
-  if not only_auto or not us.focus then close_folded_panel(st.folded_inspector) end
+  if not only_auto or not us.focus or not us.neighborhood then
+    close_folded_panel(st.folded_inspector)
+    st.folded_inspector = nil
+  end
   if us.view == "focus" and not us.focus then
     if not keep_controls or #c.ssk_bar.children==0 then
       focus_toolbar(c.ssk_bar, us, player)
@@ -2266,7 +2270,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     if n.folded_members then buckets[n.key] = { caption = n.caption, members = n.folded_members } end
   end
   if next(buckets) then
-    st.folded_inspector = { parent = c, focus = us.focus, width = inner_w - 8, height = viewH, buckets = buckets }
+    st.folded_inspector = { parent = c, pane = pane, focus = us.focus, width = inner_w - 8, height = viewH, buckets = buckets }
   end
   local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
   local paths = {}
@@ -2435,7 +2439,8 @@ function SK.on_click(e, us)
   local pi = player.index
   if a == "inspector_folded" or a == "inspector_member" or a == "inspector_close" then
     local inspector = us.neighborhood and rstate(pi, us.view).folded_inspector
-    if not inspector or inspector.focus ~= us.focus or not inspector.parent.valid then return "none" end
+    if not inspector or inspector.focus ~= us.focus or not inspector.parent.valid
+      or not inspector.pane or not inspector.pane.valid or inspector.pane ~= inspector.parent.ssk_sp then return "none" end
     local ancestor = e.element
     while ancestor and ancestor ~= inspector.parent do ancestor = ancestor.parent end
     if not ancestor then return "none" end

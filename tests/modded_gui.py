@@ -141,6 +141,8 @@ def run(stage,manifest,args):
                         except (BadZipFile, OSError, ValueError, EOFError):
                             time.sleep(.5);continue
                     evidence=json.loads((stage/'script-output/modded-gui/results.json').read_text())
+                    if evidence.get('failures'):
+                        raise RuntimeError(f"Native GUI checks failed: {evidence['failures']}")
                     if rail:
                         expected={'rail-port-exclusions','rail-dedicated-ports','rail-suggestion-draft','rail-outlines-chart','rail-editor','cells-shared-edit','rail-overview','rail-stopped','rail-heading',
                             'rail-scheduled','rail-history-time','rail-history-events','cells-flow','cells-map',
@@ -152,6 +154,12 @@ def run(stage,manifest,args):
                     if evidence['display_scale']!=args.scale:raise RuntimeError('Unexpected actual native GUI scale')
                     shots={}
                     witnesses={}
+                    def record_screenshot(name):
+                        shot = stage/'script-output/modded-gui'/name
+                        if not shot.is_file() or shot.stat().st_size < 10000:
+                            raise RuntimeError(f'Missing native screenshot: {shot}')
+                        shots[shot.name] = digest(shot)
+
                     for case in evidence['cases']:
                         if not rail:
                             if type(case.get('mining_nodes')) is not int:
@@ -160,9 +168,17 @@ def run(stage,manifest,args):
                                 raise RuntimeError(f"Missing Full Sankey mining bar: {case['name']}")
                             if case.get('mining_expected') and not case.get('selected_mining_node'):
                                 raise RuntimeError(f"Missing inspected mining bar: {case['name']}")
-                        shot=stage/'script-output/modded-gui'/f"{case['name']}.png"
-                        if not shot.is_file() or shot.stat().st_size<10000:raise RuntimeError(f'Missing native screenshot: {shot}')
-                        shots[shot.name]=digest(shot)
+                        record_screenshot(f"{case['name']}.png")
+                        overflow = case.get('inspector_overflow')
+                        if overflow:
+                            opened = bool(overflow.get('screenshot'))
+                            if opened != bool(overflow['buckets']) or opened != (overflow.get('close_preserved_focus') is True):
+                                raise RuntimeError(f"Incomplete Inspector overflow interaction: {case['name']}")
+                            if bool(overflow.get('recipe_key')) != bool(overflow.get('recipe_screenshot')):
+                                raise RuntimeError(f"Incomplete Inspector recipe evidence: {case['name']}")
+                            for field in ('screenshot', 'recipe_screenshot'):
+                                if overflow.get(field):
+                                    record_screenshot(overflow[field])
                         if case.get('camera'):
                             from PIL import Image
                             witness=stage/'script-output/modded-gui'/f"{case['name']}-camera-witness.png"
@@ -194,10 +210,12 @@ def run(stage,manifest,args):
                                 raise RuntimeError(f'Missing mining chart screenshot: {shot}')
                             shots[shot.name] = digest(shot)
                         for case in evidence['mining_cards']:
-                            shot=stage/'script-output/modded-gui'/case['screenshot']
-                            if not shot.is_file() or shot.stat().st_size<10000:
-                                raise RuntimeError(f'Missing resource card screenshot: {shot}')
-                            shots[shot.name]=digest(shot)
+                            if bool(case.get('overflow_screenshot')) != (case.get('overflow_closed') is True):
+                                raise RuntimeError(f"Incomplete resource-patch overflow interaction: {case['screenshot']}")
+                            record_screenshot(case['screenshot'])
+                            for field in ('bottom_screenshot', 'overflow_screenshot'):
+                                if case.get(field):
+                                    record_screenshot(case[field])
                     if getattr(args, 'overview_toolbar', False):
                         from gui_interaction import overview_pixels
                         shot=stage/'script-output/modded-gui'/evidence['hidden_toolbar']['screenshot']
