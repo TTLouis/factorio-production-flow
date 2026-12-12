@@ -287,7 +287,6 @@ local function open_patch_overflow(player, button)
   local scroll = frame.add{type="scroll-pane", name="ssk_rate_card_patch_overflow_scroll", style="naked_scroll_pane",
     horizontal_scroll_policy="never", vertical_scroll_policy="auto-and-reserve-space", direction="vertical"}
   scroll.style.vertically_stretchable = true
-  scroll.style.vertical_spacing = 4
   local max_height = source.style.maximal_height
   scroll.style.maximal_height = math.min(360, math.max(100, (max_height or 420) - 60))
   patch_rows(scroll, groups, names, "hidden", scope, units, width - 20)

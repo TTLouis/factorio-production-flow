@@ -141,6 +141,17 @@ for _, tab in ipairs({ "balance", "focus" }) do
       "Flow must update its heading from the History picker")
     assert(not action(main, "f_history") and not action(main, "f_back") and not action(main, "f_clear_history"),
       "Balance must keep the Focus visit controls out of its toolbar")
+    local flow = tabs.ssk_balance_flow_panel
+    local toolbar = flow.ssk_bar.ssk_toolbar_strip
+    local previous = fx.focus_hist[#fx.focus_hist]
+    fx.folded_visit = {from = previous, to = fx.focus}
+    UI.refresh(player, true)
+    local back = assert(action(flow, "f_back"))
+    assert(toolbar.valid and back.spec.style == "tool_button" and not action(flow, "f_forward"),
+      "The reused Balance heading should expose the contextual Back action")
+    assert(UI.on_click { element = back, player_index = 1 })
+    assert(fx.focus == previous and not fx.folded_visit and not action(flow, "f_back"),
+      "The contextual Back action must return to the prior chart and clear itself")
   else
     local open = find(main, function(e) return e.tags.ssk_picker == "open" end)
     assert(open and not find(main, function(e) return e.type == "choose-elem-button" end), "split selectors remain")

@@ -715,11 +715,31 @@ local function sidebar_button(row, us)
   button.enabled = us.view ~= "focus" or us.focus ~= nil
 end
 
+local function folded_back(heading, us, key)
+  local back = heading.ssk_folded_back
+  local history = us.focus_hist
+  local visit = us.folded_visit
+  if visit and visit.to == key and history and visit.from == history[#history] then
+    local tip = Loc("sankey-back-to", material_caption(visit.from))
+    if not back then
+      back = heading.add { type = "sprite-button", name = "ssk_folded_back", index = 1, style = "tool_button",
+        sprite = "utility/left_arrow", tags = { ssk_sk = "f_back" } }
+    end
+    back.tooltip = tip
+  elseif back then
+    back.destroy()
+    back = nil
+  end
+  local name = heading.ssk_material_name
+  if name then name.style.maximal_width = back and 124 or 160 end
+end
+
 local function focus_toolbar(bar, us, player)
   local main = toolbar_strip(bar, us)
   if us.neighborhood then
     local heading = MaterialPicker.add_heading(main, us.toolbar_width)
     MaterialPicker.update_heading(heading, us.focus)
+    folded_back(heading, us, us.focus)
   else
     small(main, Loc("material-picker-item-fluid"))
     MaterialPicker.button(main, us.focus, "focus")
@@ -741,11 +761,14 @@ local function focus_toolbar(bar, us, player)
   settings_button(actions, us)
 end
 
-function SK.update_balance_actions(panel, us, key, player_index)
+function SK.update_balance_actions(panel, us, chart, player_index)
+  local key = chart.focus
   local bar = panel.ssk_bar
   local strip = bar and bar.ssk_toolbar_strip
-  local actions = strip and strip.ssk_toolbar_rows.ssk_toolbar_main.ssk_toolbar_actions
+  local main = strip and strip.ssk_toolbar_rows.ssk_toolbar_main
+  local actions = main and main.ssk_toolbar_actions
   if not actions then return end
+  if main.ssk_material_heading then folded_back(main.ssk_material_heading, chart, key) end
   local watch, machines = actions.ssk_watch_action, actions.ssk_machine_action
   watch.enabled = Watch.available(player_index, us, key)
   watch.toggled = watch.enabled and Watch.get(us, us.sidx, key) ~= nil
@@ -1963,7 +1986,6 @@ local function show_folded_members(inspector, key, bucket)
   local list = panel.add { type = "scroll-pane", name = "ssk_inspector_members", style = "naked_scroll_pane",
     horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
   list.style.horizontally_stretchable, list.style.height = true, height - 34
-  list.style.vertical_spacing = 2
   for i, member in ipairs(bucket.members) do
     local row = list.add { type = "flow", direction = "horizontal" }
     row.style.vertical_align, row.style.horizontally_stretchable = "center", true
@@ -2405,6 +2427,7 @@ end
 -- returns: nil (not ours) | "redraw" | "rebuild"
 function SK.select_focus(us, key)
   if not key or key == us.focus then return false end
+  us.folded_visit = nil
   us.focus_hist = us.focus_hist or {}
   if us.focus then table.insert(us.focus_hist, us.focus) end
   trim_history(us.focus_hist, us)
@@ -2420,6 +2443,7 @@ function SK.step_history(us, steps)
   local from = steps < 0 and us.focus_hist or us.focus_forward
   local to = steps < 0 and us.focus_forward or us.focus_hist
   if math.abs(steps) > #from then return false end
+  us.folded_visit = nil
   for _ = 1, math.abs(steps) do
     if us.focus then to[#to + 1] = us.focus end
     us.focus = table.remove(from)
@@ -2459,7 +2483,11 @@ function SK.on_click(e, us)
         else
           local key = tags.kind == "mining" and member.mining_target or material_key(member)
           close_folded_panel(inspector)
-          if SK.select_focus(us, key) then return "rebuild" end
+          local previous = us.focus
+          if SK.select_focus(us, key) then
+            us.folded_visit = {from = previous, to = key}
+            return "rebuild"
+          end
         end
       end
     end

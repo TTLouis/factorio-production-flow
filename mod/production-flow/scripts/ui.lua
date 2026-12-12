@@ -235,7 +235,7 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   if not only_auto or fx.live ~= false then
     SK.fill(player, flow, fx, fx.canvas_w, fx.canvas_h, false, only_auto, nil, refresh_graph)
   end
-  SK.update_balance_actions(flow, us, fx.focus, player.index)
+  SK.update_balance_actions(flow, us, fx, player.index)
 end
 
 function fill.transfers(player, c, us)
