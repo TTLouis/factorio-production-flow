@@ -450,16 +450,16 @@ edges[#edges + 1] = {from=plate,to="recipe/fixture-unmined",rate=1}
 edges[#edges + 1] = {from="recipe/fixture-unmined",to=circuit,rate=1}
 local function unmined_bytes(layout)
   local L = build({layout=layout,hidden={[ore]=true,[iron]=true,[oil]=true}})
-  local rows = {string.format("%a %a %a", L.scale, L.content_w, L.content_h)}
+  local rows = {string.format("%.17g %.17g %.17g", L.scale, L.content_w, L.content_h)}
   for _, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
       assert(not n.mining)
-      rows[#rows + 1] = string.format("%s %a %a %a %a", n.key, n.x, n.top, n.y, n.h)
+      rows[#rows + 1] = string.format("%s %.17g %.17g %.17g %.17g", n.key, n.x, n.top, n.y, n.h)
     end
   end
   assert(#L.links > 0, "The unmined layout fixture needs a ribbon")
   for _, link in ipairs(L.segments or L.links) do
-    rows[#rows + 1] = string.format("%s %s %s %a %a %a %a %a", link.from, link.to,
+    rows[#rows + 1] = string.format("%s %s %s %.17g %.17g %.17g %.17g %.17g", link.from, link.to,
       link.route, link.y1, link.y2, link.t, link.cx0, link.cx1)
   end
   return table.concat(rows, "\n")

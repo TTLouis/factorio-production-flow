@@ -57,6 +57,12 @@ jobs:
           persist-credentials: false
       - name: Install Lua test runtime
         run: python -m pip install lupa==2.8
+      - name: Use portable double formatting in the v0.4.19 mining test
+        if: steps.release.outputs.tag == 'v0.4.19'
+        run: |
+          # Linux Lua 5.2 rejects %a. Keep the tagged assertions and use
+          # round-trip precision only in the test's geometry snapshots.
+          sed -i '/string\.format(/s/%a/%.17g/g' release-source/tests/mining_graph_test.lua
       - name: Test release source and publishing logic
         run: |
           python release-source/tests/run_lua.py
