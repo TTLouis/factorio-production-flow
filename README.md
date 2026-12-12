@@ -19,12 +19,14 @@ Charts default to individual item and fluid names. Optional grouping and
 the layout of dense charts are still being refined.
 
 - **Balance.** Find shortages and explore what makes and uses the selected item
-  or fluid. Switch from Flow to History to compare production, use, net rate
+  or fluid. Open **+N others** in a crowded Flow column to browse the remaining
+  connections. Switch from Flow to History to compare production, use, net rate
   and chest stock on the same timeline.
 - **Transfers.** Follow confirmed Space Age cargo deliveries by platform, or
   browse Space Exploration cargo rocket and delivery cannon routes, items and
   shipment history.
 - **Focus.** Trace upstream and downstream recipe connections for one material.
+  Toggle the overview and details together in Focus or Full Sankey.
 - **Cells.** Group machines into production cells and subdivisions, compare
   measured throughput with capacity, and follow linked train stops, their
   buffer stock, and cargo history. Hover a train-rate label or value to see
@@ -46,6 +48,8 @@ Sankey overview box** in per-player mod settings to use Factorio’s native scro
 The Full Sankey overview shows all plotted links and highlights the selected chain. Turn off **Show Full Sankey overview bands** in map mod settings to keep the overview's clickable materials and viewport box with fewer elements to draw. Hover over a material for its rate preview. Turn on **Detailed Full Sankey ribbons** in per-player mod settings to see recipe details on ribbon hover.
 
 Click a machine icon in the Full Sankey side card to preview a matching machine or drill and jump to it in remote view. Alt-click a material in Full Sankey, Focus, Balance Flow, or the Flow chart of an individual cell without subcells to open its rate history. Use the pushpin to keep the flyout beside other materials and the chevron to fold it to its title bar. **Used by** lists every observed consuming recipe in the flyout's reported period.
+
+For a mined material, **Resource patches** compares what working drills can produce now with the measured average for the selected period. Use a patch's map button to visit it. If there are more than eight patches, open the additional list to find the rest. See [how the estimates work](docs/calculations.md#resource-patches).
 
 Destination/source colors, hover highlighting, pinned selections, optional labels,
 Fit and Center help you explore the charts. Automatic updates preserve selectors and

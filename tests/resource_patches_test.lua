@@ -165,8 +165,11 @@ return function(handlers, gui_root)
       return {key="item/" .. ore, prod=62, cons=1, net=61, netp=61 / 62, status="surplus"}
     end
   }
-  RateCard.render_body(gui_root, scope.index, "item/" .. ore, 600, 290, options)
-  local section = assert(gui_root.ssk_rate_card_patches)
+  local card = gui_root.add{type="frame", name="ssk_rate_card_pinned:fixture"}
+  local pane = card.add{type="scroll-pane", name="ssk_rate_card_scroll"}
+  local body = pane.add{type="flow", name="ssk_rate_card_body"}
+  RateCard.render_body(body, scope.index, "item/" .. ore, 600, 290, options)
+  local section = assert(body.ssk_rate_card_patches)
   assert(section.children[#section.children].caption[1] == "production-flow.rate-card-patch-partial")
   local format_rate = TREQ("scripts.balance_ui").format_rate
   local function check_comparison(expected_total, expected_period, expected_subtotals)
@@ -217,24 +220,69 @@ return function(handlers, gui_root)
   assert(RateCard.on_click(player, button, nil, function() closed = true end))
   assert(destination.type == 2 and destination.surface == scope and destination.position[1] == 1.5
     and destination.position[2] == -2.5)
-  scope.valid = old_valid
-
   for i = 4, 10 do visible[i] = patch(i, 11 - i) end
+  visible[9].depletion = nil
   mines[1].estimated = 45
   mines[2] = {resource={name=oil, caption=oil, products={["item/" .. ore]=true}}, estimated=2.5,
     patches={{resource=oil, x=-20, y=0, rate=2.5, yield=1.25, assigned=1, working=1,
       drills={["test-drill"]=1}, fluid_rate=0}}}
-  gui_root.clear()
-  RateCard.render_body(gui_root, scope.index, "item/" .. ore, 0, 290, options)
-  section = assert(gui_root.ssk_rate_card_patches)
+  RateCard.render_body(body, scope.index, "item/" .. ore, 0, 290, options)
+  section = assert(body.ssk_rate_card_patches)
   assert(section.ssk_rate_card_patch_8 and not section.ssk_rate_card_patch_9)
   check_comparison(47.5, "1 min", {45, 2.5})
   local infinite = patch_details(8, 2)[2]
   assert(LOC(infinite.caption) == "(-20, 0) · Average yield 125%")
   assert(infinite.tooltip == nil)
-  local more = section.children[#section.children]
-  assert(LOC(more.caption) == "+3 more patches")
-  assert(LOC(more.tooltip) == "Combined estimated rate of hidden patches: " .. format_rate(3) .. " items/s")
+  local more_row = section.children[#section.children]
+  local more = assert(more_row.ssk_rate_card_patch_more)
+  assert(more.type == "sprite-button" and more.spec.style == "tool_button")
+  assert(LOC(more_row.children[2].caption) == "+3 more patches")
+  assert(LOC(more.tooltip) == "Show the remaining patches. Combined estimated rate: " .. format_rate(3) .. " items/s")
+  local function open_overflow()
+    pane.scroll_to_element(more)
+    assert(RateCard.on_click(player, more, nil))
+    assert(pane.visible == false)
+    return assert(card.ssk_rate_card_patch_overflow)
+  end
+  local overflow = open_overflow()
+  local scroll = assert(overflow.ssk_rate_card_patch_overflow_scroll)
+  assert(scroll.type == "scroll-pane" and scroll.vertical_scroll_policy == "auto-and-reserve-space")
+  local first_hidden = assert(scroll.ssk_rate_card_patch_1)
+  local second_hidden = assert(scroll.ssk_rate_card_patch_2)
+  local third_hidden = assert(scroll.ssk_rate_card_patch_3)
+  assert(not scroll.ssk_rate_card_patch_4)
+  local jump = assert(first_hidden.ssk_rate_card_patch_jump)
+  assert(jump.tags.x == 9 and first_hidden.tags.rate == 2 and second_hidden.tags.rate == 1)
+  assert(LOC(first_hidden.children[2].children[2].caption) == "(9, 0) · 100 · No depletion estimate")
+  assert(LOC(third_hidden.children[2].children[1].caption) == "[entity=test-drill]×1 · 0/1 working · Idle")
+  assert(scroll.children[#scroll.children].caption[1] == "production-flow.rate-card-patch-partial")
+  assert(RateCard.render_body(body, scope.index, "item/" .. ore, 0, 290, options) == false)
+  assert(overflow.valid and more.valid and pane.last_scroll_target == more)
+  assert(RateCard.on_click(player, overflow.children[1].ssk_rate_card_patch_overflow_close, nil))
+  assert(pane.visible and pane.last_scroll_target == more and section.valid and card.valid and not overflow.valid)
+  assert(not RateCard.on_click(player, jump, nil), "A destroyed patch jump must be ignored")
+
+  overflow = open_overflow()
+  jump = overflow.ssk_rate_card_patch_overflow_scroll.ssk_rate_card_patch_1.ssk_rate_card_patch_jump
+  closed, destination = false, nil
+  local function close_all() closed = true end
+  player.force_index = player.force_index + 1
+  assert(RateCard.on_click(player, jump, nil, close_all))
+  player.force_index = force.index
+  assert(not closed and not destination, "A jump from another force must be ignored")
+  scope.valid = false
+  assert(RateCard.on_click(player, jump, nil, close_all))
+  scope.valid = true
+  assert(not closed and not destination, "A jump to a deleted surface must be ignored")
+  local stale = visible[9]
+  visible[9] = patch(21, 2)
+  assert(RateCard.on_click(player, jump, nil, close_all))
+  assert(not closed and not destination, "A patch no longer found in the live census must be ignored")
+  visible[9] = stale
+  assert(RateCard.on_click(player, jump, nil, close_all))
+  assert(destination.surface == scope and destination.position[1] == 9 and destination.position[2] == 0)
+  assert(card.valid and pane.visible and not overflow.valid, "Jump restores the pinned card's original pane")
+  scope.valid = old_valid
 
   local SK = TREQ("scripts.sankey_ui")
   local focus_player = game.players[1]

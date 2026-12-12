@@ -83,6 +83,7 @@ end
 local function rt(key)
   local t, n = string.match(key, "^(%a+)/(.+)$")
   if t == "group" then return "▣" end
+  if t == "utility" then return Loc.join("[img=", key, "]") end
   return Loc.join("[", t, "=", n, "]")
 end
 
@@ -154,6 +155,10 @@ end
 local function units(n)
   return (n.kind == "fluid" or n.flow_kind == "fluid") and Loc("unit-fluid-rate")
     or n.kind == "recipe" and Loc("sankey-crafts-s") or Loc("history-items-s")
+end
+
+local function folded_member_rate(member)
+  return Loc("history-formatted", fmt(member.rate), units({kind = member.flow_kind}))
 end
 
 local function sprite_for(n)
@@ -231,8 +236,19 @@ local function ribbon_tooltip(link, recipe_icons)
     return { "", rt(sprite_for(node)), " ", localised_name(node) }
   end
   local material = link.a.kind == "recipe" and link.b or link.a
+  -- A ribbon can carry only part of the folded node's total.
+  local rate_units
+  if link.fluid_rate == link.rate then
+    rate_units = Loc("unit-fluid-rate")
+  elseif link.fluid_rate == 0 then
+    rate_units = Loc("history-items-s")
+  elseif not link.fluid_rate then
+    rate_units = units(material)
+  end
+  local rate = string.format("%.5g", link.rate)
   local parts = { name(link.a), " → ", name(link.b),
-    Loc("sankey-total-flow", string.format("%.5g", link.rate), units(material)) }
+    Loc("sankey-total-flow", rate_units and rate or Loc("rate-per-second", rate), rate_units or "") }
+  if not rate_units then parts[#parts + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
   local details = link.details or {}
   if #details > 0 then parts[#parts + 1] = Loc("sankey-flow-by-recipe") end
   table.sort(details, function(a, b)
@@ -1145,6 +1161,8 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   local meshes, mesh_order, tooltips, hover = {}, {}, {}, {}
   local function ribbon_color(link)
     local src, dst = link.a, link.b
+    if src.kind == "folded" then return src.color end
+    if dst.kind == "folded" then return dst.color end
     local endpoint
     if link.mining then
       endpoint = dst
@@ -1291,7 +1309,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
           end
         end
       end
-      if n.members then
+      local members
+      if n.folded_members then
+        local parts = {}
+        for _, member in ipairs(n.folded_members) do
+          parts[#parts + 1] = Loc.join(rt(sprite_for(member)), " ", localised_name(member), "  ", folded_member_rate(member))
+        end
+        members = Loc("sankey-members", Loc.join_list(parts, "\n"))
+      elseif n.members then
         local parts = {}
         for _, mk in ipairs(n.members) do parts[#parts + 1] = rt(mk) end
         tip[#tip + 1] = Loc("sankey-members", Loc.join_list(parts, " "))
@@ -1299,6 +1324,10 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       local details = Loc.join_list(tip, "\n")
       local shown = (n.prod > 0) and n.prod or n.cons
       local rate = n.rate_line or n.caption and n.context or n.kind == "recipe" and Loc("machine-status-recipe") or (Loc.join(fmt(shown), " ", units(n)))
+      if n.folded_rate then
+        rate = n.flow_kind == "mixed" and Loc("rate-per-second", fmt(n.folded_rate))
+          or Loc("history-formatted", fmt(n.folded_rate), units(n))
+      end
       local usage = not n.transport and us.neighborhood and n.selected_usage
       if usage then
         local material=L.nodes[us.focus]
@@ -1306,6 +1335,11 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         details=Loc("sankey-consumes-selected", display_name(material), rate, details)
       end
       local tooltip = { "", rt(sprite_for(n)), " ", localised_name(n), "\n", rate }
+      if n.folded_members then
+        if n.flow_kind == "mixed" then tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
+        tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-kept"), "\n\n", members)
+        tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-open"))
+      end
       if n.note then tooltip[#tooltip + 1] = Loc.join("\n", n.note) end
       if usage then
         tooltip[#tooltip+1]=Loc.join(" ", Loc("selected-material-consumed", localised_name(L.nodes[us.focus])))
@@ -1385,7 +1419,8 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         count = count + 1
       end
       local bar_tags = n.transport and transport_tags(n.transport,n,us)
-        or { ssk_sk = "node", key = n.mining_target or n.key, mining_node = n.mining and n.key or nil,
+        or { ssk_sk = n.kind == "folded" and "inspector_folded" or "node",
+          key = n.mining_target or n.key, mining_node = n.mining and n.key or nil,
           mining_target_hover = n.has_mining, fx = (us.view == "focus"), part = "bar",
           ssk_card_material = pin_key or nil }
       if n.is_cell then
@@ -1438,7 +1473,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if not detailed then
         local selected = n.key == st.selected
         local height = selected and 18 or 12
-        local width = math.min(label_bound, selected and 260 or math.floor(label_w * zoom))
+        local width = math.min(label_bound, selected and not us.neighborhood and 260 or math.floor(label_w * zoom))
         local header = n.y - (n.top or (iy - 18))
         if selected or (us.show_labels and width >= 28 and header * zoom >= height + 1) then
           local x = math.min(n.x * zoom, label_bound - width) / zoom
@@ -1455,17 +1490,18 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         stem.ignored_by_interaction = true
         late[#late + 1] = { n.x, iy, View.NODE_W, View.NODE_W,
           { type = "sprite-button", sprite = sprite_for(n), tooltip = tooltip, style = "slot_button",
-            raise_hover_events = true, tags = n.mining and bar_tags or n.transport and transport_tags(n.transport,n,us) or
+            raise_hover_events = true, tags = (n.mining or n.kind == "folded") and bar_tags or n.transport and transport_tags(n.transport,n,us) or
               { ssk_sk = "node", key = n.key, mining_target_hover = n.has_mining,
                 fx = (us.view == "focus"), ssk_card_material = pin_key or nil } },
           toggled = (us.sel == n.key), fill = true, node_icon=n.key }
       end
       local show_label = us.show_labels or n.key == us.sel or n.key == us.pinned
-        or n.kind == "group" or n.transport~=nil or n.mining~=nil
+        or n.kind == "group" or n.kind == "folded" or n.transport~=nil or n.mining~=nil
         or (us.view == "focus" and base_key(n.key) == us.focus)
       if detailed and L.label_above then
         late[#late + 1] = { n.x, n.top or (iy - 18), label_w, 16,
-          { type = "label", caption = localised_name(n), tooltip = Loc.join(localised_name(n), "\n", details),
+          { type = "label", caption = localised_name(n),
+            tooltip = n.kind == "folded" and tooltip or Loc.join(localised_name(n), "\n", details),
             visible = show_label == true, tags = { ssk_label = n.key } },
           font = "default-small-bold", node_label=n.key }
         if usage or (n.kind ~= "recipe" and n.kind ~= "group") then
@@ -1854,7 +1890,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
     return label
   end
   if material then
-    RateCard.render_body(body, sidx, material, us.period or Sampler.DEFAULT_PERIOD, text_width, options)
+    if RateCard.render_body(body, sidx, material, us.period or Sampler.DEFAULT_PERIOD, text_width, options) == false then return end
     if selected then
       local masked = recipe_summary(selected, 3, options.recipe_icons, true)
       if #masked > 0 then
@@ -1888,6 +1924,78 @@ local function rstate(pi, view)
   local k = view == "focus" and (pi .. ":focus") or pi
   storage.sk_render[k] = storage.sk_render[k] or { ribbons = {} }
   return storage.sk_render[k]
+end
+
+local function close_folded_panel(inspector)
+  local parent = inspector and inspector.parent
+  if not parent or not parent.valid then return end
+  local panel = parent.ssk_inspector_overflow or parent.ssk_inspector_recipe
+  if panel then
+    panel.destroy()
+    parent.ssk_sp.style.height = inspector.height
+  end
+end
+
+local function folded_panel(inspector, name, caption, height)
+  close_folded_panel(inspector)
+  local parent = inspector.parent
+  local pane = parent.ssk_sp
+  local panel = parent.add { type = "frame", style = "inside_deep_frame", direction = "vertical",
+    name = name, index = pane.get_index_in_parent() }
+  panel.style.width, panel.style.height = inspector.width, height
+  panel.style.padding = 4
+  pane.style.height = math.max(60, inspector.height - height - 4)
+  local header = panel.add { type = "flow", style = "frame_header_flow" }
+  header.style.vertical_align = "center"
+  local title = header.add { type = "label", style = "caption_label", caption = caption, tooltip = caption }
+  title.style.horizontally_stretchable = true
+  title.style.maximal_width = math.max(120, inspector.width - 56)
+  header.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close",
+    tooltip = Loc("help-close"), tags = { ssk_sk = "inspector_close" } }
+  return panel
+end
+
+local function show_folded_members(inspector, key, bucket)
+  local height = math.min(36 + #bucket.members * 30, 190, math.max(68, math.floor(inspector.height / 2)))
+  local panel = folded_panel(inspector, "ssk_inspector_overflow", bucket.caption, height)
+  panel.tags = { key = key }
+  local list = panel.add { type = "scroll-pane", name = "ssk_inspector_members", style = "naked_scroll_pane",
+    horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
+  list.style.horizontally_stretchable, list.style.height = true, height - 34
+  list.style.vertical_spacing = 2
+  for i, member in ipairs(bucket.members) do
+    local row = list.add { type = "flow", direction = "horizontal" }
+    row.style.vertical_align = "center"
+    local rate, display = folded_member_rate(member), localised_name(member)
+    local tags = member.transport and transport_tags(member.transport, member)
+      or { ssk_sk = "inspector_member", key = member.key, kind = member.kind, index = i,
+        ssk_card_material = material_key(member) }
+    local tooltip = member.transport and transport_tooltip(member.transport, true) or Loc.join(display, "\n", rate)
+    row.add { type = "sprite-button", style = "tool_button", sprite = sprite_for(member), tooltip = tooltip, tags = tags }
+    local label = row.add { type = "label", style = "clickable_label", caption = display, tooltip = tooltip, tags = tags }
+    label.style.horizontally_stretchable = true
+    label.style.maximal_width = math.max(60, inspector.width - 180)
+    if member.mining_target then
+      row.add { type = "sprite-button", style = "tool_button", sprite = "utility/search",
+        tooltip = Loc.join(mining_caption({mining_material = member.mining_target}), "\n", Loc("mining-flow-select")),
+        tags = { ssk_sk = "inspector_member", kind = "mining", key = member.mining_target, index = i,
+          ssk_card_material = member.mining_target } }
+    end
+    row.add { type = "label", style = "grey_label", caption = rate, ignored_by_interaction = true }
+  end
+end
+
+local function show_folded_recipe(inspector, member)
+  local caption = Loc.join(rt(sprite_for(member)), " ", localised_name(member))
+  local height = math.min(142, math.max(82, math.floor(inspector.height / 2)))
+  local panel = folded_panel(inspector, "ssk_inspector_recipe", caption, height)
+  panel.tags = { key = member.key }
+  local pane = panel.add { type = "scroll-pane", style = "naked_scroll_pane",
+    horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
+  pane.style.horizontally_stretchable, pane.style.height = true, height - 34
+  local detail = pane.add { type = "label", style = "label", caption = Loc("sankey-consumes-selected",
+    localised_name({key = inspector.focus}), folded_member_rate(member), member.context or "") }
+  detail.style.single_line, detail.style.maximal_width = false, inspector.width - 36
 end
 
 function SK.toolbar_height(us)
@@ -1996,6 +2104,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   c.ssk_bar.style.padding = 0
   local canvas = pane.ssk_canvas
   local st = rstate(player.index, us.view)
+  if not only_auto or not us.focus then close_folded_panel(st.folded_inspector) end
   if us.view == "focus" and not us.focus then
     if not keep_controls or #c.ssk_bar.children==0 then
       focus_toolbar(c.ssk_bar, us, player)
@@ -2063,6 +2172,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     end
     return
   end
+  close_folded_panel(st.folded_inspector)
+  st.folded_inspector = nil
   local size_changed = us.oversized ~= (L.budget ~= nil)
   us.oversized, us.render_fingerprint = L.budget ~= nil, L.render_fingerprint
   local notice = c.ssk_size_notice
@@ -2149,7 +2260,14 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   canvas.style.width = CW
   canvas.style.height = CH
   local nn = 0
-  for _ in pairs(L.nodes) do nn = nn + 1 end
+  local buckets = {}
+  for _, n in pairs(L.nodes) do
+    nn = nn + 1
+    if n.folded_members then buckets[n.key] = { caption = n.caption, members = n.folded_members } end
+  end
+  if next(buckets) then
+    st.folded_inspector = { parent = c, focus = us.focus, width = inner_w - 8, height = viewH, buckets = buckets }
+  end
   local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
   local paths = {}
   local overview_returns = overview_bands and {} or nil
@@ -2315,7 +2433,33 @@ function SK.on_click(e, us)
   SK.defaults(us)
   local player = game.get_player(e.player_index)
   local pi = player.index
-  if a == "node" and us.neighborhood and e.shift then
+  if a == "inspector_folded" or a == "inspector_member" or a == "inspector_close" then
+    local inspector = us.neighborhood and rstate(pi, us.view).folded_inspector
+    if not inspector or inspector.focus ~= us.focus or not inspector.parent.valid then return "none" end
+    local ancestor = e.element
+    while ancestor and ancestor ~= inspector.parent do ancestor = ancestor.parent end
+    if not ancestor then return "none" end
+    if a == "inspector_close" then
+      close_folded_panel(inspector)
+    elseif a == "inspector_folded" then
+      local bucket = inspector.buckets[tags.key]
+      if bucket then show_folded_members(inspector, tags.key, bucket) end
+    else
+      local panel = inspector.parent.ssk_inspector_overflow
+      local bucket = panel and inspector.buckets[panel.tags.key]
+      local member = bucket and bucket.members[tags.index]
+      if member and member.key == tags.key then
+        if member.kind == "recipe" then
+          show_folded_recipe(inspector, member)
+        else
+          local key = tags.kind == "mining" and member.mining_target or material_key(member)
+          close_folded_panel(inspector)
+          if SK.select_focus(us, key) then return "rebuild" end
+        end
+      end
+    end
+    return "none"
+  elseif a == "node" and us.neighborhood and e.shift then
     us.pinned = us.pinned ~= tags.key and tags.key or nil
   elseif a == "unpin" then us.pinned=nil; if us.view~="focus" then us.sel=nil end
   elseif a == "center_selection" then us.center_pending=true
@@ -2490,7 +2634,7 @@ end
 
 function SK.on_hover(e, entering)
   local tags = e.element.valid and e.element.tags
-  if not tags or (tags.ssk_sk ~= "node" and tags.ssk_sk ~= "ribbon") then return false end
+  if not tags or (tags.ssk_sk ~= "node" and tags.ssk_sk ~= "ribbon" and tags.ssk_sk ~= "inspector_folded") then return false end
   -- Hover events are player/tick events. The saved element reference must also
   -- survive a script reload, since it controls deterministic GUI rebuilds.
   storage.sk_hover=storage.sk_hover or {}

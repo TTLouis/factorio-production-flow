@@ -55,8 +55,10 @@ for _, key in ipairs({ "ribbon_in_1", "ribbon_in_2", "ribbon_in_3", "ribbon_in_4
 end
 P.count = P.RIBBON + #P.ribbon
 P.OVERVIEW_DIM = P.count + 1
-P.count = P.OVERVIEW_DIM
 local overview_dim = { 0x65, 0x68, 0x6C }
+P.INSPECTOR_FOLDED = P.OVERVIEW_DIM + 1
+P.count = P.INSPECTOR_FOLDED
+local inspector_folded = { 0x96, 0x96, 0x96 }
 local materials = {
   ["iron-ore"]=4, ["iron-plate"]=4, ["steel-plate"]=4, ["molten-iron"]=4,
   ["copper-ore"]=5, ["copper-plate"]=5, ["copper-cable"]=5, ["molten-copper"]=5,
@@ -77,6 +79,7 @@ function P.rgb(i)
   if i == P.GREY then return P.grey.color end
   if i == P.DIM then return P.dim.color end
   if i == P.OVERVIEW_DIM then return overview_dim end
+  if i == P.INSPECTOR_FOLDED then return inspector_folded end
   if i > P.RIBBON then return P.ribbon[i-P.RIBBON] end
   if i > P.DIM then return P.quiet[i-P.DIM] end
   return P.colors[i]

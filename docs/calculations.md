@@ -37,6 +37,27 @@ Multi-output recipes can remain separate recipe nodes. Returned catalysts are
 netted out of drawn links. A Balance consumer label reports consumption of the
 selected material, not its output production rate.
 
+In Balance Flow, a shared recipe's ingredients are divided among its products
+in proportion to their net output rates. For example, a recipe that uses 12 ore/s
+and makes 3 plates/s and 1 slag/s assigns 9 ore/s to plates and 3 ore/s to slag.
+The calculation uses the numerical output rates even when a recipe makes both
+items and fluids. This is an allocation convention. It cannot tell which input
+physically became each product.
+
+## Resource patches
+
+The rate card groups drills targeting the same resource when their mining areas
+overlap or are within two tiles of one another. Remaining ore counts each
+reachable tile once. Untapped extensions of the deposit are outside the estimate.
+For infinite resources, the card reports average yield. If more than 2,000 drills
+target one resource, the patch figures cover only the sampled drills.
+
+The current estimate uses working drills, their effective speed, mining time,
+yield and productivity. Depletion time uses the resource drain rate, so extra
+products from productivity do not shorten it. Required mining fluid depends
+on the number of mining cycles. A change in drill activity can make these
+estimates differ from the measured average over the selected period.
+
 ## Utilisation and warnings
 
 Current crafting capacity sums crafting_speed / recipe_time over tracked machines.

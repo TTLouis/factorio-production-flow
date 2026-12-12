@@ -18,6 +18,7 @@ local R = {NAME = "ssk_rate_card"}
 local PINNED = R.NAME .. "_pinned:"
 local MIN_HISTORY_SECONDS = 600
 local PATCH_LIMIT = 8
+local PATCH_OVERFLOW = "ssk_rate_card_patch_overflow"
 
 local function pinned_name(tags)
   local tab = tags.tab and tags.tab .. ":" or ""
@@ -120,12 +121,12 @@ local function depletion_duration(seconds)
   return Sampler.duration(seconds)
 end
 
-local function patch_section(body, mines, measured, period_caption, units, width, surface, force)
+local function ranked_patches(mines)
   local ranked, groups, names = {}, {}, {}
   local estimated = 0
   for _, mine in ipairs(mines) do
     if mine.patches and #mine.patches > 0 then
-      groups[mine.resource.name] = {mine=mine, visible={}}
+      groups[mine.resource.name] = {mine=mine, visible={}, hidden={}}
       estimated = estimated + mine.estimated
       for _, patch in ipairs(mine.patches) do ranked[#ranked + 1] = patch end
     end
@@ -143,29 +144,32 @@ local function patch_section(body, mines, measured, period_caption, units, width
     if i <= limit then
       group.visible[#group.visible + 1] = patch
     else
+      group.hidden[#group.hidden + 1] = patch
       hidden_rate = hidden_rate + patch.rate
     end
   end
+  return ranked, groups, names, estimated, hidden_rate
+end
 
-  body.add{type="line"}
-  local section = body.add{type="flow", direction="vertical", name="ssk_rate_card_patches"}
-  section.style.vertical_spacing = 4
-  local function label(parent, caption, style, max_width, tooltip)
-    local element = parent.add{type="label", caption=caption, style=style, tooltip=tooltip}
-    element.style.single_line, element.style.maximal_width = false, max_width or width
-    return element
-  end
-  local function rate(value, unit)
-    return Loc("rate-card-patch-rate", BalanceUI.format_rate(value), unit or units)
-  end
-  label(section, Loc("rate-card-patches"), "caption_label")
-  label(section, Loc("rate-card-patch-comparison", rate(estimated), period_caption, rate(measured)), "grey_label",
-    width, Loc("rate-card-patch-comparison-tooltip"))
+local function patch_label(parent, caption, style, width, tooltip)
+  local element = parent.add{type="label", caption=caption, style=style, tooltip=tooltip}
+  element.style.single_line, element.style.maximal_width = false, width
+  return element
+end
+
+local function patch_rate(value, units)
+  return Loc("rate-card-patch-rate", BalanceUI.format_rate(value), units)
+end
+
+local function patch_rows(section, groups, names, list, scope, units, width)
   local row_index = 0
   for _, name in ipairs(names) do
     local group = groups[name]
-    label(section, Loc.join("[entity=" .. name .. "] ", group.mine.resource.caption), "semibold_label")
-    for _, patch in ipairs(group.visible) do
+    local rows = group[list]
+    if list == "visible" or #rows > 0 then
+      patch_label(section, Loc.join("[entity=" .. name .. "] ", group.mine.resource.caption), "semibold_label", width)
+    end
+    for _, patch in ipairs(rows) do
       row_index = row_index + 1
       local row = section.add{type="flow", direction="horizontal", name="ssk_rate_card_patch_" .. row_index,
         tags={resource=name, assigned=patch.assigned, working=patch.working, drills=patch.drills,
@@ -175,14 +179,15 @@ local function patch_section(body, mines, measured, period_caption, units, width
       local x, y = math.floor(patch.x), math.floor(patch.y)
       local button = row.add{type="sprite-button", name="ssk_rate_card_patch_jump", style="tool_button",
         sprite="utility/map", tooltip=Loc("rate-card-patch-jump", x, y),
-        tags={ssk_rate_card="patch_jump", surface=surface, force=force.index, x=patch.x, y=patch.y}}
+        tags={ssk_rate_card="patch_jump", surface=scope.surface, force=scope.force, key=scope.key,
+          resource=name, id=patch.id, x=patch.x, y=patch.y}}
       button.style.width, button.style.height = 24, 24
       local details = row.add{type="flow", direction="vertical"}
       local detail_width = width - 30
       local drills = Loc.join_list(drill_icons(patch.drills), " ")
       local idle = patch.working == 0
-      local output = idle and Loc("rate-card-patch-idle") or rate(patch.rate)
-      label(details, Loc("rate-card-patch-drills", drills, patch.working, patch.assigned, output),
+      local output = idle and Loc("rate-card-patch-idle") or patch_rate(patch.rate, units)
+      patch_label(details, Loc("rate-card-patch-drills", drills, patch.working, patch.assigned, output),
         idle and "grey_label" or nil, detail_width)
       local reserves, tooltip
       if patch.yield then
@@ -196,28 +201,122 @@ local function patch_section(body, mines, measured, period_caption, units, width
           tooltip = Loc.join(tooltip, "\n", depletion)
           if duration then
             reserves = Loc.join(remaining, " · ", Loc("rate-card-patch-time-left", duration))
+          elseif list == "hidden" then
+            reserves = Loc.join(remaining, " · ", depletion)
           end
         end
       end
-      local reserve_label = label(details, Loc.join(Loc("rate-card-patch-location", x, y), " · ", reserves),
+      local reserve_label = patch_label(details, Loc.join(Loc("rate-card-patch-location", x, y), " · ", reserves),
         "grey_label", detail_width, tooltip)
       reserve_label.style.font = "default-small"
       if patch.fluid and patch.fluid_rate > 0 then
         local fluid = RecipeDetails.material_label("fluid/" .. patch.fluid)
-        label(details, Loc("rate-card-patch-fluid", fluid, rate(patch.fluid_rate, Loc("unit-fluid-rate"))),
+        patch_label(details, Loc("rate-card-patch-fluid", fluid, patch_rate(patch.fluid_rate, Loc("unit-fluid-rate"))),
           "grey_label", detail_width)
       end
     end
-    if #names > 1 then
-      label(section, Loc("rate-card-patch-subtotal", rate(group.mine.estimated)), "grey_label")
+    if list == "visible" and #names > 1 then
+      patch_label(section, Loc("rate-card-patch-subtotal", patch_rate(group.mine.estimated, units)), "grey_label", width)
     end
-    if group.mine.partial then
-      label(section, Loc("rate-card-patch-partial", Patches.DRILL_LIMIT), "grey_label")
+    if group.mine.partial and (list == "visible" or #rows > 0) then
+      patch_label(section, Loc("rate-card-patch-partial", Patches.DRILL_LIMIT), "grey_label", width)
     end
   end
-  if #ranked > limit then
-    label(section, Loc("rate-card-patch-more", #ranked - limit), "grey_label", width,
-      Loc("rate-card-patch-more-tooltip", rate(hidden_rate)))
+end
+
+local function patch_section(body, mines, measured, period_caption, units, scope)
+  local ranked, groups, names, estimated, hidden_rate = ranked_patches(mines)
+  if not ranked then return end
+  local width = scope.width
+  body.add{type="line"}
+  local section = body.add{type="flow", direction="vertical", name="ssk_rate_card_patches", tags=scope}
+  section.style.vertical_spacing = 4
+  patch_label(section, Loc("rate-card-patches"), "caption_label", width)
+  patch_label(section, Loc("rate-card-patch-comparison", patch_rate(estimated, units), period_caption,
+    patch_rate(measured, units)), "grey_label", width, Loc("rate-card-patch-comparison-tooltip"))
+  patch_rows(section, groups, names, "visible", scope, units, width)
+  if #ranked > PATCH_LIMIT then
+    local more = section.add{type="flow", direction="horizontal"}
+    more.style.vertical_align = "center"
+    local tooltip = Loc("rate-card-patch-more-tooltip", patch_rate(hidden_rate, units))
+    more.add{type="sprite-button", name="ssk_rate_card_patch_more", style="tool_button", sprite="utility/list_view",
+      tooltip=tooltip, tags={ssk_rate_card="patch_more"}}
+    patch_label(more, Loc("rate-card-patch-more", #ranked - PATCH_LIMIT), "grey_label", width - 36, tooltip)
+  end
+end
+
+local function close_patch_overflow(frame)
+  local source = frame.parent[frame.tags.scroll]
+  if source then source.visible = true end
+  frame.destroy()
+end
+
+local function patch_scope(player, tags)
+  local surface = tags.surface and game.surfaces[tags.surface]
+  if surface and surface.valid and tags.force == ForceScope.view_index(player) then
+    return surface, ForceScope.view(player)
+  end
+end
+
+local function open_patch_overflow(player, button)
+  local section = button.parent.parent
+  local source = section.parent.parent
+  local scope = section.tags
+  local surface, force = patch_scope(player, scope)
+  if not surface or not source or source.type ~= "scroll-pane" or source.visible == false
+    or not source.parent or source.parent[PATCH_OVERFLOW] then return end
+  local mines = Mining.sources_and_uses(scope.surface, scope.key, force, false, true)
+  local ranked, groups, names, _, hidden_rate = ranked_patches(mines)
+  if not ranked or #ranked <= PATCH_LIMIT then return end
+
+  local width = scope.width
+  local _, kind = material(scope.key)
+  local units = Loc(kind == "fluid" and "unit-fluid-rate" or "history-items-s")
+  scope.scroll = source.name
+  local frame = source.parent.add{type="frame", name=PATCH_OVERFLOW, direction="vertical",
+    style="inside_shallow_frame_with_padding", tags=scope}
+  frame.style.vertically_stretchable = true
+  frame.style.width = width + 14
+  local header = frame.add{type="flow", direction="horizontal"}
+  header.style.vertical_align = "center"
+  patch_label(header, Loc("rate-card-patch-overflow"), "caption_label", width - 32)
+  header.add{type="empty-widget", ignored_by_interaction=true}.style.horizontally_stretchable = true
+  header.add{type="sprite-button", name="ssk_rate_card_patch_overflow_close", style="frame_action_button",
+    sprite="utility/close", tooltip=Loc("rate-card-patch-overflow-close"), tags={ssk_rate_card="patch_close"}}
+  patch_label(frame, Loc("rate-card-patch-hidden-rate", patch_rate(hidden_rate, units)), "grey_label", width - 16)
+  local scroll = frame.add{type="scroll-pane", name="ssk_rate_card_patch_overflow_scroll", style="naked_scroll_pane",
+    horizontal_scroll_policy="never", vertical_scroll_policy="auto-and-reserve-space", direction="vertical"}
+  scroll.style.vertically_stretchable = true
+  scroll.style.vertical_spacing = 4
+  local max_height = source.style.maximal_height
+  scroll.style.maximal_height = math.min(360, math.max(100, (max_height or 420) - 60))
+  patch_rows(scroll, groups, names, "hidden", scope, units, width - 20)
+  source.visible = false
+end
+
+local function jump_to_patch(player, button, close_all)
+  local tags = button.tags
+  local surface, force = patch_scope(player, tags)
+  if not surface or not tags.key then return end
+  local section = button.parent.parent
+  local frame = section.parent
+  local overflow = frame.name == PATCH_OVERFLOW and frame or nil
+  local scope = (overflow or section).tags
+  if tags.surface ~= scope.surface or tags.force ~= scope.force or tags.key ~= scope.key then return end
+  if not overflow and frame.parent and frame.parent.visible == false then return end
+  if button.parent.visible == false or section.visible == false or frame.visible == false then return end
+  local mines = Mining.sources_and_uses(tags.surface, tags.key, force, true, true)
+  for _, mine in ipairs(mines) do
+    if mine.resource.name == tags.resource then
+      for _, patch in ipairs(mine.patches or {}) do
+        if tags.id == patch.id and tags.x == patch.x and tags.y == patch.y then
+          if overflow then close_patch_overflow(overflow) end
+          close_all(player)
+          player.set_controller{type=defines.controllers.remote, surface=surface, position={tags.x, tags.y}}
+          return
+        end
+      end
+    end
   end
 end
 
@@ -286,6 +385,14 @@ end
 
 function R.render_body(body, sidx, key, period, width, options)
   local cell, capacity = options.cell, options.capacity
+  local force = not cell and (options.player and ForceScope.view(options.player) or ForceScope.force())
+  local overflow = body.parent and body.parent.parent and body.parent.parent[PATCH_OVERFLOW]
+  if overflow then
+    local scope = overflow.tags
+    if force and force.index == scope.force and sidx == scope.surface and key == scope.key and period == scope.period
+      and width == scope.width then return false end
+    close_patch_overflow(overflow)
+  end
   body.clear()
   body.style.width = width
   local made, used, rates, row
@@ -327,9 +434,7 @@ function R.render_body(body, sidx, key, period, width, options)
   end
   local recipe_context = {rates = rates}
   local mined, mining_uses = {}, {}
-  local force
   if not cell then
-    force = options.player and ForceScope.view(options.player) or ForceScope.force()
     mined, mining_uses = Mining.sources_and_uses(sidx, key, force, options.fresh ~= false, force ~= nil)
   end
   if options.recipe_tables or #mined + #mining_uses > 0 then
@@ -344,7 +449,10 @@ function R.render_body(body, sidx, key, period, width, options)
       local preview_surface = options.player and sidx
       recipe_table(body, made_by, mined, width, false, options.recipe_icons, observed, preview_surface)
       recipe_table(body, used_by, mining_uses, width, true, options.recipe_icons, observed, preview_surface)
-      patch_section(body, mined, row and row.prod, period_caption, units, width, sidx, force)
+      if force and row then
+        patch_section(body, mined, row.prod, period_caption, units,
+          {surface=sidx, force=force.index, key=key, period=period, width=width})
+      end
     end
     return
   end
@@ -421,21 +529,25 @@ function R.refresh(player, us, bring_forward, fresh)
 end
 
 function R.on_click(player, element, us, close_all)
+  if not element.valid then return false end
   local tags = element.tags
   local action = tags.ssk_rate_card
   if not action then return false end
   if action == "patch_jump" then
-    local surface = game.surfaces[tags.surface]
-    if surface and surface.valid and tags.force == ForceScope.view_index(player) then
-      close_all(player)
-      player.set_controller{type=defines.controllers.remote, surface=surface, position={tags.x, tags.y}}
-    end
+    jump_to_patch(player, element, close_all)
+    return true
+  elseif action == "patch_more" then
+    open_patch_overflow(player, element)
+    return true
+  elseif action == "patch_close" then
+    close_patch_overflow(element.parent.parent)
     return true
   end
   local card = element.parent.parent
   if action == "close" then
     card.destroy()
   elseif action == "fold" then
+    if card[PATCH_OVERFLOW] then close_patch_overflow(card[PATCH_OVERFLOW]) end
     local tags = card.tags
     tags.folded = not tags.folded
     if not tags.folded then tags.tick = nil end

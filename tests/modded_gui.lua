@@ -45,6 +45,14 @@ local function find(element, predicate)
   end
 end
 
+local function inspector_folds(element, keys, seen)
+  local tags = element.tags
+  if tags.ssk_sk == "inspector_folded" and not seen[tags.key] then
+    keys[#keys + 1], seen[tags.key] = tags.key, true
+  end
+  for _, child in ipairs(element.children) do inspector_folds(child, keys, seen) end
+end
+
 local function first_player()
   local result
   for _, player in pairs(game.connected_players) do
@@ -267,12 +275,54 @@ local function mining_step(UI, player, state)
     else
       state.mining_cards[index],state.mining_capture=capture,nil
     end
-  else
+  elseif not state.mining_capture.bottom_screenshot then
     local capture=state.mining_capture
     capture.bottom_screenshot="mining-card-"..index.."-bottom.png"
     game.take_screenshot{player=player,path="modded-gui/"..capture.bottom_screenshot,
       resolution=RESOLUTION,show_gui=true,force_render=true}
-    state.mining_cards[index],state.mining_capture=capture,nil
+    local root=player.gui.screen.ssk_main
+    local inspector=assert(find(root,function(e) return e.name=="ssk_selected_material" end))
+    if not find(inspector.ssk_selected_scroll,function(e) return e.name=="ssk_rate_card_patch_more" end) then
+      state.mining_cards[index],state.mining_capture=capture,nil
+    end
+  else
+    local capture=state.mining_capture
+    local root=player.gui.screen.ssk_main
+    local inspector=assert(find(root,function(e) return e.name=="ssk_selected_material" end))
+    local pane=inspector.ssk_selected_scroll
+    local frame=inspector.ssk_rate_card_patch_overflow
+    if not frame then
+      local more=assert(find(pane,function(e) return e.name=="ssk_rate_card_patch_more" end))
+      assert(UI.on_click{player_index=player.index,element=more,button=defines.mouse_button_type.left})
+      assert(inspector.ssk_rate_card_patch_overflow and not pane.visible, "Overflow must hide the original pane")
+    elseif not capture.overflow_screenshot then
+      local scroll=assert(frame.ssk_rate_card_patch_overflow_scroll)
+      assert(scroll.type=="scroll-pane" and scroll.vertical_scroll_policy=="auto-and-reserve-space")
+      local hidden={}
+      for _, row in ipairs(scroll.children) do
+        if row.tags.resource then
+          local patch=row.tags
+          local jump=assert(row.ssk_rate_card_patch_jump)
+          assert(jump.sprite=="utility/map" and jump.tags.surface==game.surfaces[case.surface].index)
+          assert(jump.tags.force==player.force.index and jump.tags.key==case.key)
+          assert(patch.assigned>=patch.working and patch.rate>=0 and (patch.remaining or patch.yield))
+          hidden[#hidden+1]=patch
+        end
+      end
+      assert(#hidden>0, "Overflow must contain the remaining patch rows")
+      capture.overflow_patches=hidden
+      capture.overflow_screenshot="mining-card-"..index.."-overflow.png"
+      game.take_screenshot{player=player,path="modded-gui/"..capture.overflow_screenshot,
+        resolution=RESOLUTION,show_gui=true,force_render=true}
+    else
+      local close=assert(find(frame,function(e) return e.name=="ssk_rate_card_patch_overflow_close" end))
+      assert(UI.on_click{player_index=player.index,element=close,button=defines.mouse_button_type.left})
+      assert(pane.valid and pane.visible and inspector.ssk_selected_scroll==pane
+        and not inspector.ssk_rate_card_patch_overflow, "Close must restore the original pane")
+      assert(storage.ui[player.index].sel==case.key, "Close must preserve the original material selection")
+      capture.overflow_closed=true
+      state.mining_cards[index],state.mining_capture=capture,nil
+    end
   end
   state.next_tick=game.tick+25
   return true
@@ -740,7 +790,96 @@ function T.tick(UI, Sampler)
   end
   if game.tick < state.next_tick then return end
   local case = cases[state.step]
-  if state.phase == 'camera-witness-prepare' then
+  if state.inspector_case then
+    local result = state.inspector_case
+    local overflow = result.inspector_overflow
+    local parent = assert(find(player.gui.screen.ssk_main, function(e) return e.name == "ssk_balance_flow_panel" end))
+    local chart = SK.balance_state(storage.ui[player.index])
+    local function click(element)
+      assert(UI.on_click{element=assert(element),player_index=player.index,button=defines.mouse_button_type.left})
+    end
+    local function close()
+      local panel = assert(parent.ssk_inspector_overflow or parent.ssk_inspector_recipe)
+      click(find(panel, function(e) return e.tags.ssk_sk == "inspector_close" end))
+      assert(not parent.ssk_inspector_overflow and not parent.ssk_inspector_recipe)
+      assert(chart.focus == case.inspect, "Closing Inspector overflow changed focus")
+    end
+    local function open(key)
+      click(find(parent, function(e) return e.tags.ssk_sk == "inspector_folded" and e.tags.key == key end))
+      local panel = assert(parent.ssk_inspector_overflow, "Other connections did not open")
+      assert(panel.tags.key == key and chart.focus == case.inspect)
+      local list = assert(panel.ssk_inspector_members)
+      assert(list.vertical_scroll_policy == "auto-and-reserve-space" and #list.children >= 2)
+      return list
+    end
+    local function shot(name)
+      game.take_screenshot{player=player,path="modded-gui/"..name,resolution=RESOLUTION,show_gui=true,force_render=true}
+    end
+    if state.phase == "inspector-overflow-open" then
+      open(overflow.buckets[1])
+      state.phase, state.next_tick = "inspector-overflow-capture", game.tick + 15
+      return
+    elseif state.phase == "inspector-overflow-capture" then
+      overflow.screenshot = case.name .. "-overflow.png"
+      shot(overflow.screenshot)
+      state.phase, state.next_tick = "inspector-overflow-recipe", game.tick + 15
+      return
+    elseif state.phase == "inspector-overflow-recipe" then
+      close()
+      overflow.close_preserved_focus = true
+      for _, key in ipairs(overflow.buckets) do
+        local list = open(key)
+        local recipe = find(list, function(e) return e.tags.kind == "recipe" end)
+        if recipe then
+          overflow.recipe_key = recipe.tags.key
+          click(recipe)
+          local detail = assert(parent.ssk_inspector_recipe, "Hidden recipe details did not open")
+          assert(detail.tags.key == overflow.recipe_key and chart.focus == case.inspect)
+          state.phase, state.next_tick = "inspector-overflow-recipe-capture", game.tick + 15
+          return
+        end
+        close()
+      end
+      state.phase = "inspector-overflow-navigate"
+    elseif state.phase == "inspector-overflow-recipe-capture" then
+      overflow.recipe_screenshot = case.name .. "-overflow-recipe.png"
+      shot(overflow.recipe_screenshot)
+      state.phase, state.next_tick = "inspector-overflow-navigate", game.tick + 15
+      return
+    end
+    if parent.ssk_inspector_recipe then close() end
+    for _, kind in ipairs({"material", "mining"}) do
+      for _, key in ipairs(overflow.buckets) do
+        local list = open(key)
+        local target = find(list, function(e)
+          local tags = e.tags
+          return tags.ssk_sk == "inspector_member" and tags.key ~= case.inspect
+            and (kind == "mining" and tags.kind == "mining" or kind == "material" and (tags.kind == "item" or tags.kind == "fluid"))
+        end)
+        if target then
+          local target_key = target.tags.key
+          list.scroll_to_element(target,"in-view")
+          click(target)
+          assert(chart.focus == target_key and chart.focus_hist[#chart.focus_hist] == case.inspect)
+          assert(not parent.ssk_inspector_overflow)
+          if kind == "mining" then
+            assert(find(parent, function(e) return e.tags.mining_node == "mining/" .. target_key end),
+              "Hidden mining entry did not restore its mining bar")
+          end
+          click(find(parent, function(e) return e.tags.ssk_sk == "f_back" end))
+          assert(chart.focus == case.inspect)
+          overflow[kind .. "_key"] = target_key
+          break
+        end
+        close()
+      end
+    end
+    write(player, case.name, result)
+    state.cases[#state.cases + 1] = result
+    state.inspector_case = nil
+    state.step, state.phase, state.next_tick = state.step + 1, "open", game.tick + 30
+    return
+  elseif state.phase == 'camera-witness-prepare' then
     local camera = state.witness_camera
     local position = camera.position
     -- Full Sankey may be wider than the scroll viewport. Its camera center can
@@ -911,15 +1050,24 @@ function T.tick(UI, Sampler)
   end
   if not ok then
     result.error = tostring(error_message)
-    -- Inspector captures document layouts, including known-bad baselines.
-    if not case.inspect then state.failures[#state.failures + 1] = { name=case.name, error=result.error } end
+    state.failures[#state.failures + 1] = { name=case.name, error=result.error }
   end
-  write(player, case.name, result)
   game.take_screenshot { player=player, path="modded-gui/" .. case.name .. ".png",
     resolution=RESOLUTION, show_gui=true, force_render=true }
-  state.cases[#state.cases + 1] = result
   log("MODDED GUI CASE " .. helpers.table_to_json({ name=case.name, passed=ok, icons=result.icons,
     obstructions=#result.obstructions, coverage=result.coverage }))
+  if case.inspect and case.tab == "balance" then
+    local buckets = {}
+    inspector_folds(canvas, buckets, {})
+    result.inspector_overflow = {buckets=buckets}
+    if #buckets > 0 then
+      state.inspector_case = result
+      state.phase, state.next_tick = "inspector-overflow-open", game.tick + 15
+      return
+    end
+  end
+  write(player, case.name, result)
+  state.cases[#state.cases + 1] = result
   if camera then
     state.witness_camera=camera
     state.phase,state.next_tick='camera-witness-prepare',game.tick+15

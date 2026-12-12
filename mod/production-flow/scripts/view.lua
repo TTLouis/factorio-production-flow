@@ -1233,8 +1233,9 @@ function V.build(player, us, W, viewH, source, automatic)
     l.a, l.b = a, b
     table.insert(a.outs, l); table.insert(b.ins, l)
     if not l.transport then
-      a.sout = a.sout + l.rate
-      b.sin = b.sin + l.rate
+      local rate = l.accounted_rate or l.rate
+      a.sout = a.sout + rate
+      b.sin = b.sin + rate
     end
     link_list[#link_list + 1] = l
   end
@@ -1250,7 +1251,7 @@ function V.build(player, us, W, viewH, source, automatic)
   for _, l in ipairs(link_list) do
     -- units: an item/fluid/group source carries its own units; a recipe node's outputs carry the product's
     local f = (l.a.kind == "recipe") and factor_of(l.b) or factor_of(l.a)
-    l.w = sq(l.rate * f)
+    l.w = sq(l.fluid_rate and (l.rate - l.fluid_rate + l.fluid_rate * ff) or l.rate * f)
     if l.a.is_cell or l.b.is_cell then l.cell_weight = l.rate * f end
   end
   local lab_inputs = Graph.lab_inputs()
@@ -1500,7 +1501,7 @@ function V.build(player, us, W, viewH, source, automatic)
   if recipes and us.view ~= "focus" and not us.neighborhood then recipe_rows(nodes, link_list, returns, recipes) end
   -- Rates change every sample; topology and explicit layout controls define when
   -- it is useful to optimise again. Renderer changes do not invalidate geometry.
-  local signature = { "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
+  local signature = { us.neighborhood and "inspector-fit-v1" or "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
     us.view or "detail", tostring(us.neighborhood), us.layout or "clean", us.heights or "sqrt", us.lines or "metro",
     tostring(focused and us.zoom or 1), tostring(us.reflow), tostring(L.min_t), tostring(ff) }
   if has_mining then signature[#signature + 1] = "packed-mining" end
@@ -1570,7 +1571,8 @@ function V.build(player, us, W, viewH, source, automatic)
     if not source then V.route_returns(L) end
     L.content_h = L.content_h + return_room
   end
-  local snap = { signature = signature, scale = L.scale, fit = L.fit, content_h = L.content_h, tops = {}, col_x = L.col_x, lanes = {}, subs = {} }
+  local snap = { signature = signature, scale = L.scale, fit = L.fit, content_h = L.content_h,
+    neighborhood_height = L.neighborhood_height, tops = {}, col_x = L.col_x, lanes = {}, subs = {} }
   for k, y in pairs(us.auto_rank or {}) do snap.tops[k] = y end
   for i, lane in ipairs(L.lane_list) do
     snap.lanes[lane.id] = i
@@ -2001,14 +2003,17 @@ end
 -- long links (spanning several columns): flat segment + one curve. Choose the variant whose
 -- flat segment overlaps fewer node slots: flat at the source height then curve into the
 -- target ("late"), or curve out of the source then flat at the target height ("early").
-function V.route(L, us, keep_header_level)
+function V.route(L, us, inspector)
   local metro = us.lines == "metro"
   local cx = L.col_x
   local channel_bottom = L.has_mining and L.H and V.PAD_TOP + L.H
+  local function after_label(ci)
+    return cx[ci] + math.max(V.NODE_W, L.label_w[ci]) + 8
+  end
   local function overlap(ci0, ci1, y0, y1)
     local o, mining = 0, false
     for ci = ci0, ci1 do
-      for _, n in ipairs(L.cols[ci] or {}) do
+      for _, n in ipairs(L.cols and L.cols[ci] or {}) do
         local a = math.max(y0, (n.top or n.y) - 4)
         local b = math.min(y1, (n.top or n.y) + n.slot + 4)
         if b > a then
@@ -2021,10 +2026,8 @@ function V.route(L, us, keep_header_level)
   end
   for _, l in ipairs(L.links) do
     local ca, cb = l.a.ci, l.b.ci
-    if keep_header_level and not l.mining then
-      l.route = "late"
-      l.curve_x0, l.curve_x1 = l.a.x + V.HEADER_W, l.b.x
-    elseif cb - ca > 1 then
+    l.curve_x0, l.curve_x1 = nil, nil
+    if cb - ca > 1 then
       local late, late_mining = overlap(ca + 1, cb - 1, l.y1, l.y1 + l.t)
       local early, early_mining = overlap(ca + 1, cb - 1, l.y2, l.y2 + l.t)
       if channel_bottom and late_mining and early_mining then
@@ -2034,19 +2037,20 @@ function V.route(L, us, keep_header_level)
         l.channel_y = channel_bottom + V.GAP_IN
         channel_bottom = l.channel_y + l.t
         l.curve_x0, l.curve_x1 = cx[ca + 1], cx[cb - 1] + V.NODE_W
-      elseif (not early_mining and late_mining) or (early_mining == late_mining and early < late) then
+      elseif (not early_mining and late_mining) or (not inspector and early_mining == late_mining and early < late) then
         l.route = "early"
-        l.curve_x0, l.curve_x1 = cx[ca] + V.NODE_W, cx[ca + 1]
+        l.curve_x0, l.curve_x1 = inspector and after_label(ca) or cx[ca] + V.NODE_W, cx[ca + 1]
       else
         l.route = "late"
-        l.curve_x0, l.curve_x1 = cx[cb - 1] + V.NODE_W, cx[cb]
+        l.curve_x0, l.curve_x1 = inspector and after_label(cb - 1) or cx[cb - 1] + V.NODE_W, cx[cb]
       end
     else
       l.route = "direct"
+      if inspector and not l.mining then l.curve_x0 = after_label(ca) end
     end
     -- the curved part spans [cx0, cx1]
-    if l.route == "direct" then l.cx0, l.cx1 = l.a.x + V.NODE_W, l.b.x
-    else l.cx0, l.cx1 = l.curve_x0 or (cx[ca] + V.NODE_W), l.curve_x1 or cx[ca + 1] end
+    l.cx0 = l.curve_x0 or l.a.x + V.NODE_W
+    l.cx1 = l.curve_x1 or l.b.x
   end
 
   if channel_bottom then L.H = channel_bottom - V.PAD_TOP end
@@ -2063,21 +2067,45 @@ function V.route(L, us, keep_header_level)
       table.insert(g.links, l)
     end
   end
-  for _, g in pairs(gaps) do
+  for _, x in ipairs(sorted_keys(gaps)) do
+    local g = gaps[x]
     -- order tracks so ribbons going far down use the left tracks: fewer crossings at the corners
     table.sort(g.links, function(a, b)
       local da, db = a.y2 - a.y1, b.y2 - b.y1
       if (da > 0) ~= (db > 0) then return da > 0 end
+      if inspector and a.y1 == b.y1 then
+        return a.from == b.from and a.to < b.to or a.from < b.from
+      end
       if da > 0 then return a.y1 > b.y1 end
       return a.y1 < b.y1
     end)
-    local next_xv = g.x0
-    for _, l in ipairs(g.links) do
-      local R = l.ortho.R
-      local xv = math.max(next_xv, g.x0 + R + 2)
-      if xv + l.t + R > g.x1 - 2 then xv = g.x0 + R + 2 end -- out of room: start over
-      l.ortho.xv = xv
-      next_xv = xv + l.t + 4
+    if inspector then
+      local tracks, used, radius = {}, 0, 0
+      local width = g.x1 - g.x0 - 4
+      for _, l in ipairs(g.links) do
+        local r = math.max(radius, l.ortho.R)
+        if used + l.t + 2 * r <= width then
+          tracks[#tracks + 1], used, radius = l, used + l.t, r
+        else
+          -- Even touching tracks would overlap. Use a curve for this ribbon.
+          l.ortho = nil
+        end
+      end
+      local spacing = (width - used - 2 * radius) / (#tracks + 1)
+      local xv = g.x0 + 2 + radius + spacing
+      for _, l in ipairs(tracks) do
+        l.ortho.xv = xv
+        xv = xv + l.t + spacing
+      end
+    else
+      local next_xv = g.x0
+      for _, l in ipairs(g.links) do
+        local R = l.ortho.R
+        local xv = math.max(next_xv, g.x0 + R + 2)
+        if xv + l.t + R > g.x1 - 2 then xv = g.x0 + R + 2 end -- out of room: start over
+        l.ortho.xv = xv
+        next_xv = xv + l.t + 4
+      end
     end
   end
 end
@@ -2085,9 +2113,15 @@ end
 -- Contrast colouring (graph colouring): nodes next to each other in a column, and ribbons
 -- that enter the same node, never share a colour. Previous colours are kept when possible
 -- so nothing flickers between refreshes.
+local function contrast_color(s)
+  local h = 0
+  for i = 1, #s do h = (h * 33 + string.byte(s, i)) % 1000003 end
+  return h % palette.NCAT + 1
+end
+
 local function contrast_colors(L, us)
-  us.colors = us.colors or {}
   local K = palette.NCAT
+  us.colors = us.colors or {}
   local nbr = {}
   local function add(a, b)
     if a == b or a.kind == "mining" or b.kind == "mining" then return end
@@ -2124,16 +2158,11 @@ local function contrast_colors(L, us)
     if deg[a] ~= deg[b] then return deg[a] > deg[b] end
     return a.key < b.key
   end)
-  local function hash(s)
-    local h = 0
-    for i = 1, #s do h = (h * 33 + string.byte(s, i)) % 1000003 end
-    return h % K + 1
-  end
   for _, n in ipairs(order) do
     local base = n.base or n.key
     local used = {}
     for m in pairs(nbr[n] or {}) do if m.color then used[m.color] = true end end
-    local pref = us.colors[base] or hash(base)
+    local pref = us.colors[base] or contrast_color(base)
     local c = pref
     for i = 0, K - 1 do
       local cand = (pref - 1 + i) % K + 1
@@ -2145,7 +2174,14 @@ local function contrast_colors(L, us)
 end
 
 function V.assign_colors(L, us)
-  if us.color_mode == "contrast" then
+  if us.neighborhood then
+    local color = us.color_mode == "contrast" and contrast_color or palette.material
+    for _, n in pairs(L.nodes) do
+      if not n.mining then
+        n.color = n.kind == "folded" and palette.INSPECTOR_FOLDED or color(n.group_key or n.key)
+      end
+    end
+  elseif us.color_mode == "contrast" then
     contrast_colors(L, us)
   else
     for _, n in pairs(L.nodes) do
