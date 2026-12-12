@@ -200,6 +200,18 @@ print("tracked after removal:", #storage.mlist, "cycle ticks:", storage.cycle.la
 
 local Model = TREQ("scripts.model")
 local m = Model.build(1)
+do
+  local chart = Model.build(1, nil, true)
+  assert(not chart.vertices and not chart.sccs and #chart.edges == #m.edges)
+  for i, e in ipairs(m.edges) do
+    local other = chart.edges[i]
+    assert(e.from == other.from and e.to == other.to and e.rate == other.rate and e.reversing == other.reversing)
+  end
+  for k, totals in pairs(m.residuals) do
+    for field, value in pairs(totals) do assert(chart.residuals[k][field] == value) end
+  end
+  for k in pairs(chart.residuals) do assert(m.residuals[k]) end
+end
 print("window s:", m.seconds)
 for r, x in pairs(m.rates.recipes) do print(string.format("  %-28s %.4f cps  normal %.4f cps", r, x.cps, x.normal_cps)) end
 for _, v in ipairs(m.verts) do print(string.format("  T%d %-32s comp %d", m.vertices[v].tier, v, m.vertices[v].comp)) end
@@ -304,7 +316,8 @@ dofile(TESTDIR .. "/localization_test.lua")
 dofile(TESTDIR .. "/audit_perf_test.lua")
 dofile(TESTDIR .. "/resource_patches_test.lua")(handlers, root())
 dofile(TESTDIR .. "/mining_graph_test.lua")
-print("ALL OK")
 
 -- Return overlays share the Full Sankey zoom transform.
 dofile(TESTDIR .. "/return_zoom_test.lua")
+dofile(TESTDIR .. "/chart_multitick_test.lua")(handlers, root)
+print("ALL OK")

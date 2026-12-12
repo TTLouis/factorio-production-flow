@@ -6,19 +6,24 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
-## 0.4.19 — 2026-12-11
+## 0.4.19 — 2026-12-12
+
+### Optimizations
+
+- Full Sankey spreads layout, drawing and cleanup for large charts across multiple ticks. Automatic updates skip redrawing an unchanged chart.
+
+### Gui
+
+- Keep reading and panning Full Sankey while it refreshes. The chart, overview and selected material update together when the new chart is ready.
+- Balance Flow staggers material bars to fit more connections and reduce overlap. Open +N others on the left to browse hidden connections without covering the chart. Select a material to follow it or open a recipe to see what it consumes.
+- Show or hide the overview and details together in Focus and Full Sankey. Both panels sit flush against the chart.
+- Ores mined mainly by drills appear at the start of the chart or after their required fluid. Recycling recipes feed back into them along return lines that avoid labels where space allows.
+- Space Exploration Transfers Flow opens on items and remembers your choice.
 
 ### Features
 
 - Open a mined material's rate card to compare the current patch estimate with measured production. Check drills, mining fluid, reserves and depletion time or average yield. Browse additional patches and jump to any listed patch on the map.
 - Trace measured mining in Full Sankey, Groups and Focus. Source bars match the ore colour. Hover to see the rate, drills and required fluid.
-
-### Gui
-
-- Open +N others in Balance Flow to browse hidden connections. Select a material to follow it or open a recipe to see what it consumes.
-- Show or hide the overview and details together in Focus and Full Sankey. Both panels sit flush against the chart.
-- Ores mined mainly by drills appear at the start of the chart or after their required fluid. Recycling recipes feed back into them along return lines that avoid labels where space allows.
-- Space Exploration Transfers Flow opens on items and remembers your choice.
 
 ### Bugfixes
 

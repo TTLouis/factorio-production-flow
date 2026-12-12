@@ -87,7 +87,7 @@ local function used_recipes(graph, rates, machine_counts)
   return used_list
 end
 
-local function assemble_graph(graph, rates, used_list)
+local function assemble_graph(graph, rates, used_list, skip_tiers)
   local verts, vertex_set = {}, {}
   local function add_vertex(v)
     if not vertex_set[v] then vertex_set[v] = true; verts[#verts + 1] = v end
@@ -109,7 +109,7 @@ local function assemble_graph(graph, rates, used_list)
     local recipe_rate = rates.recipes[recipe_name]
     local normal_crafts_per_second = recipe_rate and recipe_rate.normal_cps or 0
     local bonus_crafts_per_second = recipe_rate and recipe_rate.cps - normal_crafts_per_second or 0
-    local tier_edge = not recipe.reversing
+    local tier_edge = not skip_tiers and not recipe.reversing
     add_vertex(recipe_key)
     for _, ingredient in ipairs(recipe.ingredients) do
       add_vertex(ingredient.key)
@@ -129,6 +129,7 @@ local function assemble_graph(graph, rates, used_list)
 
   -- deterministic adjacency arrays
   table.sort(verts)
+  if skip_tiers then return verts, edges, nil, measured_inputs, measured_outputs end
   local adj = {}
   for _, v in ipairs(verts) do
     if adjacency_sets[v] then adj[v] = sorted_keys(adjacency_sets[v]) end
@@ -175,11 +176,11 @@ local function calculate_tiers(verts, edges, adj)
   return vertices, max_tier, sccs
 end
 
-local function assemble_residuals(verts, vertices, rates, measured_inputs, measured_outputs)
+local function assemble_residuals(verts, rates, measured_inputs, measured_outputs)
   -- residuals: force-stat totals minus measured recipe edges (D6)
   local residuals = {}
   for _, v in ipairs(verts) do
-    if vertices[v].kind ~= "recipe" then
+    if measured_inputs[v] or measured_outputs[v] then
       local tot = rates.nodes[v] or { prod = 0, cons = 0 }
       local mi, mo = measured_inputs[v] or 0, measured_outputs[v] or 0
       residuals[v] = {
@@ -195,14 +196,17 @@ end
 -- sidx: surface index, or nil for all surfaces. period is passed through to
 -- Sampler.rates, including nil. Statistics-only materials do not add vertices:
 -- the model covers materials in the selected in-use recipes.
-function M.build(sidx, period)
+-- Full Sankey computes depth after it combines materials and removes feedback
+-- links. The intermediate recipe graph's tiers and SCCs are unused there.
+function M.build(sidx, period, skip_tiers)
   local graph = Graph.get()
   local rates, seconds = Sampler.rates(sidx, period)
   local machine_counts, capacity = Sampler.machine_summary(sidx)
   local used_list = used_recipes(graph, rates, machine_counts)
-  local verts, edges, adj, measured_inputs, measured_outputs = assemble_graph(graph, rates, used_list)
-  local vertices, max_tier, sccs = calculate_tiers(verts, edges, adj)
-  local residuals = assemble_residuals(verts, vertices, rates, measured_inputs, measured_outputs)
+  local verts, edges, adj, measured_inputs, measured_outputs = assemble_graph(graph, rates, used_list, skip_tiers)
+  local vertices, max_tier, sccs
+  if not skip_tiers then vertices, max_tier, sccs = calculate_tiers(verts, edges, adj) end
+  local residuals = assemble_residuals(verts, rates, measured_inputs, measured_outputs)
 
   return {
     seconds = seconds,

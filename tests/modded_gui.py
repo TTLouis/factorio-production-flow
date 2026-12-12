@@ -69,13 +69,17 @@ def prepare(args):
     for a,b in hooks:
         shutil.copyfile(TESTS/a,target/'scripts'/b)
     inspect_keys='{'+','.join(json.dumps(k) for k in args.inspect)+'}' if args.inspect else 'nil'
+    expanded_keys='{'+','.join(f'[{json.dumps(k)}]=true' for k in args.inspect_expanded)+'}'
     (target/'scripts/modded_gui_config.lua').write_text(
         f'return {{warm_seconds={args.warm_seconds},resolution={{{args.width},{args.height}}},'
+        f' draw_checkpoint={str(getattr(args, "draw_checkpoint", False)).lower()},'
+        f' draw_profile={str(getattr(args, "draw_profile", False)).lower()},'
+        f' expect_blocking_refresh={str(getattr(args, "expect_blocking_refresh", False)).lower()},'
         f' viewport={str(args.viewport).lower()},reuse_recorded={str(args.reuse_recorded_history).lower()},'
         f' mining_cards={str(getattr(args, "mining_cards", False)).lower()},'
         f' overview_toolbar={str(getattr(args, "overview_toolbar", False)).lower()},'
         f'persist_warmed={str(not (args.viewport or args.reuse_recorded_history)).lower()},'
-        f' inspect={inspect_keys}}}\n')
+        f' inspect={inspect_keys},inspect_expanded={expanded_keys}}}\n')
     if rail:
         # Verify the actual data-stage selection prototype, not only injected area events.
         with (target/'data-final-fixes.lua').open('a', encoding='utf-8') as data:
@@ -150,7 +154,8 @@ def run(stage,manifest,args):
                             'cells-layer-selected-root','cells-layer-selected-one'}
                         names=[case['name'] for case in evidence['cases']]
                         if len(names)!=len(expected) or set(names)!=expected:raise RuntimeError('Incomplete modded case matrix')
-                    elif len(evidence['cases'])!=(2 * len(args.inspect) if args.inspect else 10):raise RuntimeError('Incomplete modded case matrix')
+                    elif len(evidence['cases'])!=(2 * len(args.inspect) + len(args.inspect_expanded) if args.inspect else 10):
+                        raise RuntimeError('Incomplete modded case matrix')
                     if evidence['display_scale']!=args.scale:raise RuntimeError('Unexpected actual native GUI scale')
                     shots={}
                     witnesses={}
@@ -159,6 +164,15 @@ def run(stage,manifest,args):
                         if not shot.is_file() or shot.stat().st_size < 10000:
                             raise RuntimeError(f'Missing native screenshot: {shot}')
                         shots[shot.name] = digest(shot)
+
+                    def record_camera_witness(name):
+                        from PIL import Image
+                        witness = stage/'script-output/modded-gui'/name
+                        with Image.open(witness) as img:
+                            count = sum(r > 245 and g < 10 and b > 245 for r, g, b in img.convert('RGB').get_flattened_data())
+                        if count < 100:
+                            raise RuntimeError(f'Native camera failed visible-pixel witness: {witness} ({count} pixels)')
+                        witnesses[witness.name] = {'magenta_pixels': count, 'sha256': digest(witness)}
 
                     for case in evidence['cases']:
                         if not rail:
@@ -169,23 +183,43 @@ def run(stage,manifest,args):
                             if case.get('mining_expected') and not case.get('selected_mining_node'):
                                 raise RuntimeError(f"Missing inspected mining bar: {case['name']}")
                         record_screenshot(f"{case['name']}.png")
+                        if case.get('drawing_screenshot'):
+                            record_screenshot(case['drawing_screenshot'])
+                        if (getattr(args, 'draw_profile', False) and not rail and case['bars'] >= 40
+                                and case['name'] in ('sankey-poly', 'sankey-sprites')):
+                            refresh = case.get('refresh', {})
+                            mode = 'blocking' if getattr(args, 'expect_blocking_refresh', False) else 'buffered'
+                            pending_name = f"{case['name']}-refreshing.png"
+                            completed_name = f"{case['name']}-refreshed.png"
+                            if (refresh.get('mode') != mode or refresh.get('pending_screenshot') != pending_name
+                                    or refresh.get('screenshot') != completed_name or refresh.get('pending_tick', 0) < 8
+                                    or refresh.get('elapsed_ticks', 0) <= refresh['pending_tick']):
+                                raise RuntimeError(f"Incomplete Full Sankey refresh evidence: {case['name']}")
+                            record_screenshot(pending_name)
+                            record_screenshot(completed_name)
+                            if case.get('camera'):
+                                witness_name = f"{case['name']}-refreshed-camera-witness.png"
+                                if refresh.get('camera_witness') != witness_name:
+                                    raise RuntimeError(f"Missing refreshed camera witness: {case['name']}")
+                                record_screenshot(witness_name)
+                                record_camera_witness(witness_name)
                         overflow = case.get('inspector_overflow')
                         if overflow:
                             opened = bool(overflow.get('screenshot'))
-                            if opened != bool(overflow['buckets']) or opened != (overflow.get('close_preserved_focus') is True):
+                            if (opened != bool(overflow['buckets'])
+                                    or opened != (overflow.get('close_preserved_focus') is True)
+                                    or opened != (overflow.get('full_chart_with_list') is True)
+                                    or set(overflow['buckets']) != set(overflow['member_rows'])):
                                 raise RuntimeError(f"Incomplete Inspector overflow interaction: {case['name']}")
-                            if bool(overflow.get('recipe_key')) != bool(overflow.get('recipe_screenshot')):
+                            recipe = bool(overflow.get('recipe_key'))
+                            if (recipe != bool(overflow.get('recipe_screenshot'))
+                                    or recipe != (overflow.get('recipe_back_preserved_list') is True)):
                                 raise RuntimeError(f"Incomplete Inspector recipe evidence: {case['name']}")
                             for field in ('screenshot', 'recipe_screenshot'):
                                 if overflow.get(field):
                                     record_screenshot(overflow[field])
                         if case.get('camera'):
-                            from PIL import Image
-                            witness=stage/'script-output/modded-gui'/f"{case['name']}-camera-witness.png"
-                            with Image.open(witness) as img:
-                                count=sum(r>245 and g<10 and b>245 for r,g,b in img.convert('RGB').get_flattened_data())
-                            if count<100:raise RuntimeError(f'Native camera failed visible-pixel witness: {witness} ({count} pixels)')
-                            witnesses[witness.name]={'magenta_pixels':count,'sha256':digest(witness)}
+                            record_camera_witness(f"{case['name']}-camera-witness.png")
                     evidence.update(candidate_sha256=manifest['candidate_sha256'],screenshots_sha256=shots)
                     if args.viewport:
                         if len(evidence.get('viewport', [])) != 5:raise RuntimeError('Incomplete Sankey viewport matrix')
@@ -226,6 +260,13 @@ def run(stage,manifest,args):
                             witness=case['overview_witness']
                             witness['visible_pixels']=overview_pixels(shot.with_name(case['screenshot']),
                                 witness,evidence['display_scale'])
+                    if args.draw_checkpoint:
+                        if not evidence.get('draw_checkpoint'):raise RuntimeError('No large Full Sankey draw was captured')
+                        checkpoint=stage/'saves'/evidence['draw_checkpoint']
+                        if not checkpoint.is_file():time.sleep(.5);continue
+                        with ZipFile(checkpoint) as saved:
+                            if saved.testzip() is not None:raise RuntimeError('Invalid mid-draw checkpoint')
+                        evidence['draw_checkpoint_sha256']=digest(checkpoint)
                     if rail:evidence['playtest_sha256']=digest(playtest)
                     evidence['camera_pixel_witnesses']=witnesses
                     (stage/'evidence.json').write_text(json.dumps(evidence,indent=2))
@@ -253,14 +294,27 @@ def main():
     parser.add_argument('--warm-seconds',type=int,default=600)
     parser.add_argument('--timeout',type=int,default=1200)
     parser.add_argument('--mining-cards',action='store_true',help='Capture mining cards and Full Sankey mining bars from the factory')
+    parser.add_argument('--draw-checkpoint',action='store_true',help='Save an isolated mid-draw checkpoint during a profiled large chart')
+    parser.add_argument('--draw-profile',action='store_true',
+        help='Log Full Sankey timings and verify manual refresh on large charts')
+    parser.add_argument('--expect-blocking-refresh',action='store_true',
+        help='Expect the chart to hide during refresh when comparing a previous staged build')
     parser.add_argument('--overview-toolbar',action='store_true',help='Capture the overview and Show hidden on the zoom toolbar')
     parser.add_argument('--inspect',action='append',default=[],metavar='KEY',
         help='Capture Balance and Focus for this material key, e.g. item/se-junk-data (repeatable)')
+    parser.add_argument('--inspect-expanded',action='append',default=[],metavar='KEY',
+        help='Also capture an expanded-inputs Balance chart with a folded group for this material key (repeatable)')
     mode=parser.add_mutually_exclusive_group()
     mode.add_argument('--cells-rail',action='store_true',help='Capture Cells rail UI and save an isolated playable copy')
     mode.add_argument('--viewport',action='store_true',help='Check Full Sankey viewport navigation on the warmed save')
     mode.add_argument('--reuse-recorded-history',action='store_true',help='Allow a shorter warm-up on an existing save with recorded production history')
     args=parser.parse_args();args.save=args.save.resolve();args.mods=args.mods.resolve()
+    if args.draw_checkpoint:
+        args.draw_profile=True
+    if args.expect_blocking_refresh and not args.draw_profile:
+        parser.error('--expect-blocking-refresh requires --draw-profile')
+    args.inspect_expanded = list(dict.fromkeys(args.inspect_expanded))
+    args.inspect = list(dict.fromkeys(args.inspect + args.inspect_expanded))
     if (args.mining_cards or args.overview_toolbar) and args.cells_rail:
         raise ValueError('Mining card and overview captures require the standard factory capture')
     minimum=60 if args.cells_rail or args.viewport or args.reuse_recorded_history else 600

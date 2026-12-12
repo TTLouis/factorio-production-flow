@@ -67,9 +67,9 @@ local function test_zero_output_share()
   end
 end
 
-local function check_folded_gui(source, us, rows, totals)
+local function check_folded_gui(source, us, rows, totals, width)
   local c = player.gui.screen.add{ type = "flow", name = "neighborhood_test" }
-  SK.fill(player, c, us, 950, 780, true, false, source)
+  SK.fill(player, c, us, width or 950, 780, true, false, source)
   local checked_nodes, checked_rates, checked_ribbons = {}, {}, {}
   local mixed_note = "This total combines item and fluid rates."
   local function check_targets(e)
@@ -196,8 +196,9 @@ local function test_folded_navigation()
     link("item/source-" .. i, focus, i + 2)
     link(focus, "item/sink-" .. i, i + 2)
   end
-  node(retained_ore).prod, node(retained_ore).mining_source = 12, { rate = 12, resources = {} }
-  link(retained_ore, focus, 12)
+  for i = 9, 28 do link("item/source-" .. i, focus, i + 2) end
+  node(retained_ore).prod, node(retained_ore).mining_source = 40, { rate = 40, resources = {} }
+  link(retained_ore, focus, 40)
   node(ore).prod, node(ore).mining_source = 1, { rate = 1, resources = {} }
   link(ore, focus, 1)
   link(focus, recipe, 1)
@@ -213,58 +214,83 @@ local function test_folded_navigation()
     end
   end
   for _, renderer in ipairs({"poly", "sprites"}) do
-    local c = player.gui.screen.add{ type = "flow", name = "neighborhood_navigation" }
+    local split = player.gui.screen.add{ type = "flow", name = "neighborhood_navigation", direction = "horizontal" }
+    local left = split.add{ type = "flow", name = "ssk_balance_table", direction = "vertical" }
+    left.style.minimal_width, left.style.minimal_height = 340, 460
+    local balance = left.add{ type = "frame", name = "ssk_bal_root" }
+    local table_scroll = balance.add{ type = "scroll-pane", name = "table_scroll" }
+    local c = split.add{ type = "flow", name = "ssk_balance_flow_panel", direction = "vertical" }
     local us = config(1)
     us.renderer = renderer
-    SK.fill(player, c, us, 950, 780, true, false, source)
+    local function fill(full, auto)
+      SK.fill(player, c, us, 950, 780, full, auto, source, nil, left)
+    end
+    fill(true, false)
+    local chart_pane = c.ssk_sp
+    local chart_width = chart_pane.ssk_canvas.style.width
     local function click(action, key, kind)
-      local element = assert(find(c, action, key, kind), action .. " " .. (key or ""))
+      local scope = action == "inspector_folded" and c or left.ssk_inspector_recipe or left.ssk_inspector_overflow
+      local element = assert(find(assert(scope), action, key, kind), action .. " " .. (key or ""))
       return SK.on_click({element = element, player_index = player.index}, us)
     end
     local mined_bar = assert(find(c, "node", retained_ore .. "#input"))
     assert(mined_bar.tags.mining_node == "mining/" .. retained_ore .. "#input")
     assert(click("inspector_folded", "folded/0") == "none")
-    local list = assert(c.ssk_inspector_overflow.ssk_inspector_members)
+    local overflow = assert(left.ssk_inspector_overflow)
+    local list = assert(overflow.ssk_inspector_members)
+    assert(overflow.style.width == left.style.minimal_width and overflow.style.height == left.style.minimal_height)
+    assert(not balance.visible and balance.table_scroll == table_scroll, "Overflow displaced the Balance table")
+    assert(c.ssk_sp == chart_pane and chart_pane.style.height == 780 and chart_pane.ssk_canvas.style.width == chart_width,
+      "Opening overflow changed chart geometry")
     assert(list.vertical_scroll_policy == "auto-and-reserve-space")
+    assert(#list.ssk_inspector_rows.children > 18)
     assert(find(list, "inspector_member", ore, "item") and find(list, "inspector_member", ore, "mining"))
     local fingerprint = us.render_fingerprint
     local rate_change = source.links["item/source-1>" .. focus]
     rate_change.rate = rate_change.rate + 0.125
-    SK.fill(player, c, us, 950, 780, false, true, source)
-    assert(c.ssk_inspector_overflow.ssk_inspector_members == list and us.render_fingerprint == fingerprint)
-    assert(click("inspector_close") == "none" and not c.ssk_inspector_overflow and us.focus == focus)
-    assert(c.ssk_sp.style.height == 780)
-    SK.fill(player, c, us, 950, 780, false, true, source)
+    fill(false, true)
+    assert(left.ssk_inspector_overflow.ssk_inspector_members == list and us.render_fingerprint == fingerprint)
+    assert(click("inspector_close") == "none" and not left.ssk_inspector_overflow and us.focus == focus)
+    assert(balance.visible and left.ssk_bal_root == balance and table_scroll.valid)
+    assert(c.ssk_sp == chart_pane and chart_pane.style.height == 780)
+    fill(false, true)
     assert(us.render_fingerprint ~= fingerprint, "Closing overflow must resume graph updates")
     click("inspector_folded", "folded/2")
+    overflow = assert(left.ssk_inspector_overflow)
+    list = assert(overflow.ssk_inspector_members)
+    assert(list.vertical_scroll_policy == "dont-show-but-allow-scrolling")
     assert(click("inspector_member", recipe, "recipe") == "none")
-    local detail = assert(c.ssk_inspector_recipe)
-    assert(detail.tags.key == recipe and not c.ssk_inspector_overflow and us.focus == focus)
+    local detail = assert(left.ssk_inspector_recipe)
+    assert(detail.tags.key == recipe and not overflow.visible and us.focus == focus and not balance.visible)
     rate_change.rate = rate_change.rate + 0.125
-    SK.fill(player, c, us, 950, 780, false, true, source)
-    assert(c.ssk_inspector_recipe == detail)
+    fill(false, true)
+    assert(left.ssk_inspector_recipe == detail)
+    assert(click("inspector_back") == "none" and not detail.valid and overflow.visible)
+    assert(overflow.ssk_inspector_members == list and not balance.visible, "Back rebuilt the scrolled list")
+    assert(click("inspector_member", recipe, "recipe") == "none")
     us.period = 3600
-    SK.fill(player, c, us, 950, 780, false, true, source)
-    assert(not c.ssk_inspector_recipe, "Changing scope must dismiss open recipe details")
+    fill(false, true)
+    assert(not left.ssk_inspector_recipe and not left.ssk_inspector_overflow and balance.visible,
+      "Changing scope must dismiss open recipe details")
     click("inspector_folded", "folded/0")
-    local stale_member = assert(find(c, "inspector_member", ore, "item"))
+    local stale_member = assert(find(left, "inspector_member", ore, "item"))
     us.focus = retained_ore
     assert(SK.on_click({element = stale_member, player_index = player.index}, us) == "none" and us.focus == retained_ore)
-    SK.fill(player, c, us, 950, 780, false, true, source)
-    assert(not c.ssk_inspector_overflow and not stale_member.valid)
+    fill(false, true)
+    assert(not left.ssk_inspector_overflow and not stale_member.valid and balance.visible)
     us.focus = focus
-    SK.fill(player, c, us, 950, 780, true, false, source)
+    fill(true, false)
     click("inspector_folded", "folded/0")
     assert(click("inspector_member", ore, "mining") == "rebuild")
-    assert(us.focus == ore and us.focus_hist[#us.focus_hist] == focus and not c.ssk_inspector_overflow)
-    SK.fill(player, c, us, 950, 780, false, false, source)
+    assert(us.focus == ore and us.focus_hist[#us.focus_hist] == focus and not left.ssk_inspector_overflow and balance.visible)
+    fill(false, false)
     assert(find(c, "node", ore).tags.mining_node == "mining/" .. ore)
     assert(us.folded_visit and us.folded_visit.from == focus and us.folded_visit.to == ore)
     assert(SK.step_history(us, -1) and us.focus == focus and not us.folded_visit)
-    SK.fill(player, c, us, 950, 780, false, false, source)
+    fill(false, false)
     click("inspector_folded", "folded/0")
     assert(click("inspector_member", "item/source-1", "item") == "rebuild" and us.focus == "item/source-1")
-    c.destroy()
+    split.destroy()
     TREQ("scripts.canvas").clear(player.index)
   end
 end
@@ -284,7 +310,215 @@ local function test_folded_fluid_rates()
   }, {
     ["folded/0>" .. selected] = { rate = "3 fluid/s" },
     [selected .. ">folded/2"] = { rate = "6 fluid/s" },
-  })
+  }, 820)
+end
+
+local function test_staggered_fans()
+  local function curved_config()
+    local us = config(1)
+    us.lines = "curves"
+    return us
+  end
+  local function graph(count, stub, expanded)
+    local source, node, link = fixture()
+    if stub then node(focus).prod = 4 end
+    for i = 1, count do
+      local input, use = ("item/input-%02d"):format(i), ("item/use-%02d"):format(i)
+      if stub then
+        node(input).prod, node(input).cons = 2 * i, 3 * i
+        node(use).prod, node(use).cons = 3 * i, 4 * i
+      end
+      link(input, focus, i)
+      link(focus, use, 2 * i)
+      if expanded then link(("item/raw-%02d"):format(i), input, i) end
+    end
+    return source
+  end
+  local function test_fan(L, col, incoming)
+    local fan = L.inspector_fan[incoming and L.center_ci - 1 or L.center_ci]
+    local left, right = fan.left, fan.right
+    assert(right - left >= 48 - V.STUB)
+    local previous
+    for _, n in ipairs(col) do
+      local l = incoming and n.outs[1] or n.ins[1]
+      assert(not l.ortho and l.cx0 == left and l.cx1 == right)
+      if previous then
+        assert(l.y1 - previous.y1 - previous.t >= 3.99 and l.y2 - previous.y2 - previous.t >= 3.99,
+          "A fan needs distinct ports at both ends. Shared bend intervals then preserve their order throughout.")
+      end
+      previous = l
+      for _, p in ipairs(G.route(l, l.a.x + V.NODE_W, l.b.x, l.y1, l.y2)) do
+        for _, neighbor in ipairs(col) do
+          if neighbor ~= n then
+            assert(p.x + p.w <= neighbor.x - V.STUB or p.x >= neighbor.x + V.node_label_width(L, neighbor)
+              or p.y + p.h <= neighbor.top or p.y >= neighbor.y + neighbor.h,
+              ("Ribbon %s > %s collided with neighboring %s"):format(l.from, l.to, neighbor.key))
+          end
+        end
+      end
+    end
+  end
+  local source = graph(16, true)
+  local us = curved_config()
+  local L = V.build(player, us, 950, 780, source)
+  assert(L.content_h <= 780 and L.content_w == 950 and L.center_ci == 2 and L.nodes[focus].x == 459)
+  assert(#L.cols[1] == 16 and #L.cols[3] == 16 and not L.nodes["folded/0"] and not L.nodes["folded/2"])
+  for _, ci in ipairs({ 1, 3 }) do
+    local col = L.cols[ci]
+    for i, n in ipairs(col) do
+      local expected = i % 2 == 1 and L.staggered_x[ci] or L.col_x[ci]
+      assert(n.x == expected and (i == 1 or n.top > col[i - 1].top), "The logical order must follow the visible zigzag")
+      assert(n.key:find(("%02d"):format(i), 1, true))
+    end
+    test_fan(L, col, ci == 1)
+  end
+  local again = V.build(player, us, 950, 780, source)
+  for key, n in pairs(L.nodes) do
+    assert(n.top == again.nodes[key].top and n.x == again.nodes[key].x, "Live layout refresh moved a node")
+  end
+  local crowded = V.build(player, curved_config(), 950, 780, graph(19))
+  assert(crowded.nodes["folded/0"].folded_rate == 10 and crowded.nodes["folded/2"].folded_rate == 20)
+  assert(LOC(crowded.nodes["folded/0"].caption) == "+4 others")
+  local narrow = V.build(player, curved_config(), 800, 780, source)
+  local short = V.build(player, curved_config(), 950, 445, source)
+  for _, layout in ipairs({ narrow, short }) do
+    assert(not next(layout.staggered_x) and #layout.cols[1] == N.MAX_COLUMN_NODES)
+    assert(layout.nodes["folded/0"].folded_rate == 45)
+    test_fan(layout, layout.cols[1], true)
+    test_fan(layout, layout.cols[3], false)
+  end
+  local compact = V.build(player, curved_config(), 340, 780, source)
+  for _, layout in ipairs({ L, narrow, compact }) do
+    local center = layout.nodes[focus]
+    local last = center.ins[#center.ins]
+    assert(last.cx1 == center.x - V.STUB and center.stub_in_y - last.y2 - last.t >= 3.99,
+      "The incoming bends must finish before the center's residual stub")
+  end
+  test_fan(compact, compact.cols[1], true)
+  test_fan(compact, compact.cols[3], false)
+  local sparse = V.build(player, curved_config(), 950, 780, graph(4))
+  assert(not next(sparse.staggered_x) and sparse.nodes[focus].x == L.nodes[focus].x)
+  test_fan(sparse, sparse.cols[1], true)
+  test_fan(sparse, sparse.cols[3], false)
+  local deep_config = curved_config()
+  deep_config.input_depth = 2
+  local deep_source = graph(12, true, true)
+  for _, connection in ipairs({
+    { "item/raw-11", "item/input-01", 2 },
+    { "item/raw-12", "item/input-02", 3 },
+    { "item/raw-12", "item/input-10", 4 },
+  }) do
+    local from, to, rate = table.unpack(connection)
+    deep_source.links[from .. ">" .. to] = { from = from, to = to, rate = rate, details = {} }
+  end
+  local expanded = V.build(player, deep_config, 950, 780, deep_source)
+  assert(expanded.center_ci == 3 and #expanded.cols[2] == N.MAX_COLUMN_NODES
+    and not next(expanded.staggered_x) and expanded.content_h <= 780)
+  test_fan(expanded, expanded.cols[2], true)
+  test_fan(expanded, expanded.cols[4], false)
+  local upstream = assert(expanded.inspector_fan[1])
+  assert(upstream.right == expanded.col_x[2] - V.STUB and upstream.right - upstream.left >= 48)
+  local function check_ports(links, field)
+    assert(#links >= 3)
+    for i, l in ipairs(links) do
+      assert(l.cx0 == upstream.left and l.cx1 == upstream.right and not l.ortho)
+      if i > 1 then
+        local previous = links[i - 1]
+        assert(l[field] - previous[field] - previous.t >= 3.99)
+      end
+    end
+  end
+  check_ports(expanded.nodes["folded/1"].ins, "y2")
+  check_ports(expanded.nodes["item/raw-12#input2"].outs, "y1")
+  deep_config.lines = "metro"
+  local metro = V.build(player, deep_config, 950, 780, deep_source)
+  local from_11 = metro.nodes["item/raw-11#input2"].outs[1]
+  local from_12 = metro.nodes["item/raw-12#input2"].outs[1]
+  assert(from_11.y1 < from_12.y1 and from_11.y2 > from_12.y2, "The upstream fixture must cross")
+  for _, l in ipairs(metro.links) do
+    if l.a.ci == 1 then assert(not l.ortho, "A crossing upstream fan must use one common bend shape") end
+  end
+end
+
+local function test_fan_right_angles()
+  local a, b = { x = 24, ci = 1 }, { x = 500, ci = 2 }
+  local L = { col_x = { a.x, b.x }, label_w = { 168, 148 }, links = {},
+    inspector_fan = { [1] = { left = 200, right = 500 } } }
+  for i, source_y in ipairs({ 20, 100, 440, 500 }) do
+    L.links[i] = { a = a, b = b, y1 = source_y, y2 = 290 + 10 * i, t = 6 }
+  end
+  V.route(L, { lines = "metro" }, true)
+  for _, l in ipairs(L.links) do assert(l.ortho, "Right angles fit with space between full bends") end
+  local function clear(a, b)
+    assert(a.ortho.xv + a.t + a.ortho.R + 4 <= b.ortho.xv - b.ortho.R + 1e-6)
+  end
+  clear(L.links[2], L.links[1])
+  clear(L.links[3], L.links[4])
+  L.inspector_fan[1].left = 480
+  V.route(L, { lines = "metro" }, true)
+  for _, l in ipairs(L.links) do assert(not l.ortho, "Insufficient space must fall back together with no colliding tracks") end
+end
+
+local function test_return_clearance_with_dense_neighbors()
+  local source, node, link = fixture()
+  local catalyst = "item/input-11"
+  for i = 1, 16 do link(("item/input-%02d"):format(i), focus, i) end
+  node(catalyst).catalyst = 1
+  local L = V.build(player, config(1), 950, 780, source)
+  V.route_returns(L)
+  local route = assert(L.returns[1])
+  local endpoint = route.sources[1]
+  assert(endpoint.group_key == catalyst and route.rate == 1)
+  local leg = route.source_legs[1]
+  local x = leg and leg.x or endpoint.x + V.NODE_W + route.offset
+  for _, n in ipairs(L.cols[1]) do
+    if n.top > endpoint.top then
+      assert(x >= n.x + V.node_label_width(L, n) or x + 2 <= n.x,
+        ("Return from %s crosses the header of %s"):format(endpoint.key, n.key))
+    end
+  end
+  assert(not next(L.staggered_x) and #L.cols[1] == N.MAX_COLUMN_NODES)
+  assert(L.nodes["folded/0"].folded_rate == 45)
+  assert(L.inspector_fan[1], "A return must not remove the separated center ports")
+
+  node(catalyst).catalyst = nil
+  node(focus).catalyst = 1
+  local centered = V.build(player, config(1), 950, 780, source)
+  assert(#centered.returns == 1 and #centered.cols[1] == 16 and centered.staggered_x[1],
+    "A return entirely within the selected column does not need wider gaps")
+  node(focus).catalyst = nil
+  source.fuel_returns = { { key = focus, consumers = { { key = catalyst, rate = 1 } } } }
+  local fuel = V.build(player, config(1), 950, 780, source)
+  assert(#fuel.returns == 1 and fuel.returns[1].fuel and not next(fuel.staggered_x))
+end
+
+local function test_staggered_bend_room()
+  local function build(w, inputs, uses)
+    local source, node, link = fixture()
+    node(focus).prod = 2
+    for i = 1, inputs do link(("item/input-%02d"):format(i), focus, i) end
+    for i = 1, uses do link(focus, ("item/use-%02d"):format(i), i) end
+    local L = V.build(player, config(1), w, 780, source)
+    assert(L.content_w == w and L.label_w[1] == 168 and L.label_w[3] == 148 and L.label_w[2] >= 90)
+    for _, fan in pairs(L.inspector_fan) do assert(fan.right - fan.left >= 48) end
+    return L
+  end
+  local both = build(950, 16, 16)
+  local function check(w, inputs, uses, shift, fan, extra)
+    local L = build(w, inputs, uses)
+    assert(L.nodes[focus].x == math.floor((w - V.NODE_W) / 2) + shift)
+    if fan then
+      local old, new = both.inspector_fan[fan], L.inspector_fan[fan]
+      assert(new.right - new.left >= old.right - old.left + extra)
+    end
+  end
+  check(950, 16, 2, 90, 1, 90)
+  check(950, 2, 16, -90, 2, 90)
+  check(950, 16, 0, 175, 1, 175)
+  check(950, 0, 16, -175, 2, 175)
+  check(950, 2, 2, 0)
+  check(920, 16, 2, 78)
+  check(920, 2, 16, -90)
 end
 
 local function test_material_colors()
@@ -349,6 +583,10 @@ test_shared_recipe_allocation()
 test_zero_output_share()
 test_folded_columns()
 test_folded_fluid_rates()
+test_staggered_fans()
+test_fan_right_angles()
+test_return_clearance_with_dense_neighbors()
+test_staggered_bend_room()
 test_folded_navigation()
 test_material_colors()
 test_inspector_routes()

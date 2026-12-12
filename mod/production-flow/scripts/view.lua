@@ -644,12 +644,14 @@ local function record_feedback(nodes, link)
   nodes[from].loop_out = (nodes[from].loop_out or 0) + rate
 end
 
-local function tier_adjacency(links)
+local function tier_adjacency(links, ids)
   local adj = {}
-  for _, id in ipairs(sorted_keys(links)) do
+  for _, id in ipairs(ids) do
     local l = links[id]
-    adj[l.from] = adj[l.from] or {}
-    table.insert(adj[l.from], l.to)
+    if l then
+      adj[l.from] = adj[l.from] or {}
+      table.insert(adj[l.from], l.to)
+    end
   end
   return adj
 end
@@ -671,14 +673,16 @@ local function tiers(nodes, links, mode)
   -- Set aside recipe feeds before SCC breaking so the ore's real
   -- downstream chain cannot be chosen as the recycling return.
   local deferred, placements = {}, {}
-  for _, id in ipairs(sorted_keys(links)) do
+  -- All passes below only remove links. Keep their original sorted order.
+  local ids = sorted_keys(links)
+  for _, id in ipairs(ids) do
     local l = links[id]
     if nodes[l.to].mined_pin then
       deferred[#deferred + 1] = {id=id, link=l}
       links[id] = nil
     end
   end
-  local adj = tier_adjacency(links)
+  local adj = tier_adjacency(links, ids)
   local comp, ncomp = Model._tarjan(verts, adj)
   local members = {}
   for _, v in ipairs(verts) do
@@ -690,9 +694,9 @@ local function tiers(nodes, links, mode)
   -- Break each cycle with a minimal-weight feedback set (Eades–Lin–Smyth, rate-weighted):
   -- feedback links are drawn separately from the forward ribbons.
   local inner = {}
-  for _, id in ipairs(sorted_keys(links)) do
+  for _, id in ipairs(ids) do
     local l = links[id]
-    if comp[l.from] == comp[l.to] then
+    if l and comp[l.from] == comp[l.to] then
       local c = comp[l.from]
       inner[c] = inner[c] or {}
       inner[c][#inner[c] + 1] = id
@@ -755,7 +759,7 @@ local function tiers(nodes, links, mode)
 
   -- Insert fluid requirements into the DAG in material-key order. They
   -- participate in placement only and never enter the ribbon table.
-  adj = tier_adjacency(links)
+  adj = tier_adjacency(links, ids)
   for _, key in ipairs(verts) do
     local n = nodes[key]
     local fluid = n.mining_fluid
@@ -781,7 +785,7 @@ local function tiers(nodes, links, mode)
     preds[d] = preds[d] or {}
     table.insert(preds[d], l)
   end
-  for _, id in ipairs(sorted_keys(links)) do add_pred(links[id]) end
+  for _, id in ipairs(ids) do if links[id] then add_pred(links[id]) end end
   for _, l in ipairs(placements) do add_pred(l) end
 
   local ctier = {}
@@ -888,7 +892,7 @@ function V.tier_label(t)
   return Loc("tier", s)
 end
 
-local function visible_returns(nodes, kmap, reversing, fuel_returns, cell_returns)
+local function visible_returns(nodes, kmap, reversing, fuel_returns, cell_returns, inspect_only)
   local routes, copies, catalysts = {}, {}, {}
   local keys = sorted_keys(nodes)
   for _, key in ipairs(keys) do
@@ -932,9 +936,11 @@ local function visible_returns(nodes, kmap, reversing, fuel_returns, cell_return
       local target = lp.back and lp.out and resolve(lp.what)
       if target then
         routes[#routes + 1] = { sources = { n }, targets = { { node = target, rate = lp.rate } }, rate = lp.rate, details = lp.details }
-        lp.routed = true
-        for _, incoming in ipairs(target.loops) do
-          if incoming.back and not incoming.out and incoming.what == (n.base or n.key) then incoming.routed = true end
+        if not inspect_only then
+          lp.routed = true
+          for _, incoming in ipairs(target.loops) do
+            if incoming.back and not incoming.out and incoming.what == (n.base or n.key) then incoming.routed = true end
+          end
         end
       end
     end
@@ -966,16 +972,20 @@ local function visible_returns(nodes, kmap, reversing, fuel_returns, cell_return
             targets[#targets + 1] = target
           end
           target.rate = target.rate + link.rate
-          for _, lp in ipairs(n.loops) do
-            if lp.what == reverse.recipe then lp.routed = true end
+          if not inspect_only then
+            for _, lp in ipairs(n.loops) do
+              if lp.what == reverse.recipe then lp.routed = true end
+            end
           end
         end
       end
       if #targets > 0 then
-        for n, rate in pairs(input_rates) do n.return_out = (n.return_out or 0) + rate end
-        for _, target in ipairs(targets) do
-          local n = target.node
-          n.return_in = (n.return_in or 0) + target.rate
+        if not inspect_only then
+          for n, rate in pairs(input_rates) do n.return_out = (n.return_out or 0) + rate end
+          for _, target in ipairs(targets) do
+            local n = target.node
+            n.return_in = (n.return_in or 0) + target.rate
+          end
         end
         routes[#routes + 1] = { sources = sources, targets = targets, recipe = reverse.recipe }
       end
@@ -1107,7 +1117,55 @@ function V.route_returns(L)
   end
 end
 
-function V.build(player, us, W, viewH, source, automatic)
+-- Count the same via segments that the layered layout would allocate. Decide
+-- before creating them so a long, sparse graph also gets the layout budget.
+local function large_layout(L, lanes, limits)
+  if #L.links >= limits.links then return true end
+  local count = 0
+  for _, col in ipairs(L.cols) do count = count + #col end
+  if count >= limits.nodes then return true end
+  if not lanes then
+    local segments = 0
+    for _, link in ipairs(L.links) do
+      segments = segments + math.max(1, link.b.ci - link.a.ci)
+      if segments >= limits.links then return true end
+    end
+  end
+  return false
+end
+
+local function finish_layout(L, us, signature, return_room, source)
+  if return_room > 0 then
+    L.return_y = L.content_h
+    if not source then V.route_returns(L) end
+    L.content_h = L.content_h + return_room
+  end
+  local snap = { signature = signature, scale = L.scale, fit = L.fit, content_h = L.content_h,
+    neighborhood_height = L.neighborhood_height, tops = {}, col_x = L.col_x, lanes = {}, subs = {} }
+  for k, y in pairs(us.auto_rank or {}) do snap.tops[k] = y end
+  for i, lane in ipairs(L.lane_list) do
+    snap.lanes[lane.id] = i
+    for j, sub in ipairs(lane.sub_list) do snap.subs[sub.id] = j end
+  end
+  us.layout_snapshot = snap
+end
+
+function V.step_layout(L, us, request)
+  if request.work then
+    local done
+    if request.lanes then
+      done = V.layout(L, us, request.width, request.height, request.work)
+    else
+      done = V.layout_focus(L, us, request.width, request.height, true, request.work)
+    end
+    if done then request.work = nil end
+    return false
+  end
+  finish_layout(L, us, request.signature, request.return_room)
+  return true
+end
+
+function V.build(player, us, W, viewH, source, automatic, defer)
   local pi = player.index
   local sidx = us.sidx or player.surface.index -- surfaces are never combined
   local m, nodes, links, reversing, recipes
@@ -1116,7 +1174,7 @@ function V.build(player, us, W, viewH, source, automatic)
     m = { residuals = {}, seconds = 0 }
     nodes, links = source.nodes, source.links
   else
-    m = Model.build(sidx, us.period)
+    m = Model.build(sidx, us.period, defer ~= nil and defer ~= false)
     nodes, links, reversing, recipes = build_graph(pi, m, us)
     if not us.is_cell_chart then
       local force, surface = ForceScope.view(player), game.surfaces[sidx]
@@ -1127,9 +1185,20 @@ function V.build(player, us, W, viewH, source, automatic)
     end
   end
   local ff = player.mod_settings["ssk-fluid-scale"].value
-  local focused
+  local min_t = player.mod_settings["ssk-min-ribbon-px"].value
+  local focused, neighborhood_limit
   if us.neighborhood and us.focus then
-    nodes, links = Neighborhood.build(nodes, links, m, us.focus, us.input_depth)
+    local limit = Neighborhood.column_limit(us.input_depth, W, viewH, min_t, V)
+    local function needs_return_gutters(neighbors, selected)
+      local returns = visible_returns(neighbors, {}, reversing, source and source.fuel_returns, source and source.cell_returns, true)
+      for _, route in ipairs(returns) do
+        -- Return legs reserve gutters against one aligned set of card headers.
+        for _, n in ipairs(route.sources) do if n ~= selected then return true end end
+        for _, target in ipairs(route.targets) do if target.node ~= selected then return true end end
+      end
+      return false
+    end
+    nodes, links, neighborhood_limit = Neighborhood.build(nodes, links, m, us.focus, us.input_depth, limit, needs_return_gutters)
     focused = true
   else focused = (us.view == "focus") and apply_focus(nodes, links, us) end
   if not focused then apply_preset(pi, nodes, links, us.preset) end
@@ -1464,7 +1533,7 @@ function V.build(player, us, W, viewH, source, automatic)
   local L = { nodes = nodes, links = link_list, cols = cols, col_tiers = col_tiers, all_tiers = all_tiers,
               seconds = m.seconds, recipe_rates=m.rates and m.rates.recipes or {}, W = W, fluid_factor = ff,
               column_labels = source and source.columns, mining_column = mining_column, has_mining = has_mining or nil,
-              min_t = player.mod_settings["ssk-min-ribbon-px"].value }
+              min_t = min_t, neighborhood_limit = neighborhood_limit }
   -- Recipe details for bar tooltips: the view's rates and the machines behind
   -- them. A cell's graph brings its own rates and members; its All view has none.
   if source then
@@ -1501,7 +1570,7 @@ function V.build(player, us, W, viewH, source, automatic)
   if recipes and us.view ~= "focus" and not us.neighborhood then recipe_rows(nodes, link_list, returns, recipes) end
   -- Rates change every sample; topology and explicit layout controls define when
   -- it is useful to optimise again. Renderer changes do not invalidate geometry.
-  local signature = { us.neighborhood and "inspector-fit-v1" or "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
+  local signature = { us.neighborhood and "inspector-fit-v3" or "readable-fit-v4", tostring(sidx), tostring(us.period), tostring(W), tostring(viewH),
     us.view or "detail", tostring(us.neighborhood), us.layout or "clean", us.heights or "sqrt", us.lines or "metro",
     tostring(focused and us.zoom or 1), tostring(us.reflow), tostring(L.min_t), tostring(ff) }
   if has_mining then signature[#signature + 1] = "packed-mining" end
@@ -1562,23 +1631,16 @@ function V.build(player, us, W, viewH, source, automatic)
     if automatic and us.render_fingerprint == L.render_fingerprint then return nil, m, L end
   end
   us.keep_layout = us.layout_snapshot and us.layout_snapshot.signature == signature or false
+  if defer and full_chart and next(nodes) and large_layout(L, us.layout == "lanes", defer) then
+    defer.request = {width=W, height=viewH, lanes=us.layout == "lanes", signature=signature,
+      return_room=return_room, work={}}
+    return L, m
+  end
   if us.neighborhood then Neighborhood.layout(L, us, W, viewH, V)
   elseif (source and source.columns) or focused or (us.view ~= "focus" and us.layout ~= "lanes") then
     V.layout_focus(L, us, W, viewH, not focused)
   else V.layout(L, us, W, viewH) end
-  if return_room > 0 then
-    L.return_y = L.content_h
-    if not source then V.route_returns(L) end
-    L.content_h = L.content_h + return_room
-  end
-  local snap = { signature = signature, scale = L.scale, fit = L.fit, content_h = L.content_h,
-    neighborhood_height = L.neighborhood_height, tops = {}, col_x = L.col_x, lanes = {}, subs = {} }
-  for k, y in pairs(us.auto_rank or {}) do snap.tops[k] = y end
-  for i, lane in ipairs(L.lane_list) do
-    snap.lanes[lane.id] = i
-    for j, sub in ipairs(lane.sub_list) do snap.subs[sub.id] = j end
-  end
-  us.layout_snapshot = snap
+  finish_layout(L, us, signature, return_room, source)
   return L, m
 end
 
@@ -2000,9 +2062,49 @@ function V.optimise(L, us)
   L.crossing_cost = total
 end
 
--- long links (spanning several columns): flat segment + one curve. Choose the variant whose
--- flat segment overlaps fewer node slots: flat at the source height then curve into the
--- target ("late"), or curve out of the source then flat at the target height ("early").
+local function fan_is_ordered(links)
+  table.sort(links, function(a, b) return a.y1 < b.y1 end)
+  local bottom = -math.huge
+  for _, l in ipairs(links) do
+    if l.y2 < bottom then return false end
+    bottom = l.y2 + l.t
+  end
+  return true
+end
+
+local function route_fan_tracks(links, left, right, down)
+  local tracks, used = {}, 0
+  local width = right - left
+  for _, l in ipairs(links) do
+    local drop = l.y2 - l.y1
+    if (drop > 0) == down and math.abs(drop) > 2 then
+      local bend = Geometry.steep(width, math.abs(drop), l.t, true) and Geometry.bend(l.t, math.abs(drop), width)
+      if not bend then return end
+      local span = 2 * bend.R + l.t
+      tracks[#tracks + 1] = { link = l, bend = bend, span = span }
+      used = used + span
+    end
+  end
+  local gap = 4
+  used = used + gap * (#tracks + 1)
+  if used > width then return end
+  -- Downward routes below their neighbors turn first. The ascending half is
+  -- mirrored. Keep the full bends apart, or use a common curve for every route
+  -- in that direction. Drops of at most 2 px fit inside the 4 px port gaps.
+  table.sort(tracks, function(a, b)
+    if down then return a.link.y1 > b.link.y1 end
+    return a.link.y1 < b.link.y1
+  end)
+  local x = left + gap + (width - used) / 2
+  for _, track in ipairs(tracks) do
+    track.bend.xv = x + track.bend.R
+    track.link.ortho = track.bend
+    x = x + track.span + gap
+  end
+end
+
+-- Long links use one flat section and one curve. Choose where the flat section
+-- crosses fewer node slots: at the source height ("late") or target height ("early").
 function V.route(L, us, inspector)
   local metro = us.lines == "metro"
   local cx = L.col_x
@@ -2026,8 +2128,12 @@ function V.route(L, us, inspector)
   end
   for _, l in ipairs(L.links) do
     local ca, cb = l.a.ci, l.b.ci
+    local fan = L.inspector_fan and cb == ca + 1 and L.inspector_fan[ca]
     l.curve_x0, l.curve_x1 = nil, nil
-    if cb - ca > 1 then
+    if fan then
+      -- Shared bend bounds keep the same interpolation across ordered ports.
+      l.route, l.curve_x0, l.curve_x1 = "direct", fan.left, fan.right
+    elseif cb - ca > 1 then
       local late, late_mining = overlap(ca + 1, cb - 1, l.y1, l.y1 + l.t)
       local early, early_mining = overlap(ca + 1, cb - 1, l.y2, l.y2 + l.t)
       if channel_bottom and late_mining and early_mining then
@@ -2056,15 +2162,31 @@ function V.route(L, us, inspector)
   if channel_bottom then L.H = channel_bottom - V.PAD_TOP end
 
   -- Rounded bends keep their width through steep runs in either line mode.
-  local gaps = {}
+  local gaps, fans = {}, {}
   for _, l in ipairs(L.links) do
     local w = l.cx1 - l.cx0
     local D = math.abs(l.y2 - l.y1)
-    l.ortho = not l.mining and l.route ~= "channel" and Geometry.steep(w, D, l.t, metro) and Geometry.bend(l.t, D, w) or nil
-    if l.ortho then
-      local g = gaps[l.cx0]
-      if not g then g = { x0 = l.cx0, x1 = l.cx1, links = {} }; gaps[l.cx0] = g end
-      table.insert(g.links, l)
+    local fan = L.inspector_fan and l.b.ci == l.a.ci + 1 and L.inspector_fan[l.a.ci]
+    l.ortho = nil
+    if fan then
+      if metro then
+        fans[l.a.ci] = fans[l.a.ci] or {}
+        table.insert(fans[l.a.ci], l)
+      end
+    else
+      l.ortho = not l.mining and l.route ~= "channel" and Geometry.steep(w, D, l.t, metro) and Geometry.bend(l.t, D, w) or nil
+      if l.ortho then
+        local g = gaps[l.cx0]
+        if not g then g = { x0 = l.cx0, x1 = l.cx1, links = {} }; gaps[l.cx0] = g end
+        table.insert(g.links, l)
+      end
+    end
+  end
+  for ci, links in pairs(fans) do
+    local fan = L.inspector_fan[ci]
+    if not fan.check_order or fan_is_ordered(links) then
+      route_fan_tracks(links, fan.left, fan.right, true)
+      route_fan_tracks(links, fan.left, fan.right, false)
     end
   end
   for _, x in ipairs(sorted_keys(gaps)) do
@@ -2209,7 +2331,7 @@ end
 
 -- lane order: hill-climb adjacent swaps that shorten the thickness-weighted vertical distance
 -- between connected lanes (lanes the player moved with ▲/▼ stay put)
-function V.optimise_lanes(L, us)
+function V.optimise_lanes(L, us, work)
   local lpos = us.lpos or {}
   local pairs_w = {}
   for _, l in ipairs(L.links) do
@@ -2231,10 +2353,17 @@ function V.optimise_lanes(L, us)
     return c
   end
   local list = L.lane_list
-  local best = cost()
-  for _ = 1, 12 do
-    local improved = false
-    for i = 1, #list - 1 do
+  local best = work and work.lane_cost or cost()
+  local attempts = 0
+  for pass = work and work.lane_pass or 1, 12 do
+    local improved = work and work.improved or false
+    for i = work and work.swap or 1, #list - 1 do
+      if work and attempts == 4 then
+        work.lane_cost, work.lane_pass, work.swap, work.improved = best, pass, i, improved
+        work.progress = (1 + (pass - 1 + (i - 1) / #list) / 12) / 9
+        return false
+      end
+      attempts = attempts + 1
       if not lpos[list[i].id] and not lpos[list[i + 1].id] then
         list[i], list[i + 1] = list[i + 1], list[i]
         local c = cost()
@@ -2242,115 +2371,135 @@ function V.optimise_lanes(L, us)
         else list[i], list[i + 1] = list[i + 1], list[i] end
       end
     end
+    if work then work.swap, work.improved = nil, nil end
     if not improved then break end
   end
   L.lane_cost = best
+  return true
 end
 
-function V.layout(L, us, W, viewH)
-  local ncol = #L.cols
-  local span = math.max(W - V.PAD_L - V.PAD_R - V.NODE_W, (ncol - 1) * (V.NODE_W + V.F_MIN_GAP))
-  for ci, col in ipairs(L.cols) do
-    local x = V.PAD_L + ((ncol > 1) and math.floor(span * (ci - 1) / (ncol - 1) + 0.5) or math.floor(span / 2))
-    for _, n in ipairs(col) do n.x = x end
-  end
-  L.col_x = {}
-  for ci, col in ipairs(L.cols) do L.col_x[ci] = col[1].x end
-  L.label_above, L.label_w = true, {}
-  for ci = 1, ncol do
-    L.label_w[ci] = ci < ncol and (L.col_x[ci + 1] - L.col_x[ci] - 8) or 260
-  end
-  L.content_w = (L.col_x[ncol] or V.PAD_L) + V.NODE_W + math.max(V.PAD_R, 270)
-
-  build_structure(L, us)
-
-  -- fit: find the scale where the packed height fills the viewport (then × zoom)
-  size_nodes(L, 0)
-  local H0 = measure(L)
-  -- the viewport, but never so small that flows are squeezed to their minimum thickness
-  local target = math.max(viewH - V.PAD_TOP - V.PAD_BOTTOM, H0 / (1 - V.FLOW_SHARE))
-  local maxw = 0
-  for _, l in ipairs(L.links) do if l.w > maxw then maxw = l.w end end
-  local s = (maxw > 0) and (target * 0.25 / maxw) or 1
-  for _ = 1, 3 do
-    size_nodes(L, s)
-    local H1 = measure(L)
-    if H1 - H0 < 1 then break end
-    s = s * math.max(0.05, (target - H0) / (H1 - H0))
-  end
-  if s <= 0 or s ~= s then s = 1e-6 end
-  L.fit = s
-  L.scale = us.keep_layout and us.layout_snapshot.scale or s * (us.view == "focus" and us.zoom or 1)
-  size_nodes(L, L.scale)
-  L.H = measure(L)
-  if not us.keep_layout then V.optimise_lanes(L, us) end
-  L.H = measure(L)
-
-  -- initial order: previous refresh's order (stability), then barycenter sweeps
-  local prev = us.auto_rank or {}
-  for _, col in ipairs(L.cols) do for _, n in ipairs(col) do n.bc = prev[n.key] or 1e6 end end
-  for _, ln in ipairs(L.lane_list) do
-    for _, sb in ipairs(ln.sub_list) do
-      for _, list in pairs(sb.cols) do order_bucket(list, us) end
-    end
-  end
-  place_nodes(L)
-  for _ = 1, us.keep_layout and 0 or 3 do
-    sweep(L, us, true)
-    sweep(L, us, false)
-  end
-  if not us.keep_layout then V.optimise(L, us) end
-  if L.has_mining then pack_lane_mining(L) end
-
-  -- ribbon stacking at both ends (ordered by the other end's y), then stubs
-  L.clamped = 0
-  for _, l in ipairs(L.links) do if l.w * L.scale < L.min_t then L.clamped = L.clamped + 1 end end
-  for _, col in ipairs(L.cols) do
-    for _, n in ipairs(col) do
-      table.sort(n.outs, function(a, b) if a.b.y ~= b.b.y then return a.b.y < b.b.y end return a.to < b.to end)
-      table.sort(n.ins, function(a, b)
-        local ay, by = a.a.y, b.a.y
-        if n.has_mining then ay, by = center(a.a), center(b.a) end
-        if ay ~= by then return ay < by end
-        return a.from < b.from
-      end)
-      local off = 0
-      for _, l in ipairs(n.outs) do l.y1 = n.y + off; off = off + l.t end
-      n.stub_out_y = n.y + off
-      off = 0
-      if n.has_mining then
-        local total = n.t_stub_in
-        for _, l in ipairs(n.ins) do total = total + l.t end
-        off = V.mining_input_offset(n, n.ins, total, off)
+-- Keep the synchronous path on the same passes as staged Full Sankey.
+function V.layout(L, us, W, viewH, work)
+  for phase = work and work.phase or 1, 9 do
+    if phase == 1 then
+      local ncol = #L.cols
+      local span = math.max(W - V.PAD_L - V.PAD_R - V.NODE_W, (ncol - 1) * (V.NODE_W + V.F_MIN_GAP))
+      for ci, col in ipairs(L.cols) do
+        local x = V.PAD_L + ((ncol > 1) and math.floor(span * (ci - 1) / (ncol - 1) + 0.5) or math.floor(span / 2))
+        for _, n in ipairs(col) do n.x = x end
       end
-      for _, l in ipairs(n.ins) do l.y2 = n.y + off; off = off + l.t end
-      n.stub_in_y = n.y + off
-    end
-  end
-
-  V.route(L, us, false)
-  V.assign_colors(L, us)
-
-  -- remember the automatic order (next refresh starts from it) and the displayed order for ▲/▼
-  us.auto_rank = {}
-  for _, col in ipairs(L.cols) do for _, n in ipairs(col) do us.auto_rank[n.key] = n.y end end
-  L.order = {}
-  for _, ln in ipairs(L.lane_list) do
-    for _, sb in ipairs(ln.sub_list) do
-      for ci, list in pairs(sb.cols) do
-        local keys = {}
-        for i, n in ipairs(list) do keys[i] = n.key end
-        L.order[sb.id .. "@" .. ci] = keys
+      L.col_x = {}
+      for ci, col in ipairs(L.cols) do L.col_x[ci] = col[1].x end
+      L.label_above, L.label_w = true, {}
+      for ci = 1, ncol do
+        L.label_w[ci] = ci < ncol and (L.col_x[ci + 1] - L.col_x[ci] - 8) or 260
       end
+      L.content_w = (L.col_x[ncol] or V.PAD_L) + V.NODE_W + math.max(V.PAD_R, 270)
+
+      build_structure(L, us)
+
+      -- fit: find the scale where the packed height fills the viewport (then × zoom)
+      size_nodes(L, 0)
+      local H0 = measure(L)
+      -- the viewport, but never so small that flows are squeezed to their minimum thickness
+      local target = math.max(viewH - V.PAD_TOP - V.PAD_BOTTOM, H0 / (1 - V.FLOW_SHARE))
+      local maxw = 0
+      for _, l in ipairs(L.links) do if l.w > maxw then maxw = l.w end end
+      local s = (maxw > 0) and (target * 0.25 / maxw) or 1
+      for _ = 1, 3 do
+        size_nodes(L, s)
+        local H1 = measure(L)
+        if H1 - H0 < 1 then break end
+        s = s * math.max(0.05, (target - H0) / (H1 - H0))
+      end
+      if s <= 0 or s ~= s then s = 1e-6 end
+      L.fit = s
+      L.scale = us.keep_layout and us.layout_snapshot.scale or s * (us.view == "focus" and us.zoom or 1)
+      size_nodes(L, L.scale)
+      L.H = measure(L)
+    elseif phase == 2 then
+      if not us.keep_layout and not V.optimise_lanes(L, us, work) then return false end
+      L.H = measure(L)
+    elseif phase == 3 then
+      -- initial order: previous refresh's order (stability), then barycenter sweeps
+      local prev = us.auto_rank or {}
+      for _, col in ipairs(L.cols) do for _, n in ipairs(col) do n.bc = prev[n.key] or 1e6 end end
+      for _, ln in ipairs(L.lane_list) do
+        for _, sb in ipairs(ln.sub_list) do
+          for _, list in pairs(sb.cols) do order_bucket(list, us) end
+        end
+      end
+      place_nodes(L)
+    elseif phase == 4 then
+      if not us.keep_layout then
+        for pass = work and work.sweep or 1, 6 do
+          sweep(L, us, pass % 2 == 1)
+          if work and pass < 6 then
+            work.sweep, work.progress = pass + 1, (3 + pass / 6) / 9
+            return false
+          end
+        end
+      end
+    elseif phase == 5 then
+      if not us.keep_layout then V.optimise(L, us) end
+      if L.has_mining then pack_lane_mining(L) end
+    elseif phase == 6 then
+      -- ribbon stacking at both ends (ordered by the other end's y), then stubs
+      L.clamped = 0
+      for _, l in ipairs(L.links) do if l.w * L.scale < L.min_t then L.clamped = L.clamped + 1 end end
+      for _, col in ipairs(L.cols) do
+        for _, n in ipairs(col) do
+          table.sort(n.outs, function(a, b) if a.b.y ~= b.b.y then return a.b.y < b.b.y end return a.to < b.to end)
+          table.sort(n.ins, function(a, b)
+            local ay, by = a.a.y, b.a.y
+            if n.has_mining then ay, by = center(a.a), center(b.a) end
+            if ay ~= by then return ay < by end
+            return a.from < b.from
+          end)
+          local off = 0
+          for _, l in ipairs(n.outs) do l.y1 = n.y + off; off = off + l.t end
+          n.stub_out_y = n.y + off
+          off = 0
+          if n.has_mining then
+            local total = n.t_stub_in
+            for _, l in ipairs(n.ins) do total = total + l.t end
+            off = V.mining_input_offset(n, n.ins, total, off)
+          end
+          for _, l in ipairs(n.ins) do l.y2 = n.y + off; off = off + l.t end
+          n.stub_in_y = n.y + off
+        end
+      end
+    elseif phase == 7 then
+      V.route(L, us, false)
+    elseif phase == 8 then
+      V.assign_colors(L, us)
+    elseif phase == 9 then
+      -- remember the automatic order (next refresh starts from it) and the displayed order for ▲/▼
+      us.auto_rank = {}
+      for _, col in ipairs(L.cols) do for _, n in ipairs(col) do us.auto_rank[n.key] = n.y end end
+      L.order = {}
+      for _, ln in ipairs(L.lane_list) do
+        for _, sb in ipairs(ln.sub_list) do
+          for ci, list in pairs(sb.cols) do
+            local keys = {}
+            for i, n in ipairs(list) do keys[i] = n.key end
+            L.order[sb.id .. "@" .. ci] = keys
+          end
+        end
+      end
+      L.lane_order, L.sub_order = {}, {}
+      for i, ln in ipairs(L.lane_list) do
+        L.lane_order[i] = ln.id
+        L.sub_order[ln.id] = {}
+        for j, sb in ipairs(ln.sub_list) do L.sub_order[ln.id][j] = sb.id end
+      end
+      L.content_h = math.floor(V.PAD_TOP + L.H + V.PAD_BOTTOM + 0.5)
+    end
+    if work then
+      work.phase, work.progress = phase + 1, phase / 9
+      return phase == 9
     end
   end
-  L.lane_order, L.sub_order = {}, {}
-  for i, ln in ipairs(L.lane_list) do
-    L.lane_order[i] = ln.id
-    L.sub_order[ln.id] = {}
-    for j, sb in ipairs(ln.sub_list) do L.sub_order[ln.id][j] = sb.id end
-  end
-  L.content_h = math.floor(V.PAD_TOP + L.H + V.PAD_BOTTOM + 0.5)
 end
 
 ---------------------------------------------------------------------------
@@ -2441,58 +2590,89 @@ local function pack_tracks(segments)
   return tracks, width
 end
 
-function V.layout_focus(L, us, W, viewH, wide)
+local FOCUS_LAYOUT_UNITS = 1280
+local FOCUS_LAYOUT_PHASES = 16
+
+-- Each handler is recreated on entry. Only the phase data and numeric cursors
+-- survive between updates, including when a game is saved before it finishes.
+function V.layout_focus(L, us, W, viewH, wide, work)
+  local sliced = work ~= nil
+  work = work or {}
+  local budget = sliced and FOCUS_LAYOUT_UNITS or math.huge
+  local function take(cost)
+    if budget < cost then return false end
+    budget = budget - cost
+    return true
+  end
+  local number, fraction = 0, 0
+  local function phase(run)
+    number = number + 1
+    if (work.phase or 1) > number then return true end
+    fraction = 0
+    if run() then
+      work.phase = number + 1
+      work.progress = number / FOCUS_LAYOUT_PHASES
+      return true
+    end
+    work.progress = math.max(work.progress or 0, (number - 1 + fraction) / FOCUS_LAYOUT_PHASES)
+    return false
+  end
   local ncol = #L.cols
   -- the whole-base view is wide (scrolls sideways): tighter gaps, fewer dedicated tracks
   local header_w = wide and 128 or V.HEADER_W
   local MIN_GAP = (wide and 32 or V.F_MIN_GAP) + header_w - V.NODE_W
   local MAX_GAP = wide and 222 or V.F_MAX_GAP
-  local cols, col_widths = {}, {}
-  for ci = 1, ncol do cols[ci], col_widths[ci] = {}, V.NODE_W end
-  for ci, col in ipairs(L.cols) do
-    for _, n in ipairs(col) do
-      n.ci, n.fins, n.fouts = ci, {}, {}
-      if n.is_cell then n.width, col_widths[ci] = V.CELL_W, V.CELL_W end
-      table.insert(cols[ci], n)
+  if not phase(function()
+    local cols, col_widths = {}, {}
+    for ci = 1, ncol do cols[ci], col_widths[ci] = {}, V.NODE_W end
+    for ci, col in ipairs(L.cols) do
+      for _, n in ipairs(col) do
+        n.ci, n.fins, n.fouts = ci, {}, {}
+        if n.is_cell then n.width, col_widths[ci] = V.CELL_W, V.CELL_W end
+        table.insert(cols[ci], n)
+      end
     end
-  end
 
-  -- 1. split long links into segments through via slots
-  local segs = {}
-  for _, l in ipairs(L.links) do
-    local a, b = l.a, l.b
-    local prev = a
-    for ci = a.ci + 1, b.ci - 1 do
-      local v = { kind = "via", key = l.from .. ">" .. l.to .. "@" .. ci, ci = ci, link = l,
-                  ins = {}, outs = {}, ginfo = a.ginfo, color = nil }
-      table.insert(cols[ci], v)
-      local s = { a = prev, b = v, link = l, from = l.from, to = l.to, rate = l.rate, w = l.w }
-      if prev == a then l.first_seg = s end
-      table.insert((prev.kind == "via") and prev.outs or prev.fouts, s); table.insert(v.ins, s); segs[#segs + 1] = s
-      prev = v
+    -- 1. split long links into segments through via slots
+    local segs = {}
+    for _, l in ipairs(L.links) do
+      local a, b = l.a, l.b
+      local prev = a
+      for ci = a.ci + 1, b.ci - 1 do
+        local v = { kind = "via", key = l.from .. ">" .. l.to .. "@" .. ci, ci = ci, link = l,
+                    ins = {}, outs = {}, ginfo = a.ginfo, color = nil }
+        table.insert(cols[ci], v)
+        local s = { a = prev, b = v, link = l, from = l.from, to = l.to, rate = l.rate, w = l.w }
+        if prev == a then l.first_seg = s end
+        table.insert((prev.kind == "via") and prev.outs or prev.fouts, s); table.insert(v.ins, s); segs[#segs + 1] = s
+        prev = v
+      end
+      local s = { a = prev, b = b, link = l, from = l.from, to = l.to, rate = l.rate, w = l.w }
+      l.first_seg = (prev.kind == "via") and l.first_seg or s
+      if prev.kind == "via" then table.insert(prev.outs, s) else table.insert(prev.fouts, s) end
+      table.insert(b.fins, s); segs[#segs + 1] = s
     end
-    local s = { a = prev, b = b, link = l, from = l.from, to = l.to, rate = l.rate, w = l.w }
-    l.first_seg = (prev.kind == "via") and l.first_seg or s
-    if prev.kind == "via" then table.insert(prev.outs, s) else table.insert(prev.fouts, s) end
-    table.insert(b.fins, s); segs[#segs + 1] = s
-  end
-  for _, route in ipairs(L.returns or {}) do
-    local origin = route.sources[1]
-    if origin then
-      for _, user in ipairs(route.targets) do
-        local consumer = user.node
-        if consumer and consumer.is_cell and user.cell_weight then
-          local pseudo = { a = origin, b = consumer, from = origin.key, to = consumer.key,
-            rate = user.rate, w = user.w, cell_weight = user.cell_weight, is_return = true, details = {} }
-          consumer.return_ins = consumer.return_ins or {}
-          consumer.return_ins[#consumer.return_ins + 1] = pseudo
-          consumer.return_fins = consumer.return_fins or {}
-          consumer.return_fins[#consumer.return_fins + 1] = { a = origin, b = consumer, link = pseudo,
-            from = origin.key, to = consumer.key, rate = user.rate, w = user.w, t = 0, route_target = user }
+    for _, route in ipairs(L.returns or {}) do
+      local origin = route.sources[1]
+      if origin then
+        for _, user in ipairs(route.targets) do
+          local consumer = user.node
+          if consumer and consumer.is_cell and user.cell_weight then
+            local pseudo = { a = origin, b = consumer, from = origin.key, to = consumer.key,
+              rate = user.rate, w = user.w, cell_weight = user.cell_weight, is_return = true, details = {} }
+            consumer.return_ins = consumer.return_ins or {}
+            consumer.return_ins[#consumer.return_ins + 1] = pseudo
+            consumer.return_fins = consumer.return_fins or {}
+            consumer.return_fins[#consumer.return_fins + 1] = { a = origin, b = consumer, link = pseudo,
+              from = origin.key, to = consumer.key, rate = user.rate, w = user.w, t = 0, route_target = user }
+          end
         end
       end
     end
-  end
+    work.cols, work.col_widths, work.segs = cols, col_widths, segs
+    return true
+  end) then return false end
+  local cols, col_widths, segs = work.cols, work.col_widths, work.segs
 
   local function cell_inputs(n)
     if not n.return_ins then return n.ins end
@@ -2522,73 +2702,98 @@ function V.layout_focus(L, us, W, viewH, wide)
     return math.max(V.F_BAR_MIN, L.min_t, n.wvalue * scale, tin, tout)
   end
   local function head_height(n) return n.is_cell and V.F_LABEL + 4 or V.NODE_HEAD end
-  local function packed(scale)
-    local highest=0
-    for _,col in ipairs(cols) do
-      local h=0
-      for _,n in ipairs(col) do
-        if n.kind=="via" then h=h+math.max(L.min_t,n.link.w*scale)+V.F_GAP
-        else
-          local tin=n.w_stub_in>0 and math.max(L.min_t,n.w_stub_in*scale) or 0
-          local tout=n.w_stub_out>0 and math.max(L.min_t,n.w_stub_out*scale) or 0
-          for _,l in ipairs(n.ins) do tin=tin+math.max(L.min_t,l.w*scale) end
-          for _,l in ipairs(n.outs) do tout=tout+math.max(L.min_t,l.w*scale) end
-          h=h+head_height(n)+bar_height(n, scale, tin, tout)+V.F_GAP
+
+  local snap = us.keep_layout and us.layout_snapshot
+  local viewport_room = math.max(100, viewH - V.PAD_TOP - V.PAD_BOTTOM - 24)
+  local function packed(state, scale, debit)
+    local column, index = state.column or 1, state.index or 1
+    local highest, height = state.highest or 0, state.height or 0
+    while column <= ncol do
+      local col = cols[column]
+      while index <= #col do
+        local n = col[index]
+        if not debit(math.min(120, 1 + math.floor((#n.ins + #n.outs) / 32))) then
+          state.column, state.index, state.highest, state.height = column, index, highest, height
+          return
         end
+        if n.kind == "via" then
+          height = height + math.max(L.min_t, n.link.w * scale) + V.F_GAP
+        else
+          local tin = n.w_stub_in > 0 and math.max(L.min_t, n.w_stub_in * scale) or 0
+          local tout = n.w_stub_out > 0 and math.max(L.min_t, n.w_stub_out * scale) or 0
+          for _, l in ipairs(n.ins) do tin = tin + math.max(L.min_t, l.w * scale) end
+          for _, l in ipairs(n.outs) do tout = tout + math.max(L.min_t, l.w * scale) end
+          height = height + head_height(n) + bar_height(n, scale, tin, tout) + V.F_GAP
+        end
+        index = index + 1
       end
-      highest=math.max(highest,h-V.F_GAP)
+      highest = math.max(highest, height - V.F_GAP)
+      column, index, height = column + 1, 1, 0
     end
+    state.column, state.index, state.highest, state.height = nil, nil, nil, nil
     return highest
   end
-  local viewport_room=math.max(100,viewH-V.PAD_TOP-V.PAD_BOTTOM-24) -- scrollbars and pane padding
-  local snap = us.keep_layout and us.layout_snapshot
-  local s
-  if snap and snap.scale then
-    s = snap.fit or snap.scale
-    L.fit = s
-    L.scale = snap.scale
-  else
-    local weight=0
-    for _,n in pairs(L.nodes) do weight=math.max(weight,n.wvalue) end
-    local lo,hi=0,weight>0 and 140/weight or 1
-    local target=math.max(viewport_room,packed(0))
-    for _=1,32 do
-      local mid=(lo+hi)/2
-      if packed(mid)<=target+0.01 then lo=mid else hi=mid end
+
+  if not phase(function()
+    if snap and snap.scale then
+      L.fit, L.scale = snap.fit or snap.scale, snap.scale
+      return true
     end
-    s=lo
-    L.fit = s
-    L.scale = s * (not wide and us.zoom or 1)
-  end
-  for _, l in ipairs(L.links) do l.t = math.max(L.min_t, l.w * L.scale) end
-  for _, sg in ipairs(segs) do sg.t = sg.link.t end
-  for ci = 1, ncol do
-    for _, n in ipairs(cols[ci]) do
-      if n.kind == "via" then
-        n.h = n.link.t
-        n.slot = n.h
-      else
-        local tin = (n.w_stub_in > 0) and math.max(L.min_t, n.w_stub_in * L.scale) or 0
-        local tout = (n.w_stub_out > 0) and math.max(L.min_t, n.w_stub_out * L.scale) or 0
-        n.t_stub_in, n.t_stub_out = tin, tout
-        for _, l in ipairs(n.ins) do tin = tin + l.t end
-        for _, l in ipairs(n.outs) do tout = tout + l.t end
-        n.tin, n.tout = tin, tout
-        local height, input_ratio, output_ratio = bar_height(n, L.scale, tin, tout)
-        n.h = height
-        if n.is_cell then
-          for _, sg in ipairs(n.return_fins or {}) do sg.t = math.max(L.min_t, sg.w * L.scale) end
-          size_cell_bands(cell_input_segs(n), n.h, input_ratio)
-          size_cell_bands(n.fouts, n.h, output_ratio)
+    if not work.fit then
+      local weight = 0
+      for _, n in pairs(L.nodes) do weight = math.max(weight, n.wvalue) end
+      work.fit = { lo=0, hi=weight > 0 and 140 / weight or 1, iteration=0 }
+    end
+    local fit = work.fit
+    if fit.iteration == 0 then
+      local minimum = packed(fit, 0, take)
+      if not minimum then return false end
+      fit.target, fit.iteration = math.max(viewport_room, minimum), 1
+    end
+    while fit.iteration <= 32 do
+      local mid = (fit.lo + fit.hi) / 2
+      local height = packed(fit, mid, take)
+      if not height then fraction = fit.iteration / 33; return false end
+      if height <= fit.target + 0.01 then fit.lo = mid else fit.hi = mid end
+      fit.iteration = fit.iteration + 1
+    end
+    L.fit, L.scale = fit.lo, fit.lo * (not wide and us.zoom or 1)
+    work.fit = nil
+    return true
+  end) then return false end
+
+  if not phase(function()
+    for _, l in ipairs(L.links) do l.t = math.max(L.min_t, l.w * L.scale) end
+    for _, sg in ipairs(segs) do sg.t = sg.link.t end
+    for ci = 1, ncol do
+      for _, n in ipairs(cols[ci]) do
+        if n.kind == "via" then
+          n.h = n.link.t
+          n.slot = n.h
+        else
+          local tin = (n.w_stub_in > 0) and math.max(L.min_t, n.w_stub_in * L.scale) or 0
+          local tout = (n.w_stub_out > 0) and math.max(L.min_t, n.w_stub_out * L.scale) or 0
+          n.t_stub_in, n.t_stub_out = tin, tout
+          for _, l in ipairs(n.ins) do tin = tin + l.t end
+          for _, l in ipairs(n.outs) do tout = tout + l.t end
+          n.tin, n.tout = tin, tout
+          local height, input_ratio, output_ratio = bar_height(n, L.scale, tin, tout)
+          n.h = height
+          if n.is_cell then
+            for _, sg in ipairs(n.return_fins or {}) do sg.t = math.max(L.min_t, sg.w * L.scale) end
+            size_cell_bands(cell_input_segs(n), n.h, input_ratio)
+            size_cell_bands(n.fouts, n.h, output_ratio)
+          end
+          -- a thin bar would hide behind its icon: then the icon sits above the bar
+          n.icon_above = true
+          n.slot = head_height(n) + n.h
         end
-        -- a thin bar would hide behind its icon: then the icon sits above the bar
-        n.icon_above = true
-        n.slot = head_height(n) + n.h
       end
     end
-  end
-  L.clamped = 0
-  for _, l in ipairs(L.links) do if l.w * L.scale < L.min_t then L.clamped = L.clamped + 1 end end
+    L.clamped = 0
+    for _, l in ipairs(L.links) do if l.w * L.scale < L.min_t then L.clamped = L.clamped + 1 end end
+    return true
+  end) then return false end
 
   -- port helpers: bar top of a slot, and centre of the bar
   local function bar_y(n)
@@ -2604,15 +2809,6 @@ function V.layout_focus(L, us, W, viewH, wide)
     local y = V.PAD_TOP
     for _, n in ipairs(cols[ci]) do n.top = y; y = y + n.slot + V.F_GAP end
   end
-  local prev = us.auto_rank or {}
-  for ci = 1, ncol do
-    table.sort(cols[ci], function(a, b)
-      local pa, pb = prev[a.key] or 1e9, prev[b.key] or 1e9
-      if pa ~= pb then return pa < pb end
-      return a.key < b.key
-    end)
-    stack(ci)
-  end
   local function bary(n, forward)
     local sw, sy = 0, 0
     for _, sg in ipairs(forward and ins_of(n) or outs_of(n)) do
@@ -2621,50 +2817,324 @@ function V.layout_focus(L, us, W, viewH, wide)
     end
     return (sw > 0) and sy / sw or mid(n)
   end
-  local function sweep_once(forward)
-    local a0, a1, st = 2, ncol, 1
-    if not forward then a0, a1, st = ncol - 1, 1, -1 end
-    for ci = a0, a1, st do
-      for _, n in ipairs(cols[ci]) do n.bc = bary(n, forward) end
-      table.sort(cols[ci], function(a, b) if a.bc ~= b.bc then return a.bc < b.bc end return a.key < b.key end)
-      stack(ci)
-    end
-  end
-  for _ = 1, us.keep_layout and 0 or 4 do sweep_once(true); sweep_once(false) end
-  -- crossings between two slots u (above) and v of the same column
-  local function cross(u, v)
-    local c = 0
-    for _, side in ipairs({ true, false }) do
-      local lu = side and ins_of(u) or outs_of(u)
-      local lv = side and ins_of(v) or outs_of(v)
-      for _, a in ipairs(lu) do
-        local ya = mid(side and a.a or a.b)
-        for _, b in ipairs(lv) do
-          if mid(side and b.a or b.b) < ya then c = c + math.min(a.t, b.t) end
-        end
+
+  local function walk_columns(visit)
+    local ci, index = work.column or 1, work.index or 1
+    while ci <= ncol do
+      local col = cols[ci]
+      while index <= #col do
+        if not take(1) then work.column, work.index = ci, index; return false end
+        visit(col[index], ci, index)
+        index = index + 1
       end
+      ci, index = ci + 1, 1
     end
-    return c
-  end
-  for _ = 1, us.keep_layout and 0 or 4 do
-    local improved = false
-    for ci = 1, ncol do
-      local list = cols[ci]
-      for i = 1, #list - 1 do
-        if cross(list[i + 1], list[i]) + 0.01 < cross(list[i], list[i + 1]) then
-          list[i], list[i + 1] = list[i + 1], list[i]
-          improved = true
-        end
-      end
-      stack(ci)
-    end
-    if not improved then break end
+    work.column, work.index = nil, nil
+    return true
   end
 
-  -- 4. y: Brandes–Köpf coordinate assignment (as in dagre / ELK). Nodes are aligned into
-  --    vertical "blocks" with their median neighbour (so a long ribbon's vias line up into
-  --    one straight run), blocks are compacted with real slot sizes, and the four
-  --    alignments (left/right neighbours × top/bottom bias) are balanced.
+  -- Start with the remembered order and alternate the sweep direction.
+  if not phase(function()
+    local prev = us.auto_rank or {}
+    local ci = work.column or 1
+    while ci <= ncol do
+      if not take(math.min(120, math.max(1, #cols[ci]))) then work.column = ci; return false end
+      table.sort(cols[ci], function(a, b)
+        local pa, pb = prev[a.key] or 1e9, prev[b.key] or 1e9
+        if pa ~= pb then return pa < pb end
+        return a.key < b.key
+      end)
+      stack(ci)
+      ci = ci + 1
+    end
+    work.column = nil
+    return true
+  end) then return false end
+
+  if not phase(function()
+    if us.keep_layout then return true end
+    local pass = work.pass or 1
+    while pass <= 8 do
+      local forward = pass % 2 == 1
+      local step = forward and 1 or -1
+      local ci = work.column or (forward and 2 or ncol - 1)
+      local limit = forward and ncol or 1
+      while (limit - ci) * step >= 0 do
+        local col = cols[ci]
+        if not take(math.min(120, math.max(1, #col))) then
+          work.pass, work.column = pass, ci
+          fraction = (pass - 1 + (forward and ci - 2 or ncol - 1 - ci) / math.max(1, ncol - 1)) / 8
+          return false
+        end
+        for _, n in ipairs(col) do n.bc = bary(n, forward) end
+        table.sort(col, function(a, b) if a.bc ~= b.bc then return a.bc < b.bc end return a.key < b.key end)
+        stack(ci)
+        ci = ci + step
+      end
+      pass, work.column = pass + 1, nil
+    end
+    work.pass = nil
+    return true
+  end) then return false end
+
+  -- Preserve the summation order when a high-degree pair spans more than one update.
+  local function cross(u, v)
+    local cursor = work.cross
+    if not cursor then
+      if not take(1) then return end
+      cursor = { side=1, a=1, b=1, count=0 }
+      work.cross = cursor
+    end
+    while cursor.side <= 2 do
+      local incoming = cursor.side == 1
+      local lu = incoming and ins_of(u) or outs_of(u)
+      local lv = incoming and ins_of(v) or outs_of(v)
+      if #lv > 0 then
+        for i = cursor.a, #lu do
+          local a = lu[i]
+          local ya = mid(incoming and a.a or a.b)
+          for j = cursor.b, #lv do
+            if not take(1) then cursor.a, cursor.b = i, j; return end
+            local b = lv[j]
+            if mid(incoming and b.a or b.b) < ya then cursor.count = cursor.count + math.min(a.t, b.t) end
+          end
+          cursor.b = 1
+        end
+      end
+      cursor.side, cursor.a, cursor.b = cursor.side + 1, 1, 1
+    end
+    work.cross = nil
+    return cursor.count
+  end
+
+  if not phase(function()
+    if us.keep_layout then return true end
+    local pass, ci, i = work.pass or 1, work.column or 1, work.index or 1
+    while pass <= 4 do
+      while ci <= ncol do
+        local list = cols[ci]
+        while i < #list do
+          work.reverse_cost = work.reverse_cost or cross(list[i + 1], list[i])
+          if work.reverse_cost == nil then work.pass, work.column, work.index = pass, ci, i; return false end
+          local cost = cross(list[i], list[i + 1])
+          if cost == nil then work.pass, work.column, work.index = pass, ci, i; return false end
+          if work.reverse_cost + 0.01 < cost then
+            list[i], list[i + 1] = list[i + 1], list[i]
+            work.improved = true
+          end
+          work.reverse_cost, i = nil, i + 1
+        end
+        stack(ci)
+        ci, i = ci + 1, 1
+      end
+      if not work.improved then break end
+      work.improved, pass, ci = nil, pass + 1, 1
+    end
+    work.pass, work.column, work.index, work.improved = nil, nil, nil, nil
+    return true
+  end) then return false end
+
+  local snap_tops = snap and snap.tops
+  local function separate(list)
+    for i = 2, #list do
+      local lim = list[i - 1].top + list[i - 1].slot + V.F_GAP
+      if list[i].top < lim then list[i].top = lim end
+    end
+  end
+  -- Prefer complete saved coordinates. The fallback marks slot positions and
+  -- gathers the segment lists shared by alignment and routing.
+  if not phase(function()
+    work.use_snap = type(snap_tops) == "table"
+    if work.use_snap then
+      for _, col in ipairs(cols) do
+        for _, n in ipairs(col) do
+          if snap_tops[n.key] == nil then work.use_snap = false; break end
+        end
+        if not work.use_snap then break end
+      end
+    end
+    work.gaps, work.all = {}, {}
+    for _, sg in ipairs(segs) do
+      local ci = sg.a.ci
+      local gap = work.gaps[ci] or {}
+      gap[#gap + 1], work.gaps[ci] = sg, gap
+    end
+    if work.use_snap then
+      for _, col in ipairs(cols) do
+        for _, n in ipairs(col) do n.top = snap_tops[n.key] end
+        separate(col)
+      end
+    else
+      for _, col in ipairs(cols) do
+        for i, n in ipairs(col) do n.pos = i; work.all[#work.all + 1] = n end
+      end
+    end
+    return true
+  end) then return false end
+
+  if not phase(function()
+    if work.use_snap then return true end
+    work.marked = work.marked or {}
+    local gap, i, j = work.column or 1, work.index or 1, work.other or 1
+    while gap < ncol do
+      if not work.conflicts then
+        local inner, outer = {}, {}
+        for _, sg in ipairs(work.gaps[gap] or {}) do
+          local list = sg.a.kind == "via" and sg.b.kind == "via" and inner or outer
+          list[#list + 1] = sg
+        end
+        work.conflicts = { inner=inner, outer=outer }
+      end
+      local inner, outer = work.conflicts.inner, work.conflicts.outer
+      while i <= #outer do
+        local a = outer[i]
+        while j <= #inner do
+          if not take(1) then
+            work.column, work.index, work.other = gap, i, j
+            fraction = (gap - 1 + (i - 1) / #outer) / math.max(1, ncol - 1)
+            return false
+          end
+          local b = inner[j]
+          if (a.a.pos - b.a.pos) * (a.b.pos - b.b.pos) < 0 then work.marked[a] = true; break end
+          j = j + 1
+        end
+        i, j = i + 1, 1
+      end
+      work.conflicts = nil
+      gap, i = gap + 1, 1
+    end
+    work.column, work.index, work.other = nil, nil, nil
+    return true
+  end) then return false end
+
+  -- Brandes–Köpf alignment, followed by a depth-first block placement with a
+  -- saved stack. An unset shift is equivalent to the original infinite bound.
+  if not phase(function()
+    if work.use_snap then return true end
+    work.results = work.results or {}
+    local all = work.all
+    while #work.results < 4 do
+      local orientation = #work.results + 1
+      fraction = (orientation - 1) / 4
+      local pred, hdir = orientation <= 2, orientation % 2 == 1 and 1 or -1
+      if not work.aligning then
+        work.aligning = { root={}, align={}, sink={}, shift={}, x={}, stack={}, init=1 }
+      end
+      local b = work.aligning
+      local function mp(n) return hdir == 1 and n.pos or (#cols[n.ci] + 1 - n.pos) end
+      local function at(ci, k)
+        local list = cols[ci]
+        return hdir == 1 and list[k] or list[#list + 1 - k]
+      end
+      while b.init <= #all do
+        if not take(1) then return false end
+        local n = all[b.init]
+        b.root[n], b.align[n], b.sink[n] = n, n, n
+        b.init = b.init + 1
+      end
+      local step, limit = pred and 1 or -1, pred and ncol or 1
+      b.ci = b.ci or (pred and 2 or ncol - 1)
+      while (limit - b.ci) * step >= 0 do
+        local list = cols[b.ci]
+        local k = b.k or 1
+        while k <= #list do
+          if not take(1) then b.k = k; return false end
+          local v = at(b.ci, k)
+          local nb, links = {}, pred and ins_of(v) or outs_of(v)
+          for _, sg in ipairs(links) do nb[#nb + 1] = { n=pred and sg.a or sg.b, sg=sg } end
+          if #nb > 0 then
+            table.sort(nb, function(p1, p2) return mp(p1.n) < mp(p2.n) end)
+            local d = #nb
+            for _, m in ipairs({math.floor((d + 1) / 2), math.ceil((d + 1) / 2)}) do
+              if b.align[v] == v then
+                local u, sg = nb[m].n, nb[m].sg
+                if not work.marked[sg] and (not b.r or b.r < mp(u)) then
+                  b.align[u], b.root[v], b.align[v], b.r = v, b.root[u], b.root[u], mp(u)
+                end
+              end
+            end
+          end
+          k = k + 1
+        end
+        b.ci, b.k, b.r = b.ci + step, nil, nil
+      end
+      b.block = b.block or 1
+      while b.block <= #all or #b.stack > 0 do
+        if not take(1) then return false end
+        local frames = b.stack
+        local frame = frames[#frames]
+        if not frame then
+          local n = all[b.block]
+          b.block = b.block + 1
+          if b.root[n] == n and b.x[n] == nil then
+            b.x[n] = 0
+            frames[1] = { v=n, w=n }
+          end
+        else
+          local v, w = frame.v, frame.w
+          local k = mp(w)
+          local waiting = false
+          if k > 1 then
+            local pw = at(w.ci, k - 1)
+            local u = b.root[pw]
+            if b.x[u] == nil then
+              b.x[u] = 0
+              frames[#frames + 1] = { v=u, w=u }
+              waiting = true
+            else
+              if b.sink[v] == v then b.sink[v] = b.sink[u] end
+              local d = pw.slot / 2 + V.F_GAP + w.slot / 2
+              if b.sink[v] ~= b.sink[u] then
+                local t = b.sink[u]
+                local shift = b.x[v] - b.x[u] - d
+                b.shift[t] = b.shift[t] and math.min(b.shift[t], shift) or shift
+              else
+                b.x[v] = math.max(b.x[v], b.x[u] + d)
+              end
+            end
+          end
+          if not waiting then
+            frame.w = b.align[w]
+            if frame.w == v then frames[#frames] = nil end
+          end
+        end
+      end
+      b.out, b.out_index = b.out or {}, b.out_index or 1
+      while b.out_index <= #all do
+        if not take(1) then return false end
+        local n = all[b.out_index]
+        local root = b.root[n]
+        local y = (b.x[root] + (b.shift[b.sink[root]] or 0)) * hdir
+        b.out[n] = y
+        local lo, hi = y - n.slot / 2, y + n.slot / 2
+        b.lo, b.hi = math.min(b.lo or lo, lo), math.max(b.hi or hi, hi)
+        b.out_index = b.out_index + 1
+      end
+      work.results[orientation] = { y=b.out, h=hdir, lo=b.lo or 0, hi=b.hi or 0 }
+      work.aligning = nil
+    end
+    work.marked, work.all = nil, nil
+    return true
+  end) then return false end
+
+  if not phase(function()
+    if work.use_snap then return true end
+    local results, best, width = work.results
+    for _, r in ipairs(results) do
+      if not width or r.hi - r.lo < width then best, width = r, r.hi - r.lo end
+    end
+    return walk_columns(function(n, ci, i)
+      local values = {}
+      for k, r in ipairs(results) do
+        local offset = r.h == 1 and (best.lo - r.lo) or (best.hi - r.hi)
+        values[k] = r.y[n] + offset
+      end
+      table.sort(values)
+      n.top = snap_tops and snap_tops[n.key] or (values[2] + values[3]) / 2 - n.slot / 2
+      local previous = cols[ci][i - 1]
+      if previous then n.top = math.max(n.top, previous.top + previous.slot + V.F_GAP) end
+    end)
+  end) then return false end
   local function stack_ports(n, list, total, edge)
     local offset = (n.is_cell or n.kind == "via") and 0 or (n.h - total) / 2
     if edge == "y2" then offset = V.mining_input_offset(n, list, total, offset) end
@@ -2676,398 +3146,358 @@ function V.layout_focus(L, us, W, viewH, wide)
     end
     return y
   end
-  local function ports()
-    for ci = 1, ncol do
-      for _, n in ipairs(cols[ci]) do
-        n.y = bar_y(n)
-        local o, i = outs_of(n), ins_of(n)
-        table.sort(o, function(a, b) local ya, yb = mid(a.b), mid(b.b); if ya ~= yb then return ya < yb end return a.to < b.to end)
-        table.sort(i, function(a, b)
-          local ya, yb = mid(a.a), mid(b.a)
-          if ya ~= yb then return ya < yb end
-          return a.from < b.from
-        end)
-        n.stub_out_y = stack_ports(n, o, n.tout, "y1")
-        n.stub_in_y = stack_ports(n, i, n.tin, "y2")
-        if n.is_cell and n.return_fins then
-          local y = n.stub_in_y
-          for _, sg in ipairs(n.return_fins) do
-            local height = sg.cell_band_h
-            sg.y2 = y + (height - sg.t) / 2
-            sg.route_target.target_y = y + height / 2
-            y = y + height
-          end
-        end
+  local function set_ports(n)
+    n.y = bar_y(n)
+    local o, i = outs_of(n), ins_of(n)
+    table.sort(o, function(a, b) local ya, yb = mid(a.b), mid(b.b); if ya ~= yb then return ya < yb end return a.to < b.to end)
+    table.sort(i, function(a, b)
+      local ya, yb = mid(a.a), mid(b.a)
+      if ya ~= yb then return ya < yb end
+      return a.from < b.from
+    end)
+    n.stub_out_y = stack_ports(n, o, n.tout, "y1")
+    n.stub_in_y = stack_ports(n, i, n.tin, "y2")
+    if n.is_cell and n.return_fins then
+      local y = n.stub_in_y
+      for _, sg in ipairs(n.return_fins) do
+        local height = sg.cell_band_h
+        sg.y2 = y + (height - sg.t) / 2
+        sg.route_target.target_y = y + height / 2
+        y = y + height
       end
-    end
-  end
-  local snap_tops = us.keep_layout and us.layout_snapshot and us.layout_snapshot.tops
-  local use_snap_tops = type(snap_tops) == "table"
-  if use_snap_tops then
-    for ci = 1, ncol do
-      for _, n in ipairs(cols[ci]) do
-        if snap_tops[n.key] == nil then use_snap_tops = false; break end
-      end
-      if not use_snap_tops then break end
-    end
-  end
-  if use_snap_tops then
-    for ci = 1, ncol do
-      local list = cols[ci]
-      for _, n in ipairs(list) do n.top = snap_tops[n.key] end
-      for i = 2, #list do
-        local lim = list[i - 1].top + list[i - 1].slot + V.F_GAP
-        if list[i].top < lim then list[i].top = lim end
-      end
-    end
-  else
-  for ci = 1, ncol do for p_, n in ipairs(cols[ci]) do n.pos = p_ end end
-  -- type-1 conflicts: a non-inner segment crossing an inner (via→via) segment loses
-  local marked = {}
-  local by_gap = {}
-  for _, sg in ipairs(segs) do
-    local ci = sg.a.ci
-    by_gap[ci] = by_gap[ci] or {}
-    table.insert(by_gap[ci], sg)
-  end
-  for _, list in pairs(by_gap) do
-    for _, s1 in ipairs(list) do
-      if s1.a.kind == "via" and s1.b.kind == "via" then
-        for _, s2 in ipairs(list) do
-          if not (s2.a.kind == "via" and s2.b.kind == "via") then
-            if (s1.a.pos - s2.a.pos) * (s1.b.pos - s2.b.pos) < 0 then marked[s2] = true end
-          end
-        end
-      end
-    end
-  end
-  local function delta(u, v) return u.slot / 2 + V.F_GAP + v.slot / 2 end
-  local results = {}
-  for _, vdir in ipairs({ "pred", "succ" }) do
-    for _, hdir in ipairs({ 1, -1 }) do
-      local root, align, sink, shift, x = {}, {}, {}, {}, {}
-      local all = {}
-      for ci = 1, ncol do for _, n in ipairs(cols[ci]) do all[#all + 1] = n; root[n] = n; align[n] = n; sink[n] = n; shift[n] = math.huge end end
-      local function mp(n) return (hdir == 1) and n.pos or (#cols[n.ci] + 1 - n.pos) end
-      local function at(ci, k) -- k-th node of column ci in mirrored order
-        local list = cols[ci]
-        return (hdir == 1) and list[k] or list[#list + 1 - k]
-      end
-      -- vertical alignment
-      local c0, c1, st = 2, ncol, 1
-      if vdir == "succ" then c0, c1, st = ncol - 1, 1, -1 end
-      for ci = c0, c1, st do
-        local r = -math.huge
-        for k = 1, #cols[ci] do
-          local v = at(ci, k)
-          local nb = {}
-          local lst = (vdir == "pred") and ins_of(v) or outs_of(v)
-          for _, sg in ipairs(lst) do nb[#nb + 1] = { n = (vdir == "pred") and sg.a or sg.b, sg = sg } end
-          if #nb > 0 then
-            table.sort(nb, function(p1, p2) return mp(p1.n) < mp(p2.n) end)
-            local d = #nb
-            for _, m in ipairs({ math.floor((d + 1) / 2), math.ceil((d + 1) / 2) }) do
-              if align[v] == v then
-                local u, sg = nb[m].n, nb[m].sg
-                if not marked[sg] and r < mp(u) then
-                  align[u] = v; root[v] = root[u]; align[v] = root[v]; r = mp(u)
-                end
-              end
-            end
-          end
-        end
-      end
-      -- horizontal compaction (Lua recursion depth is fine for a few thousand blocks)
-      local function place_block(v)
-        if x[v] then return end
-        x[v] = 0
-        local w = v
-        repeat
-          local k = mp(w)
-          if k > 1 then
-            local pw = at(w.ci, k - 1)
-            local u = root[pw]
-            place_block(u)
-            if sink[v] == v then sink[v] = sink[u] end
-            if sink[v] ~= sink[u] then
-              shift[sink[u]] = math.min(shift[sink[u]], x[v] - x[u] - delta(pw, w))
-            else
-              x[v] = math.max(x[v], x[u] + delta(pw, w))
-            end
-          end
-          w = align[w]
-        until w == v
-      end
-      for _, n in ipairs(all) do if root[n] == n then place_block(n) end end
-      local out = {}
-      for _, n in ipairs(all) do
-        local rv = root[n]
-        local y = x[rv]
-        local sh = shift[sink[rv]]
-        if sh < math.huge then y = y + sh end
-        out[n] = y * hdir
-      end
-      results[#results + 1] = { y = out, h = hdir }
-    end
-  end
-  -- balance: align all four to the narrowest, then average the two median values
-  local function extent(r)
-    local lo, hi = math.huge, -math.huge
-    for n, y in pairs(r.y) do
-      if y - n.slot / 2 < lo then lo = y - n.slot / 2 end
-      if y + n.slot / 2 > hi then hi = y + n.slot / 2 end
-    end
-    return lo, hi
-  end
-  local best, bw
-  for _, r in ipairs(results) do
-    r.lo, r.hi = extent(r)
-    if not bw or r.hi - r.lo < bw then best, bw = r, r.hi - r.lo end
-  end
-  for _, r in ipairs(results) do
-    local d = (r.h == 1) and (best.lo - r.lo) or (best.hi - r.hi)
-    for n, y in pairs(r.y) do r.y[n] = y + d end
-  end
-  for ci = 1, ncol do
-    for _, n in ipairs(cols[ci]) do
-      local v = {}
-      for k, r in ipairs(results) do v[k] = r.y[n] end
-      table.sort(v)
-      n.top = us.keep_layout and us.layout_snapshot.tops[n.key] or (v[2] + v[3]) / 2 - n.slot / 2
-    end
-    -- safety: keep order and gaps (balancing can squeeze neighbours)
-    local list = cols[ci]
-    for i = 2, #list do
-      local lim = list[i - 1].top + list[i - 1].slot + V.F_GAP
-      if list[i].top < lim then list[i].top = lim end
-    end
-  end
-  end
-  -- The balanced alignment can leave large empty stretches between branches.
-  -- Project it into the measured packed height, retaining order and all reserved
-  -- slots. This fits the finished geometry, not just the sum of flow weights.
-  if not us.keep_layout then
-    local low,high=math.huge,-math.huge
-    for _,col in ipairs(cols) do for _,n in ipairs(col) do
-      low=math.min(low,n.top); high=math.max(high,n.top+n.slot)
-    end end
-    local available=math.max(viewport_room,packed(L.scale))
-    if high-low>available+0.01 then
-      for _,col in ipairs(cols) do
-        local bottom=V.PAD_TOP
-        for _,n in ipairs(col) do
-          local desired=V.PAD_TOP+(n.top-low)/math.max(1,high-low-n.slot)*math.max(0,available-n.slot)
-          n.top=math.max(bottom,desired)
-          bottom=n.top+n.slot+V.F_GAP
-        end
-        bottom=V.PAD_TOP+available
-        for j=#col,1,-1 do
-          local n=col[j]
-          n.top=math.min(n.top,bottom-n.slot)
-          bottom=n.top-V.F_GAP
-        end
-      end
-    end
-  end
-  ports()
-  -- Center the finished bounds when they fit. Retain live positions after the
-  -- first layout; graphs that exceed the viewport start at the readable top.
-  local miny,maxy = math.huge,-math.huge
-  for _,col in ipairs(cols) do for _,n in ipairs(col) do
-    miny=math.min(miny,n.top); maxy=math.max(maxy,n.top+n.slot)
-  end end
-  local dy=us.keep_layout and math.max(0,V.PAD_TOP-miny)
-    or V.PAD_TOP-miny+math.max(0,(viewport_room-(maxy-miny))/2)
-  local H = 0
-  for ci = 1, ncol do
-    for _, n in ipairs(cols[ci]) do
-      n.top = n.top + dy
-      n.y = bar_y(n)
-      if n.top + n.slot > H then H = n.top + n.slot end
     end
   end
 
-  -- 5. final port positions after balancing the columns
-  if L.has_mining then H = V.pack_mining(cols, L.nodes, V.PAD_TOP, V.F_GAP) end
-  ports()
+  if not phase(function()
+    if not work.projected then
+      -- The balanced alignment can leave large empty stretches between branches.
+      -- Project it into the measured packed height, retaining order and all reserved
+      -- slots. This fits the finished geometry, not just the sum of flow weights.
+      if not us.keep_layout then
+        local low,high=math.huge,-math.huge
+        for _,col in ipairs(cols) do for _,n in ipairs(col) do
+          low=math.min(low,n.top); high=math.max(high,n.top+n.slot)
+        end end
+        local available=math.max(viewport_room,packed({}, L.scale, function() return true end))
+        if high-low>available+0.01 then
+          for _,col in ipairs(cols) do
+            local bottom=V.PAD_TOP
+            for _,n in ipairs(col) do
+              local desired=V.PAD_TOP+(n.top-low)/math.max(1,high-low-n.slot)*math.max(0,available-n.slot)
+              n.top=math.max(bottom,desired)
+              bottom=n.top+n.slot+V.F_GAP
+            end
+            bottom=V.PAD_TOP+available
+            for j=#col,1,-1 do
+              local n=col[j]
+              n.top=math.min(n.top,bottom-n.slot)
+              bottom=n.top-V.F_GAP
+            end
+          end
+        end
+      end
+      work.projected = true
+      work.results = nil
+    end
+    return walk_columns(set_ports)
+  end) then return false end
+
+  if not phase(function()
+    if not work.centered then
+      -- Center the finished bounds when they fit. Retain live positions after the
+      -- first layout; graphs that exceed the viewport start at the readable top.
+      local miny,maxy = math.huge,-math.huge
+      for _,col in ipairs(cols) do for _,n in ipairs(col) do
+        miny=math.min(miny,n.top); maxy=math.max(maxy,n.top+n.slot)
+      end end
+      local dy=us.keep_layout and math.max(0,V.PAD_TOP-miny)
+        or V.PAD_TOP-miny+math.max(0,(viewport_room-(maxy-miny))/2)
+      local H = 0
+      for ci = 1, ncol do
+        for _, n in ipairs(cols[ci]) do
+          n.top = n.top + dy
+          n.y = bar_y(n)
+          if n.top + n.slot > H then H = n.top + n.slot end
+        end
+      end
+
+      -- 5. final port positions after balancing the columns
+      if L.has_mining then H = V.pack_mining(cols, L.nodes, V.PAD_TOP, V.F_GAP) end
+      work.H, work.centered = H, true
+    end
+    return walk_columns(set_ports)
+  end) then return false end
 
   -- 6. Reserve room for rounded bends that would otherwise be too steep at
   -- the normal column spacing, including curves mode.
   local metro = us.lines == "metro"
-  local gap_need = {}
+  work.gap_need = work.gap_need or {}
+  local gap_need = work.gap_need
   local clearance = V.STUB + 8
-  local packed_gaps = {}
+  work.packed_gaps = work.packed_gaps or {}
+  local packed_gaps = work.packed_gaps
   local last_width = col_widths[ncol] or V.NODE_W
   local right_pad = header_w + 8 - last_width
   local avail = W - V.PAD_L - right_pad
   for _, width in ipairs(col_widths) do avail = avail - width end
   local default_gap = ncol > 1 and math.max(MIN_GAP, math.min(MAX_GAP, avail / (ncol - 1))) or MIN_GAP
-  local gap_segs = {}
-  for _, sg in ipairs(segs) do
-    local ci = sg.a.ci
-    gap_segs[ci] = gap_segs[ci] or {}
-    table.insert(gap_segs[ci], sg)
-  end
-  for ci = 1, ncol - 1 do
-    local band = header_w - col_widths[ci]
-    local width = default_gap - band
-    local need, rmax, curve_width = 0, 0, 0
-    local bends = {}
-    for _, sg in ipairs(gap_segs[ci] or {}) do
-      local drop = math.abs(sg.y2 - sg.y1)
-      if not sg.link.mining and Geometry.steep(width, drop, sg.t, metro) then
-        sg.ortho = Geometry.bend(sg.t, drop, math.huge)
-        if sg.ortho then
-          need = need + sg.t + 6
-          rmax = math.max(rmax, sg.ortho.R)
-          if wide then bends[#bends + 1] = sg end
-        end
-      else
-        curve_width = math.max(curve_width, Geometry.curve_width(drop, sg.t, metro))
-      end
-    end
-    if wide then
-      local slots
-      slots, need = pack_tracks(bends)
-      packed_gaps[ci] = {slots=slots, radius=rmax}
-    end
-    local tracks = need > 0 and need + 2 * (rmax + clearance) or 0
-    gap_need[ci] = math.ceil(math.max(MIN_GAP + V.NODE_W - col_widths[ci], band + math.max(curve_width, tracks)))
-  end
-  local sum = 0
-  for ci = 1, ncol - 1 do sum = sum + gap_need[ci] end
-  local slack = 0
-  for ci = 1, ncol - 1 do slack = slack + math.max(0, default_gap - gap_need[ci]) end
-  local fill = slack > 0 and math.min(1, math.max(0, (avail - sum) / slack)) or 0
-  local x = V.PAD_L
-  if ncol == 1 then x = math.max(V.PAD_L,math.floor((W-header_w)/2)) end
-  if us.keep_layout then x=us.layout_snapshot.col_x[1] or x end
-  L.col_x = {}
-  for ci = 1, ncol do
-    L.col_x[ci] = math.floor(x + 0.5)
-    for _, n in ipairs(cols[ci]) do n.x = L.col_x[ci] end
-    if ci < ncol then
-  local gap = gap_need[ci] + fill * math.max(0, default_gap - gap_need[ci])
-      x = math.floor(L.col_x[ci] + col_widths[ci] + gap + 0.5)
-      if us.keep_layout then
-        x = math.max(us.layout_snapshot.col_x[ci + 1] or x,
-          math.floor(L.col_x[ci] + col_widths[ci] + gap_need[ci] + 0.5))
-      end
-    end
-  end
-  L.content_w = x + last_width + right_pad
-  if ncol>1 and not us.keep_layout and L.content_w<W then
-    local dx=math.floor((W-L.content_w)/2)
-    for ci,col in ipairs(cols) do
-      L.col_x[ci]=L.col_x[ci]+dx
-      for _,n in ipairs(col) do n.x=L.col_x[ci] end
-    end
-    L.content_w=L.content_w+dx
-  end
-  L.content_w=math.max(W,L.content_w)
 
-  -- 7. routes: straight if level, else S-curve or right-angle track inside the gap
-  for ci, list in pairs(gap_segs) do
-    local x0, x1 = L.col_x[ci] + header_w, L.col_x[ci + 1]
-    local tracks = {}
-    for _, sg in ipairs(list) do
-      -- Stay level throughout the header band; all turns happen beyond labels.
-      sg.route, sg.curve_x0, sg.cx0, sg.cx1 = "late", x0, x0, x1
-      if sg.ortho and not wide then tracks[#tracks + 1] = sg end
+  local gap_segs = work.gaps
+  local function pack_gap(gap)
+    if not sliced then return pack_tracks(gap.bends) end
+    if not gap.tracks then
+      table.sort(gap.bends, function(a, b)
+        if a.y1 ~= b.y1 then return a.y1 < b.y1 end
+        if a.y2 ~= b.y2 then return a.y2 < b.y2 end
+        if a.from ~= b.from then return a.from < b.from end
+        return a.to < b.to
+      end)
+      gap.tracks, gap.bend = {}, 1
     end
-    if wide then
-      local packed = packed_gaps[ci]
-      local xv = x0 + clearance + packed.radius
-      for _, track in ipairs(packed.slots) do
-        for _, entry in ipairs(track.segments) do entry.segment.ortho.xv = xv end
-        xv = xv + track.width + 6
-      end
-    end
-    -- downward runs on the left, ordered so corners nest instead of crossing
-    table.sort(tracks, function(a, b)
-      local da, db = a.y2 - a.y1, b.y2 - b.y1
-      if (da > 0) ~= (db > 0) then return da > 0 end
-      if da > 0 then return a.y1 > b.y1 end
-      return a.y1 < b.y1
-    end)
-    -- a route's departure leg (at its source height, x0 → corner) must not lie on another
-    -- route's arrival leg (corner → x1) when their heights overlap: the one that leaves
-    -- has to turn before the other one comes in
-    local placed = {}
-    local function yover(a0, a1, b0, b1) return math.min(a1, b1) - math.max(a0, b0) > 0.5 end
-    local xv = x0 + clearance
-    for _, sg in ipairs(tracks) do
-      local R, t = sg.ortho.R, sg.t
-      local first = math.max(xv, x0 + clearance + R)
-      local last = x1 - clearance - t - R
-      local lo, hi = first, last
-      for _, p in ipairs(placed) do
-        if yover(sg.y1, sg.y1 + t, p.y2, p.y2 + p.t) then
-          hi = math.min(hi, p.ortho.xv + p.t + p.ortho.R + R)       -- turn before p arrives
+    local tracks = gap.tracks
+    while gap.bend <= #gap.bends do
+      local sg = gap.bends[gap.bend]
+      local top, bottom = math.min(sg.y1, sg.y2), math.max(sg.y1, sg.y2) + sg.t
+      local track, entry = gap.track or 1, gap.entry or 1
+      while tracks[track] do
+        local occupants = tracks[track].segments
+        while entry <= #occupants do
+          if not take(1) then gap.track, gap.entry = track, entry; return end
+          local other = occupants[entry]
+          if top < other.bottom + 2 and bottom + 2 > other.top then break end
+          entry = entry + 1
         end
-        if yover(sg.y2, sg.y2 + t, p.y1, p.y1 + p.t) then
-          lo = math.max(lo, p.ortho.xv - p.ortho.R - t - R)          -- arrive after p left
-        end
+        if entry > #occupants then break end
+        track, entry = track + 1, 1
       end
-      if lo > hi then lo = first end -- keep a dedicated track even when legs must cross
-      if lo <= last then
-        sg.ortho.xv = lo
-        xv = lo + t + 6
-        placed[#placed + 1] = sg
-      else
-        sg.ortho = nil
-      end
+      local slot = tracks[track]
+      if not slot then slot = { width=0, segments={} }; tracks[track] = slot end
+      slot.width = math.max(slot.width, sg.t)
+      slot.segments[#slot.segments + 1] = { segment=sg, top=top, bottom=bottom }
+      gap.track, gap.entry, gap.bend = nil, nil, gap.bend + 1
     end
+    local width = 0
+    for _, track in ipairs(tracks) do width = width + track.width + 6 end
+    return tracks, width
   end
 
-  -- 8. hand the drawer real nodes + segments (vias stay invisible)
-  local real = {}
-  for ci = 1, ncol do
-    real[ci] = {}
-    for _, n in ipairs(cols[ci]) do if n.kind ~= "via" then table.insert(real[ci], n) end end
-  end
-  L.cols = real
-  for _, sg in ipairs(segs) do
-    sg.via_from = sg.a.kind == "via"
-    sg.src = sg.link.a
-  end
-  L.segments = segs
-  L.label_above = true
-  L.label_w = {}
-  for ci = 1, ncol do
-    L.label_w[ci] = header_w - 8
-  end
-  L.lane_list = {}
-  -- ribbons that cross inside a gap get different colours (contrast mode only)
-  L.extra_pairs = {}
-  if us.color_mode == "contrast" then
-    for _, list in pairs(gap_segs) do
-      for i = 1, #list do
-        for j = i + 1, #list do
-          local a, b = list[i], list[j]
-          if (a.y1 - b.y1) * (a.y2 - b.y2) < 0 then
-            L.extra_pairs[#L.extra_pairs + 1] = { a.link.a, b.link.a }
+  if not phase(function()
+    local ci = work.column or 1
+    while ci < ncol do
+      local band = header_w - col_widths[ci]
+      local width = default_gap - band
+      local gap = work.preparing_gap or { index=1, need=0, radius=0, curve_width=0, bends={} }
+      work.preparing_gap = gap
+      local list = gap_segs[ci] or {}
+      while gap.index <= #list do
+        if not take(2) then
+          work.column = ci
+          fraction = (ci - 1 + 0.5 * (gap.index - 1) / #list) / math.max(1, ncol - 1)
+          return false
+        end
+        local sg = list[gap.index]
+        local drop = math.abs(sg.y2 - sg.y1)
+        if not sg.link.mining and Geometry.steep(width, drop, sg.t, metro) then
+          sg.ortho = Geometry.bend(sg.t, drop, math.huge)
+          if sg.ortho then
+            gap.need = gap.need + sg.t + 6
+            gap.radius = math.max(gap.radius, sg.ortho.R)
+            if wide then gap.bends[#gap.bends + 1] = sg end
+          end
+        else
+          gap.curve_width = math.max(gap.curve_width, Geometry.curve_width(drop, sg.t, metro))
+        end
+        gap.index = gap.index + 1
+      end
+      local need = gap.need
+      if wide then
+        local slots, packed_width = pack_gap(gap)
+        if not slots then
+          work.column = ci
+          fraction = (ci - 0.5 + 0.5 * (gap.bend - 1) / #gap.bends) / math.max(1, ncol - 1)
+          return false
+        end
+        packed_gaps[ci], need = {slots=slots, radius=gap.radius}, packed_width
+      end
+      local tracks = need > 0 and need + 2 * (gap.radius + clearance) or 0
+      gap_need[ci] = math.ceil(math.max(MIN_GAP + V.NODE_W - col_widths[ci], band + math.max(gap.curve_width, tracks)))
+      work.preparing_gap = nil
+      ci = ci + 1
+    end
+    work.column = nil
+    local sum = 0
+    for ci = 1, ncol - 1 do sum = sum + gap_need[ci] end
+    local slack = 0
+    for ci = 1, ncol - 1 do slack = slack + math.max(0, default_gap - gap_need[ci]) end
+    local fill = slack > 0 and math.min(1, math.max(0, (avail - sum) / slack)) or 0
+    local x = V.PAD_L
+    if ncol == 1 then x = math.max(V.PAD_L,math.floor((W-header_w)/2)) end
+    if us.keep_layout then x=us.layout_snapshot.col_x[1] or x end
+    L.col_x = {}
+    for ci = 1, ncol do
+      L.col_x[ci] = math.floor(x + 0.5)
+      for _, n in ipairs(cols[ci]) do n.x = L.col_x[ci] end
+      if ci < ncol then
+        local gap = gap_need[ci] + fill * math.max(0, default_gap - gap_need[ci])
+        x = math.floor(L.col_x[ci] + col_widths[ci] + gap + 0.5)
+        if us.keep_layout then
+          x = math.max(us.layout_snapshot.col_x[ci + 1] or x,
+            math.floor(L.col_x[ci] + col_widths[ci] + gap_need[ci] + 0.5))
+        end
+      end
+    end
+    L.content_w = x + last_width + right_pad
+    if ncol>1 and not us.keep_layout and L.content_w<W then
+      local dx=math.floor((W-L.content_w)/2)
+      for ci,col in ipairs(cols) do
+        L.col_x[ci]=L.col_x[ci]+dx
+        for _,n in ipairs(col) do n.x=L.col_x[ci] end
+      end
+      L.content_w=L.content_w+dx
+    end
+    L.content_w=math.max(W,L.content_w)
+    return true
+  end) then return false end
+
+  -- Final routing assigns each gap from the same packed tracks as the
+  -- synchronous path. The compatible narrow path also keeps its track ordering.
+  if not phase(function()
+    local ci = work.column or 1
+    while ci < ncol do
+      local list = gap_segs[ci]
+      if list then
+        if not take(math.min(180, math.max(1, #list))) then work.column = ci; return false end
+        local x0, x1 = L.col_x[ci] + header_w, L.col_x[ci + 1]
+        local tracks = {}
+        for _, sg in ipairs(list) do
+          -- Stay level throughout the header band; all turns happen beyond labels.
+          sg.route, sg.curve_x0, sg.cx0, sg.cx1 = "late", x0, x0, x1
+          if sg.ortho and not wide then tracks[#tracks + 1] = sg end
+        end
+        if wide then
+          local packed = packed_gaps[ci]
+          local xv = x0 + clearance + packed.radius
+          for _, track in ipairs(packed.slots) do
+            for _, entry in ipairs(track.segments) do entry.segment.ortho.xv = xv end
+            xv = xv + track.width + 6
+          end
+        end
+        -- downward runs on the left, ordered so corners nest instead of crossing
+        table.sort(tracks, function(a, b)
+          local da, db = a.y2 - a.y1, b.y2 - b.y1
+          if (da > 0) ~= (db > 0) then return da > 0 end
+          if da > 0 then return a.y1 > b.y1 end
+          return a.y1 < b.y1
+        end)
+        -- a route's departure leg (at its source height, x0 → corner) must not lie on another
+        -- route's arrival leg (corner → x1) when their heights overlap: the one that leaves
+        -- has to turn before the other one comes in
+        local placed = {}
+        local function yover(a0, a1, b0, b1) return math.min(a1, b1) - math.max(a0, b0) > 0.5 end
+        local xv = x0 + clearance
+        for _, sg in ipairs(tracks) do
+          local R, t = sg.ortho.R, sg.t
+          local first = math.max(xv, x0 + clearance + R)
+          local last = x1 - clearance - t - R
+          local lo, hi = first, last
+          for _, p in ipairs(placed) do
+            if yover(sg.y1, sg.y1 + t, p.y2, p.y2 + p.t) then
+              hi = math.min(hi, p.ortho.xv + p.t + p.ortho.R + R)       -- turn before p arrives
+            end
+            if yover(sg.y2, sg.y2 + t, p.y1, p.y1 + p.t) then
+              lo = math.max(lo, p.ortho.xv - p.ortho.R - t - R)          -- arrive after p left
+            end
+          end
+          if lo > hi then lo = first end -- keep a dedicated track even when legs must cross
+          if lo <= last then
+            sg.ortho.xv = lo
+            xv = lo + t + 6
+            placed[#placed + 1] = sg
+          else
+            sg.ortho = nil
           end
         end
       end
+      ci = ci + 1
     end
-  end
-  V.assign_colors(L, us)
-  for _, sg in ipairs(segs) do
-    sg.color = (sg.link.mining and sg.link.b or sg.link.a).color
-  end
+    work.column = nil
+    return true
+  end) then return false end
 
-  local total = 0
-  for ci = 1, ncol do
-    local list = cols[ci]
-    for i = 1, #list do for j = i + 1, math.min(#list, i + 12) do total = total + cross(list[i], list[j]) end end
-  end
-  L.crossing_cost = total
-  us.auto_rank = {}
-  for ci = 1, ncol do for _, n in ipairs(cols[ci]) do us.auto_rank[n.key] = n.top end end
-  L.order, L.lane_order, L.sub_order = {}, {}, {}
-  L.H = H
-  L.content_h = math.floor(H + V.PAD_BOTTOM + 0.5)
+  if not phase(function()
+    if not work.visible_geometry then
+      -- 8. hand the drawer real nodes + segments (vias stay invisible)
+      local real = {}
+      for ci = 1, ncol do
+        real[ci] = {}
+        for _, n in ipairs(cols[ci]) do if n.kind ~= "via" then table.insert(real[ci], n) end end
+      end
+      L.cols = real
+      for _, sg in ipairs(segs) do
+        sg.via_from = sg.a.kind == "via"
+        sg.src = sg.link.a
+      end
+      L.segments = segs
+      L.label_above = true
+      L.label_w = {}
+      for ci = 1, ncol do
+        L.label_w[ci] = header_w - 8
+      end
+      L.lane_list = {}
+      -- ribbons that cross inside a gap get different colours (contrast mode only)
+      L.extra_pairs = {}
+      work.visible_geometry = true
+    end
+    if us.color_mode == "contrast" then
+      local ci, i, j = work.column or 1, work.index or 1, work.other or 2
+      while ci < ncol do
+        local list = gap_segs[ci] or {}
+        while i < #list do
+          while j <= #list do
+            if not take(1) then work.column, work.index, work.other = ci, i, j; return false end
+            local a, b = list[i], list[j]
+            if (a.y1 - b.y1) * (a.y2 - b.y2) < 0 then
+              L.extra_pairs[#L.extra_pairs + 1] = { a.link.a, b.link.a }
+            end
+            j = j + 1
+          end
+          i, j = i + 1, i + 2
+        end
+        ci, i, j = ci + 1, 1, 2
+      end
+    end
+    work.column, work.index, work.other = nil, nil, nil
+    return true
+  end) then return false end
+
+  if not phase(function()
+    local ci, i, j = work.column or 1, work.index or 1, work.other or 2
+    local total = work.total or 0
+    while ci <= ncol do
+      local list = cols[ci]
+      while i < #list do
+        while j <= math.min(#list, i + 12) do
+          local cost = cross(list[i], list[j])
+          if cost == nil then work.column, work.index, work.other, work.total = ci, i, j, total; return false end
+          total, j = total + cost, j + 1
+        end
+        i, j = i + 1, i + 2
+      end
+      ci, i, j = ci + 1, 1, 2
+    end
+    V.assign_colors(L, us)
+    for _, sg in ipairs(segs) do sg.color = (sg.link.mining and sg.link.b or sg.link.a).color end
+    L.crossing_cost = total
+    us.auto_rank = {}
+    for _, col in ipairs(cols) do for _, n in ipairs(col) do us.auto_rank[n.key] = n.top end end
+    local H = work.H
+    L.order, L.lane_order, L.sub_order = {}, {}, {}
+    L.H = H
+    L.content_h = math.floor(H + V.PAD_BOTTOM + 0.5)
+    return true
+  end) then return false end
+
+  if sliced then return true end
 end
 
 return V

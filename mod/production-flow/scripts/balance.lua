@@ -170,12 +170,18 @@ function B.sort(rows, order)
 end
 
 -- Both the table and the chart use the model for their selected surface and period.
-function B.material_reader(sidx, model, include_inactive)
+function B.material_reader(sidx, model, include_inactive, snapshot)
   local graph = Graph.get()
-  local capacity = model.capacity or Sampler.capacity(sidx)
-  local stock = Sampler.stock(sidx)
-  local known = Sampler.stock_known(sidx)
-  local used = used_recipes(graph, model)
+  -- A multi-tick chart keeps its measurements in storage and reconstructs
+  -- the reader on demand. Other callers only need the current measurements.
+  snapshot = snapshot or {}
+  if not snapshot.stock then
+    snapshot.capacity = model.capacity or Sampler.capacity(sidx)
+    snapshot.stock = Sampler.stock(sidx)
+    snapshot.known = Sampler.stock_known(sidx)
+    snapshot.used = used_recipes(graph, model)
+  end
+  local capacity, stock, known, used = snapshot.capacity, snapshot.stock, snapshot.known, snapshot.used
   local function read(key)
     local totals = model.residuals[key]
     if not totals and include_inactive then totals = model.rates.nodes and model.rates.nodes[key] end

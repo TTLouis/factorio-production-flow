@@ -222,7 +222,9 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     end
     modes.selected_tab_index = us.bal_mode == "history" and 2 or 1
   end
-  local first = BalanceUI.fill(player, split.ssk_balance_table, us, scope_caption(player, us), only_auto or keep_balance_rows or refresh_graph)
+  local left = split.ssk_balance_table
+  if us.bal_mode == "history" then SK.close_balance_overflow(player) end
+  local first = BalanceUI.fill(player, left, us, scope_caption(player, us), only_auto or keep_balance_rows or refresh_graph)
   local fx = SK.balance_state(us)
   if not fx.focus then fx.focus = first end
   fx.sel = fx.focus
@@ -233,7 +235,7 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   local flow = modes.ssk_balance_flow_panel
   fx.canvas_w, fx.canvas_h = us.bal_chart_w, inspector_height - SK.toolbar_height(fx)
   if not only_auto or fx.live ~= false then
-    SK.fill(player, flow, fx, fx.canvas_w, fx.canvas_h, false, only_auto, nil, refresh_graph)
+    SK.fill(player, flow, fx, fx.canvas_w, fx.canvas_h, false, only_auto, nil, refresh_graph, left)
   end
   SK.update_balance_actions(flow, us, fx, player.index)
 end
@@ -324,14 +326,16 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   local us = ustate(player.index)
   local id = us.tab_id
+  if id ~= "sankey" then SK.cancel_draw(player.index) end
   if id ~= "sankey" and id ~= "focus" then clear_scroll_thumbs(player) end
   if id ~= "cells" then CellOutlines.clear(player.index, "map") end
   local c = content(player, id)
-  if not c then return end
+  if not c then SK.cancel_draw(player.index); return end
   local surface = sidx_for(player, us)
   if us.sidx ~= surface then
     us.selection_actions = nil
     close_inspectors(player)
+    SK.close_balance_overflow(player)
   end
   us.sidx = surface
   update_header(player,us)
@@ -361,7 +365,8 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if id == "sankey" then
     SK.defaults(us)
     if only_auto and not us.live then return end
-    SK.fill(player, chart_panel(c), us, us.canvas_w, math.max(100, tab_pane_height(us) - SK.toolbar_height(us)), full, only_auto, nil, refresh_graph)
+    SK.fill(player, chart_panel(c), us, us.canvas_w, math.max(100, tab_pane_height(us) - SK.toolbar_height(us)),
+      full, only_auto, nil, refresh_graph, nil, true)
     sync_scroll_thumbs(player)
     return
   end
@@ -379,10 +384,13 @@ local function close_chart_settings(us)
 end
 
 function UI.close(player)
+  SK.cancel_draw(player.index)
+  SK.discard_retired(player.index)
   release_chart_zoom(player)
   clear_scroll_thumbs(player)
   CellOutlines.on_window_closed(player.index)
   close_inspectors(player)
+  SK.close_balance_overflow(player)
   RateCard.close(player)
   MaterialPicker.close(player)
   Help.close(player)
@@ -396,6 +404,7 @@ function UI.close(player)
 end
 
 function UI.sanitize_saved_states()
+  SK.cancel_draws()
   for _,us in pairs(storage.ui or {}) do
     CellsUI.sanitize_view(us.cells)
     MaterialPicker.sanitize_state(us)
@@ -406,6 +415,8 @@ function UI.sanitize_saved_states()
 end
 
 local function clear_view(index)
+  SK.cancel_draw(index)
+  SK.discard_retired(index)
   MachineStatus.on_player_removed(index)
   if storage.chart_wheel_zoom then storage.chart_wheel_zoom[index] = nil end
   CellOutlines.clear(index)
@@ -424,6 +435,11 @@ end
 function UI.on_player_removed(index)
   clear_view(index)
   if storage.pgroups then storage.pgroups[index] = nil end
+end
+
+function UI.on_player_left(index)
+  SK.cancel_draw(index)
+  SK.discard_retired(index)
 end
 
 function UI.open(player, size)
@@ -551,6 +567,15 @@ end
 
 function UI.is_open(player) return player.gui.screen[WIN] ~= nil end
 
+function UI.on_player_joined(player)
+  if not UI.is_open(player) then return end
+  local tab = content(player, "sankey")
+  local us = storage.ui and storage.ui[player.index]
+  if not (us and us.sidx == sidx_for(player, us) and tab and SK.can_resume_draw(player, tab.ssk_chart)) then
+    UI.open(player)
+  end
+end
+
 function UI.on_sankey_viewport_setting_changed(player)
   if not UI.is_open(player) then return end
   local tab = ustate(player.index).tab_id
@@ -572,7 +597,7 @@ function UI.on_sankey_overview_bands_changed(player)
 end
 
 local function scroll_chart(player)
-  if not (player and UI.is_open(player)) then return end
+  if not (player and UI.is_open(player)) or SK.draw_blocks_input(player.index) then return end
   local us = ustate(player.index)
   local tab = (us.tab_id == "sankey" or us.tab_id == "focus") and content(player, us.tab_id)
   local state = us.tab_id == "focus" and us.fx or us
@@ -1294,8 +1319,11 @@ function UI.on_tab_changed(e)
   end
   if not (f.name == "ssk_tabs" and f.parent and f.parent.parent and f.parent.parent.name == WIN) then return false end
   HistoryUI.clear_hover(e.player_index)
+  SK.close_balance_overflow(player)
   local ids = f.tags.ssk_tab_ids or {}
   us.tab_id = ids[f.selected_tab_index] or "balance"
+  SK.cancel_draw(e.player_index)
+  SK.discard_retired(e.player_index, true)
   MaterialPicker.close(player)
   Canvas.clear(player.index)
   close_inspectors(player)
@@ -1345,6 +1373,10 @@ function UI.on_closed(e)
     if close_chart_settings(ustate(player.index)) then
       player.opened = player.gui.screen[WIN]
       UI.refresh(player, false, false, true)
+      return true
+    end
+    if SK.close_balance_overflow(player) then
+      player.opened = e.element
       return true
     end
     UI.close(player)
@@ -1411,6 +1443,11 @@ function UI.auto_refresh(phase, slots)
   end
 end
 
+function UI.step_chart_draws(tick)
+  local player = SK.step_draws(tick)
+  if player then sync_scroll_thumbs(player) end
+end
+
 function UI.on_display_changed(player)
   if UI.is_open(player) then UI.open(player) end
 end
@@ -1429,7 +1466,16 @@ function UI.on_force_changed(player)
 end
 
 function UI.on_chart_surface_deleted(index)
+  local surface = game.surfaces[index]
+  local canvas_deleted = surface and surface.name == Canvas.SURFACE
   for _, player in pairs(game.players) do
+    local us = storage.ui and storage.ui[player.index]
+    if us and (us.sidx == index or canvas_deleted and us.renderer == "poly") then
+      SK.cancel_draw(player.index)
+      us.render_fingerprint = nil
+      local render = storage.sk_render and storage.sk_render[player.index]
+      if render then render.completed_canvas = nil end
+    end
     RateCard.close_scoped(player, index)
     MachineStatus.on_surface_deleted(player, index)
   end

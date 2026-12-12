@@ -12,6 +12,45 @@ local Canvas = require("scripts.canvas")
 local Config = require("scripts.modded_gui_config")
 local Palette = require("shared.palette")
 local RibbonCheck = Config.overview_toolbar and require("scripts.gui_ribbon_checks")
+-- Native profiler values only ever go to the log. Timing must never affect scheduling.
+if Config.draw_profile then
+  local function sample(tag, p, phase)
+    p.stop()
+    log({"", "PF DRAW ", game.tick, " ", tag, " ", p, phase and (" " .. phase) or ""})
+  end
+  local build, fill, step = View.build, SK.fill, SK.step_draws
+  View.build = function(player, us, w, h, source, ...)
+    if source or us.view == "focus" or us.neighborhood then return build(player, us, w, h, source, ...) end
+    local p = helpers.create_profiler()
+    local layout, model, prior = build(player, us, w, h, source, ...)
+    sample("layout", p)
+    return layout, model, prior
+  end
+  SK.fill = function(player, parent, us, w, h, full, auto, source, ...)
+    if source or us.view == "focus" or us.neighborhood then
+      return fill(player, parent, us, w, h, full, auto, source, ...)
+    end
+    local p = helpers.create_profiler()
+    fill(player, parent, us, w, h, full, auto, source, ...)
+    sample("fill-" .. (us.renderer or "sprites"), p)
+  end
+  if step then
+    SK.step_draws = function(tick)
+      local player = game.connected_players[1]
+      if not player then return step(tick) end
+      local job = storage.sk_draws and storage.sk_draws.jobs[player.index]
+      local retired = storage.sk_retired and storage.sk_retired[player.index]
+      if not (job or retired) then return step(tick) end
+      local phase = job and job.layout_request and "geometry" or retired and "retirement"
+        or not job.prepared and "prepare" or not job.plot_done and "plot"
+        or not job.paint_done and "overview" or "inspector"
+      local p = helpers.create_profiler()
+      step(tick)
+      sample(job and "step" or "retire", p, phase)
+    end
+  end
+end
+
 local PERIOD = Config.period or 600
 local WARM_SECONDS = Config.warm_seconds or 600
 local RESOLUTION = Config.resolution or { 2560, 1440 }
@@ -21,6 +60,10 @@ if Config.inspect then
     local name = "inspect-" .. key:gsub("[^%w%-]", "-")
     cases[#cases + 1] = { tab="balance", renderer="sprites", inspect=key, name=name }
     cases[#cases + 1] = { tab="focus", renderer="sprites", inspect=key, name=name .. "-focus" }
+    if Config.inspect_expanded and Config.inspect_expanded[key] then
+      cases[#cases + 1] = { tab="balance", renderer="sprites", inspect=key, name=name .. "-expanded",
+        expanded_inputs=true }
+    end
   end
 else
   for _, renderer in ipairs({ "poly", "sprites" }) do
@@ -45,12 +88,191 @@ local function find(element, predicate)
   end
 end
 
+local function visible(element)
+  if not element then return false end
+  while element do
+    if not element.valid or not element.visible then return false end
+    element = element.parent
+  end
+  return true
+end
+
+local function camera_objects(player)
+  local layer = storage.canvas and storage.canvas[player.index]
+  return layer and layer.objs or {}, layer
+end
+
+local function refresh_open(UI, player, state, case)
+  local root = player.gui.screen.ssk_main
+  local chart = root.ssk_inner.ssk_tabs.content_sankey.ssk_chart
+  local pane = SK.scroll_pane(chart)
+  local canvas, side = pane.ssk_canvas, chart.ssk_body.ssk_sidebar
+  local render = assert(storage.sk_render[player.index])
+  local plot_hit = assert(find(canvas, function(e) return e.tags.ssk_sk == "node" and e.tags.part == "bar" end))
+  local side_hit = assert(find(side, function(e) return e.tags.ssk_sk == "overview_jump" end))
+  assert(visible(canvas) and visible(side) and visible(plot_hit) and visible(side_hit))
+  local camera = find(canvas, function(e) return e.type == "camera" end)
+  local objects, layer = camera_objects(player)
+  local old_objects = {}
+  if camera then
+    for i, object in ipairs(objects) do old_objects[i] = object end
+  end
+  state.refresh_probe = {chart=chart, pane=pane, canvas=canvas, side=side, plot_hit=plot_hit, side_hit=side_hit,
+    render=render, paths=render.paths, ribbons=render.ribbons, camera=camera, camera_y=camera and camera.position.y,
+    layer=layer, objects=old_objects, tick=game.tick}
+  local button = assert(find(root, function(e) return e.tags.ssk_ui == "refresh" end), "Window refresh button is missing")
+  log("PF DRAW OPEN " .. game.tick .. " " .. case.name .. "-refresh")
+  assert(UI.on_click{element=button, player_index=player.index, button=defines.mouse_button_type.left})
+  assert(SK.draw_pending(player.index), "Large chart manual refresh did not start a draw")
+  state.phase = "refresh-draw"
+end
+
+local function refresh_pending(player, state, case)
+  local old = state.refresh_probe
+  local elapsed = game.tick - old.tick
+  assert(elapsed < 1800, "Full Sankey manual refresh did not finish")
+  if elapsed < 8 or old.screenshot then return end
+  local chart, pane = old.chart, SK.scroll_pane(old.chart)
+  local progress = assert(chart.ssk_chart_drawing, "Pending Full Sankey refresh lost its drawing progress")
+  if Config.expect_blocking_refresh then
+    assert(visible(progress) and not visible(old.canvas) and not visible(old.side),
+      "Previous-build refresh should show progress while its chart is hidden")
+  else
+    assert(pane == old.pane and pane.ssk_canvas == old.canvas and chart.ssk_body.ssk_sidebar == old.side
+      and visible(old.canvas) and visible(old.side) and visible(old.plot_hit) and visible(old.side_hit)
+      and not visible(progress), "Buffered refresh replaced or hid the active chart before publication")
+    assert(storage.sk_render[player.index] == old.render and old.render.paths == old.paths
+      and old.render.ribbons == old.ribbons, "Buffered refresh mutated the active render state before publication")
+    assert(pane.ssk_next_canvas and not visible(pane.ssk_next_canvas)
+      and chart.ssk_body.ssk_next_sidebar and not visible(chart.ssk_body.ssk_next_sidebar),
+      "Buffered refresh did not keep its replacement canvas and sidebar hidden")
+    if old.camera then
+      local objects, layer = camera_objects(player)
+      assert(visible(old.camera) and layer == old.layer and #objects == #old.objects,
+        "Buffered refresh replaced the visible camera layer before publication")
+      for i, object in ipairs(old.objects) do
+        assert(objects[i] == object and object.valid and object.visible ~= false,
+          "Buffered refresh retired a visible camera object too early")
+      end
+    end
+  end
+  old.screenshot = case.name .. "-refreshing.png"
+  old.pending_tick = elapsed
+  game.take_screenshot{player=player,path="modded-gui/" .. old.screenshot,
+    resolution=RESOLUTION,show_gui=true,force_render=true}
+end
+
+local function refresh_capture(player, state, case)
+  local old = state.refresh_probe
+  local chart, pane = old.chart, SK.scroll_pane(old.chart)
+  local canvas, side = pane.ssk_canvas, chart.ssk_body.ssk_sidebar
+  local render = assert(storage.sk_render[player.index])
+  assert(old.screenshot, "Manual refresh completed before the pending screenshot")
+  assert(visible(canvas) and visible(side) and not chart.ssk_chart_drawing, "Completed refresh is still hidden")
+  assert(render.paths ~= old.paths and render.ribbons ~= old.ribbons and #render.paths > 0 and #render.ribbons > 0,
+    "Completed refresh did not publish new paths and ribbons")
+  assert(not visible(old.plot_hit), "Completed refresh left a stale plot hit target visible")
+  if not Config.expect_blocking_refresh then
+    assert(canvas ~= old.canvas and side ~= old.side and render ~= old.render and not visible(old.canvas) and not visible(old.side),
+      "Completed refresh did not retire both previous visible layers")
+    assert(not visible(old.side_hit), "Completed refresh left a stale overview hit target visible")
+  end
+  Check.assert_clear(Check.inspect(canvas, player.display_scale), false)
+  local camera = find(canvas, function(e) return e.type == "camera" end)
+  local evidence = {mode=Config.expect_blocking_refresh and "blocking" or "buffered",
+    pending_tick=old.pending_tick, elapsed_ticks=state.refresh_completed_tick - old.tick,
+    pending_screenshot=old.screenshot, screenshot=case.name .. "-refreshed.png"}
+  assert((camera ~= nil) == (old.camera ~= nil), "Refresh changed the chart renderer")
+  if old.camera then
+    assert(camera and camera ~= old.camera and visible(camera), "Completed refresh did not publish a new camera")
+    local objects, layer = camera_objects(player)
+    assert(#objects > 0, "Refreshed polygon chart has no native objects")
+    for _, object in ipairs(objects) do assert(object.valid, "Refreshed camera retained an invalid object") end
+    if not Config.expect_blocking_refresh then
+      assert(layer ~= old.layer and camera.position.y ~= old.camera_y, "Refreshed camera did not promote its back layer")
+    end
+    evidence.camera_witness = case.name .. "-refreshed-camera-witness.png"
+  end
+  game.take_screenshot{player=player,path="modded-gui/" .. evidence.screenshot,
+    resolution=RESOLUTION,show_gui=true,force_render=true}
+  state.refresh_case.refresh = evidence
+  write(player, case.name, state.refresh_case)
+  state.refresh_probe, state.refresh_completed_tick, state.refresh_case = nil, nil, nil
+  if camera then
+    state.witness_camera, state.witness_filename = camera, evidence.camera_witness
+    state.phase, state.next_tick = "camera-witness-prepare", game.tick + 15
+  else
+    state.step, state.phase, state.next_tick = state.step + 1, "open", game.tick + 30
+  end
+end
+
 local function inspector_folds(element, keys, seen)
   local tags = element.tags
   if tags.ssk_sk == "inspector_folded" and not seen[tags.key] then
     keys[#keys + 1], seen[tags.key] = tags.key, true
   end
   for _, child in ipairs(element.children) do inspector_folds(child, keys, seen) end
+end
+
+local function inspector_geometry(canvas, focus, paths)
+  local lanes, bars, overlaps = {}, {}, {}
+  local materials, folded, center = 0, 0, nil
+  local y = 0
+  for _, wrapper in ipairs(canvas.children) do
+    local style = wrapper.style
+    local top = y + (style.top_margin or 0)
+    if wrapper.tags.ssk_wrap and wrapper.visible then
+      local child = wrapper.children[1]
+      local tags = child and child.tags
+      if tags and child.visible and child.type == "sprite" and tags.part == "bar" then
+        local key = tags.mining_node or tags.key
+        -- Unset native LuaStyle margins read as nil. Placed bar sizes are explicit.
+        local child_style = child.style
+        local x = (style.left_margin or 0) + (child_style.left_margin or 0)
+        local bar = {key=key, x=x, y=top+(child_style.top_margin or 0),
+          w=assert(child_style.minimal_width), h=assert(child_style.minimal_height)}
+        for _, prior in ipairs(bars) do
+          if x < prior.x + prior.w and prior.x < x + bar.w
+            and bar.y < prior.y + prior.h and prior.y < bar.y + bar.h then
+            overlaps[#overlaps + 1] = {key=key, other=prior.key}
+          end
+        end
+        bars[#bars + 1] = bar
+        if key == focus and not tags.mining_node then center = bar end
+        lanes[x] = (lanes[x] or 0) + 1
+        if tags.ssk_sk == "inspector_folded" then
+          folded = folded + 1
+        elseif not tags.mining_node and (key:match("^item/") or key:match("^fluid/")) then
+          materials = materials + 1
+        end
+      end
+    end
+    y = top + (style.minimal_height or 0) + (style.bottom_margin or 0)
+  end
+  local columns = {}
+  for x, count in pairs(lanes) do columns[#columns + 1] = {x=x, count=count} end
+  table.sort(columns, function(a, b) return a.x < b.x end)
+  assert(center, "Inspected material bar is missing")
+  local inputs, uses = 0, 0
+  for _, column in ipairs(columns) do
+    if column.x < center.x then inputs = inputs + 1 end
+    if column.x > center.x then uses = uses + 1 end
+  end
+  local ports, min_gap = {}, nil
+  for _, path in ipairs(paths) do
+    local p = path.pieces[#path.pieces]
+    if path.to == focus and p and p.x + p.w == center.x then
+      local top = p.yb or p.y
+      ports[#ports + 1] = {from=path.from, top=top, bottom=top+(p.t1 or p.h)}
+    end
+  end
+  table.sort(ports, function(a, b) return a.top < b.top end)
+  for i = 2, #ports do
+    local gap = ports[i].top - ports[i - 1].bottom
+    min_gap = math.min(min_gap or gap, gap)
+  end
+  return {columns=columns, bars=bars, overlaps=overlaps, visible_materials=materials, folded_bars=folded,
+    input_lanes=inputs, use_lanes=uses, incoming_ports=ports, minimum_port_gap=min_gap}
 end
 
 local function first_player()
@@ -427,6 +649,7 @@ local function mining_probe_step(player, state, Sampler)
 end
 
 local function open_case(UI, player, state, case)
+  if Config.draw_profile then log("PF DRAW OPEN " .. game.tick .. " " .. (case.name or case.tab)) end
   hide_other_screen_roots(player, state)
   if not storage.ui[player.index] then UI.open(player) end
   local us = storage.ui[player.index]
@@ -467,6 +690,17 @@ local function open_case(UI, player, state, case)
       UI.refresh(player, false, true)
     end
     assert(SK.balance_state(us).focus == case.inspect, "Balance inspector did not select " .. case.inspect)
+    if case.expanded_inputs then
+      local panel = assert(find(root, function(e) return e.name == "ssk_balance_flow_panel" end))
+      local function action(tag)
+        local tool = assert(find(panel, function(e) return e.tags.ssk_sk == tag end))
+        assert(UI.on_click{element=tool, player_index=player.index, button=defines.mouse_button_type.left})
+      end
+      action("chart_settings")
+      action("inputs_more")
+      if balance.settings_open then action("chart_settings") end
+      assert(balance.input_depth == 2, "Expand inputs did not add an upstream level")
+    end
   end
   player.gui.screen.ssk_main.bring_to_front()
 end
@@ -493,6 +727,20 @@ local function mining_chart_step(UI, player, state)
     return true
   end
   if state.mining_chart_capture then
+    local bounds = state.mining_chart_capture.viewport
+    if bounds and bounds.left then
+      local panel = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_sankey.ssk_chart
+      local us = storage.ui[pi]
+      local v = assert(us.chart_viewport)
+      local left, right = bounds.left * v.zoom, bounds.right * v.zoom
+      local top, bottom = bounds.top * v.zoom, bounds.bottom * v.zoom
+      assert(SK.pan_to(player,panel,us,(left + right - v.w) / 2,(top + bottom - v.h) / 2))
+      assert(left >= v.x - 1 and right <= v.x + v.w + 1
+        and top >= v.y - 1 and bottom <= v.y + v.h + 1, "Mining pair is outside the capture viewport")
+      state.mining_chart_capture.viewport = {x=v.x,y=v.y,w=v.w,h=v.h,zoom=v.zoom}
+      state.next_tick = game.tick + 5
+      return true
+    end
     game.take_screenshot{player=player,path="modded-gui/"..case.screenshot,
       resolution=RESOLUTION,show_gui=true,force_render=true}
     state.mining_charts[index] = state.mining_chart_capture
@@ -555,15 +803,8 @@ local function mining_chart_step(UI, player, state)
     median = (distances[mid] + distances[math.ceil((#distances + 1) / 2)]) / 2
     maximum = distances[#distances]
     local target = layout.nodes[chosen.mining_target]
-    local panel = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_sankey.ssk_chart
-    local v = assert(us.chart_viewport)
-    local left, right = chosen.x * v.zoom, (target.x + View.NODE_W) * v.zoom
-    local top = math.min(chosen.top, target.top) * v.zoom
-    local bottom = math.max(chosen.y + chosen.h, target.y + target.h) * v.zoom
-    assert(SK.pan_to(player,panel,us,(left + right - v.w) / 2,(top + bottom - v.h) / 2))
-    assert(left >= v.x - 1 and right <= v.x + v.w + 1
-      and top >= v.y - 1 and bottom <= v.y + v.h + 1, "Mining pair is outside the capture viewport")
-    viewport = {x=v.x,y=v.y,w=v.w,h=v.h,zoom=v.zoom}
+    viewport = {left=chosen.x, right=target.x + View.NODE_W,
+      top=math.min(chosen.top, target.top), bottom=math.max(chosen.y + chosen.h, target.y + target.h)}
   end
   state.mining_chart_capture = {view=case.view,screenshot=case.screenshot,bars=bars,
     median_distance=median,max_distance=maximum,selected=chosen and chosen.key,viewport=viewport}
@@ -597,19 +838,27 @@ local function overview_toolbar_step(UI, player, state)
       resolution=RESOLUTION,show_gui=true,force_render=true}
     result.captured=true
   else
-    open_case(UI, player, state, {tab="sankey", renderer="sprites"})
+    if not state.toolbar_action then
+      open_case(UI, player, state, {tab="sankey", renderer="sprites"})
+      state.toolbar_action = 1
+      return true
+    end
     local root=player.gui.screen.ssk_main
     local panel=root.ssk_inner.ssk_tabs.content_sankey.ssk_chart
-    local height=SK.scroll_pane(panel).style.minimal_height
+    state.toolbar_height = state.toolbar_height or SK.scroll_pane(panel).style.minimal_height
+    local height = state.toolbar_height
     local function click(action,key)
       local control=assert(find(panel,function(e)
         return e.tags.ssk_sk==action and (not key or e.tags.key==key)
       end),"Missing Full Sankey action "..action)
       assert(UI.on_click{element=control,player_index=player.index})
     end
-    click("overview_jump",state.focus)
-    click("selection_actions")
-    click("hide")
+    local action = ({"overview_jump", "selection_actions", "hide"})[state.toolbar_action]
+    if action then
+      click(action, action == "overview_jump" and state.focus or nil)
+      state.toolbar_action = state.toolbar_action + 1
+      return true
+    end
     Check.assert_show_hidden_position(panel)
     assert(SK.scroll_pane(panel).style.minimal_height==height,"Show hidden changed the chart height")
     local paths=overview_paths(panel)
@@ -666,9 +915,12 @@ local function viewport_step(UI, player, state)
       UI.on_chart_wheel({player_index=player.index,element=pane},48,48)
       assert(v.x==x+48 and v.y==y+48)
     elseif name == "zoom" then
-      local x, y, zoom = (v.x + v.w/2)/v.zoom, (v.y + v.h/2)/v.zoom, v.zoom
-      for _=1,3 do click("zoom_in") end
-      v = us.chart_viewport
+      if not state.before_zoom then
+        state.before_zoom = {(v.x + v.w/2)/v.zoom, (v.y + v.h/2)/v.zoom, v.zoom}
+        for _=1,3 do click("zoom_in") end
+        return true
+      end
+      local x, y, zoom = table.unpack(state.before_zoom)
       assert(v.zoom>zoom)
       assert(math.abs((v.x+v.w/2)/v.zoom-x)<2 and math.abs((v.y+v.h/2)/v.zoom-y)<2,
         "Zoom should preserve the panned center")
@@ -687,8 +939,7 @@ local function viewport_step(UI, player, state)
       assert(not visual.icon.visible and visual.icon.parent.ignored_by_interaction,
         "Clipped icon chrome must be hidden and click-through")
     elseif name == "fit" then
-      click("zoom_fit")
-      v=us.chart_viewport
+      if not state.fit_requested then click("zoom_fit"); state.fit_requested=true; return true end
       assert(v.x==0 and v.y==0 and v.max_x==0 and v.max_y==0,"Fit should display the entire chart")
     end
     state.viewport_positioned, state.next_tick = true, game.tick + 20
@@ -788,28 +1039,86 @@ function T.tick(UI, Sampler)
       focus_rates=state.focus_rates_at_warmup, rate_source="actual Sampler.rates; no fixture override" })
     return
   end
-  if game.tick < state.next_tick then return end
   local case = cases[state.step]
-  if state.inspector_case then
+  if state.phase == "refresh-draw" then
+    if SK.draw_pending(player.index) then
+      refresh_pending(player, state, case)
+      return
+    end
+    state.refresh_completed_tick = game.tick
+    state.phase, state.next_tick = "refresh-capture", game.tick + 2
+    return
+  end
+  -- Let the real on_tick scheduler advance. Never drive it from the fixture.
+  if SK.draw_pending(player.index) then
+    state.draw_started = state.draw_started or game.tick
+    local elapsed = game.tick - state.draw_started
+    assert(elapsed < 1800, "Full Sankey did not finish drawing")
+    if case and case.tab == "sankey" and Config.draw_profile then
+      if elapsed == 4 then
+        local shot = case.name .. "-drawing.png"
+        game.take_screenshot{player=player,path="modded-gui/" .. shot,
+          resolution=RESOLUTION,show_gui=true,force_render=true}
+        state.drawing_screenshot = shot
+      elseif elapsed == 8 and Config.draw_checkpoint and not state.draw_checkpoint then
+        -- Keep the native autosave dialog out of the progress screenshot.
+        state.draw_checkpoint = "_autosave-production-flow-drawing.zip"
+        game.auto_save("production-flow-drawing")
+      end
+    end
+    return
+  elseif state.draw_started then
+    state.draw_ticks = game.tick - state.draw_started
+    state.draw_started = nil
+    state.next_tick = math.max(state.next_tick, game.tick + 2)
+  end
+  if game.tick < state.next_tick then return end
+  if state.phase == "refresh-open" then
+    refresh_open(UI, player, state, case)
+    return
+  elseif state.phase == "refresh-capture" then
+    refresh_capture(player, state, case)
+    return
+  elseif state.inspector_case then
     local result = state.inspector_case
     local overflow = result.inspector_overflow
-    local parent = assert(find(player.gui.screen.ssk_main, function(e) return e.name == "ssk_balance_flow_panel" end))
+    local split = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_balance.ssk_balance_split
+    local left = assert(split.ssk_balance_table)
+    local balance_root = assert(left.ssk_bal_root)
+    local parent = assert(split.ssk_balance_focus.ssk_balance_inspector_tabs.ssk_balance_flow_panel)
+    local pane = SK.scroll_pane(parent)
     local chart = SK.balance_state(storage.ui[player.index])
+    local function assert_full_chart()
+      assert(pane.valid and pane.visible and SK.scroll_pane(parent) == pane,
+        "Opening the left list replaced or hid the chart")
+      assert(pane.style.minimal_height == overflow.chart_height
+        and parent.style.minimal_width == overflow.chart_width
+        and pane.ssk_canvas.style.minimal_width == overflow.canvas_width
+        and pane.ssk_canvas.style.minimal_height == overflow.canvas_height,
+        "Opening the left list resized the chart")
+    end
     local function click(element)
       assert(UI.on_click{element=assert(element),player_index=player.index,button=defines.mouse_button_type.left})
     end
     local function close()
-      local panel = assert(parent.ssk_inspector_overflow or parent.ssk_inspector_recipe)
+      local panel = assert(left.ssk_inspector_recipe or left.ssk_inspector_overflow)
       click(find(panel, function(e) return e.tags.ssk_sk == "inspector_close" end))
-      assert(not parent.ssk_inspector_overflow and not parent.ssk_inspector_recipe)
+      assert(left.ssk_bal_root == balance_root and balance_root.visible
+        and not left.ssk_inspector_overflow and not left.ssk_inspector_recipe,
+        "Closing the left list did not restore Balance materials")
       assert(chart.focus == case.inspect, "Closing Inspector overflow changed focus")
+      assert_full_chart()
     end
     local function open(key)
       click(find(parent, function(e) return e.tags.ssk_sk == "inspector_folded" and e.tags.key == key end))
-      local panel = assert(parent.ssk_inspector_overflow, "Other connections did not open")
-      assert(panel.tags.key == key and chart.focus == case.inspect)
+      local panel = assert(left.ssk_inspector_overflow, "Other connections did not open on the left")
+      assert(panel.visible and not left.ssk_bal_root.visible and panel.tags.key == key and chart.focus == case.inspect)
+      assert(not parent.ssk_inspector_overflow and not parent.ssk_inspector_recipe)
+      assert_full_chart()
       local list = assert(panel.ssk_inspector_members)
-      assert(list.vertical_scroll_policy == "auto-and-reserve-space" and #list.children >= 2)
+      local rows = #assert(list.ssk_inspector_rows).children
+      assert(list.vertical_scroll_policy ~= "never" and rows >= 2, "Other connections list has no hidden rows")
+      overflow.member_rows[key] = rows
       return list
     end
     local function shot(name)
@@ -821,6 +1130,8 @@ function T.tick(UI, Sampler)
       return
     elseif state.phase == "inspector-overflow-capture" then
       overflow.screenshot = case.name .. "-overflow.png"
+      assert_full_chart()
+      overflow.full_chart_with_list = true
       shot(overflow.screenshot)
       state.phase, state.next_tick = "inspector-overflow-recipe", game.tick + 15
       return
@@ -833,8 +1144,11 @@ function T.tick(UI, Sampler)
         if recipe then
           overflow.recipe_key = recipe.tags.key
           click(recipe)
-          local detail = assert(parent.ssk_inspector_recipe, "Hidden recipe details did not open")
-          assert(detail.tags.key == overflow.recipe_key and chart.focus == case.inspect)
+          local detail = assert(left.ssk_inspector_recipe, "Hidden recipe details did not open on the left")
+          assert(detail.visible and not list.parent.visible and not left.ssk_bal_root.visible
+            and detail.tags.key == overflow.recipe_key and chart.focus == case.inspect)
+          assert_full_chart()
+          state.inspector_recipe_list = list
           state.phase, state.next_tick = "inspector-overflow-recipe-capture", game.tick + 15
           return
         end
@@ -847,7 +1161,18 @@ function T.tick(UI, Sampler)
       state.phase, state.next_tick = "inspector-overflow-navigate", game.tick + 15
       return
     end
-    if parent.ssk_inspector_recipe then close() end
+    if left.ssk_inspector_recipe then
+      local list = state.inspector_recipe_list
+      click(find(left.ssk_inspector_recipe, function(e) return e.tags.ssk_sk == "inspector_back" end))
+      assert(list.valid and left.ssk_inspector_overflow.visible
+        and left.ssk_inspector_overflow.ssk_inspector_members == list
+        and not left.ssk_inspector_recipe and chart.focus == case.inspect,
+        "Recipe Back did not restore the original connections list")
+      assert_full_chart()
+      overflow.recipe_back_preserved_list = true
+      state.inspector_recipe_list = nil
+      close()
+    end
     for _, kind in ipairs({"material", "mining"}) do
       for _, key in ipairs(overflow.buckets) do
         local list = open(key)
@@ -861,7 +1186,8 @@ function T.tick(UI, Sampler)
           list.scroll_to_element(target,"in-view")
           click(target)
           assert(chart.focus == target_key and chart.focus_hist[#chart.focus_hist] == case.inspect)
-          assert(not parent.ssk_inspector_overflow)
+          assert(left.ssk_bal_root.visible and not left.ssk_inspector_overflow and not left.ssk_inspector_recipe,
+            "Selecting a hidden material did not restore Balance materials")
           if kind == "mining" then
             assert(find(parent, function(e) return e.tags.mining_node == "mining/" .. target_key end),
               "Hidden mining entry did not restore its mining bar")
@@ -882,24 +1208,35 @@ function T.tick(UI, Sampler)
   elseif state.phase == 'camera-witness-prepare' then
     local camera = state.witness_camera
     local position = camera.position
-    -- Full Sankey may be wider than the scroll viewport. Its camera center can
-    -- be offscreen; use the freshly opened viewport's upper-left canvas area.
-    local center={x=position.x-camera.style.minimal_width/64+100/32,
-      y=position.y-camera.style.minimal_height/64+60/32}
-    state.witness = rendering.draw_rectangle{surface=camera.surface_index,players={player.index},
-      filled=true,color={r=1,g=0,b=1,a=1},
-      left_top={center.x-.5,center.y-.5},right_bottom={center.x+.5,center.y+.5}}
+    -- Folding the sidebar can center a material far from the canvas origin.
+    -- Repeat the camera-only proof across a scrollable canvas after capturing
+    -- the unmodified chart. Native scroll offsets are not exposed to scripts.
+    local w, h = camera.style.minimal_width, camera.style.minimal_height
+    state.witnesses = {}
+    for x=100,w,512 do
+      for y=60,h,384 do
+        local cx, cy = position.x-w/64+x/32, position.y-h/64+y/32
+        state.witnesses[#state.witnesses+1] = rendering.draw_rectangle{
+          surface=camera.surface_index,players={player.index},filled=true,color={r=1,g=0,b=1,a=1},
+          left_top={cx-.5,cy-.5},right_bottom={cx+.5,cy+.5}}
+      end
+    end
     state.phase,state.next_tick='camera-witness-capture',game.tick+15
     return
   elseif state.phase == 'camera-witness-capture' then
-    game.take_screenshot{player=player,path='modded-gui/'..case.name..'-camera-witness.png',
+    local filename = state.witness_filename or case.name .. '-camera-witness.png'
+    game.take_screenshot{player=player,path='modded-gui/' .. filename,
       resolution=RESOLUTION,show_gui=true,force_render=true}
     state.phase,state.next_tick='camera-witness-cleanup',game.tick+15
     return
   elseif state.phase == 'camera-witness-cleanup' then
-    if state.witness.valid then state.witness.destroy() end
-    state.witness,state.witness_camera=nil,nil
-    state.step,state.phase,state.next_tick=state.step+1,'open',game.tick+15
+    for _, witness in ipairs(state.witnesses) do if witness.valid then witness.destroy() end end
+    state.witnesses, state.witness_camera, state.witness_filename = nil, nil, nil
+    if state.refresh_case then
+      state.phase, state.next_tick = "refresh-open", game.tick + 15
+    else
+      state.step, state.phase, state.next_tick = state.step + 1, "open", game.tick + 15
+    end
     return
   end
   if not case then
@@ -912,17 +1249,32 @@ function T.tick(UI, Sampler)
     if Config.mining_cards and mining_probe_step(player,state,Sampler) then return end
     if Config.overview_toolbar and overview_toolbar_step(UI,player,state) then return end
     if not state.rate_card and not Config.inspect then
-      open_case(UI, player, state, {tab="sankey", renderer="sprites"})
-      local root = player.gui.screen.ssk_main
-      local function material_bar(element, key)
-        local tags = element.tags
-        return tags.ssk_sk == "overview_jump" and (not key or tags.key == key) and valid_material(tags.key)
+      if not state.card_opened then
+        open_case(UI, player, state, {tab="sankey", renderer="sprites"})
+        state.card_opened = true
+        return
       end
-      local target = find(root, function(e) return material_bar(e, state.focus) end)
-        or assert(find(root, material_bar), "The factory must have a material bar to pin")
-      local key = target.tags.key
-      assert(UI.on_click{element=target, player_index=player.index})
-      local panel = assert(find(root, function(e) return e.name == "ssk_selected_material" end))
+      local root = player.gui.screen.ssk_main
+      -- Buffered refresh retires the previous, hidden sidebar over several
+      -- ticks. Exercise only the controls published in the active sidebar.
+      local side = root.ssk_inner.ssk_tabs.content_sankey.ssk_chart.ssk_body.ssk_sidebar
+      assert(visible(side), "The published Full Sankey sidebar must be visible")
+      if not state.card_target then
+        local function material_bar(element, key)
+          local tags = element.tags
+          return tags.ssk_sk == "overview_jump" and (not key or tags.key == key) and valid_material(tags.key)
+        end
+        local target = find(side, function(e) return material_bar(e, state.focus) end)
+          or assert(find(side, material_bar), "The factory must have a material bar to pin")
+        assert(visible(target), "The material bar must belong to the visible overview")
+        state.card_target = target.tags.key
+        assert(UI.on_click{element=target, player_index=player.index})
+        return
+      end
+      local key = state.card_target
+      local panel = assert(side.ssk_selected_material)
+      assert(visible(panel) and panel.tags.key == key and panel.ssk_selected_scroll,
+        "The published sidebar did not pin the selected material")
       local card = panel.ssk_selected_scroll.ssk_rate_card_body
       assert(panel.tags.key == key and card.ssk_card_rates_plot and card.ssk_card_net_plot,
         "The pinned material must have both plots from recorded factory history")
@@ -955,6 +1307,7 @@ function T.tick(UI, Sampler)
     result.forced_unpause=true
     result.controller_at_start=state.controller_at_start
     result.warmed_save=state.warmed_save
+    result.draw_checkpoint=state.draw_checkpoint
     result.viewport=state.viewport
     result.rate_card=state.rate_card
     result.mining_cards=state.mining_cards
@@ -970,6 +1323,7 @@ function T.tick(UI, Sampler)
     return
   end
   if state.phase == "open" then
+    state.draw_ticks, state.drawing_screenshot = nil, nil
     open_case(UI, player, state, case)
     state.phase, state.next_tick = "capture", game.tick + 20
     return
@@ -1007,6 +1361,11 @@ function T.tick(UI, Sampler)
     or result.mining_expected and not result.selected_mining_node then
     state.failures[#state.failures + 1] = { name=case.name, error="Expected a visible mining source bar" }
   end
+  result.draw_ticks, result.drawing_screenshot = state.draw_ticks, state.drawing_screenshot
+  if Config.draw_profile and case.tab == "sankey" and result.bars >= 40 then
+    assert(result.draw_ticks and result.draw_ticks > 1, "Large Full Sankey was drawn synchronously")
+    assert(not chart.ssk_chart_drawing and chart.ssk_body.visible, "Completed chart is still hidden")
+  end
   result.inspect_profile=tostring(profiler)
   result.open_profile=state.open_profile
   local function check_geometry(sample)
@@ -1029,7 +1388,7 @@ function T.tick(UI, Sampler)
   if camera then
     result.camera={surface_index=camera.surface_index,position=camera.position,zoom=camera.zoom,
       width=camera.style.minimal_width,height=camera.style.minimal_height,
-      witness_layout_position={x=100,y=60}}
+      witness_layout_position={x=100,y=60},witness_spacing={x=512,y=384}}
     local objects=storage.canvas and storage.canvas[player.index] and storage.canvas[player.index].objs or {}
     local valid=0
     for _,object in ipairs(objects) do if object.valid then valid=valid+1 end end
@@ -1057,9 +1416,22 @@ function T.tick(UI, Sampler)
   log("MODDED GUI CASE " .. helpers.table_to_json({ name=case.name, passed=ok, icons=result.icons,
     obstructions=#result.obstructions, coverage=result.coverage }))
   if case.inspect and case.tab == "balance" then
+    local parent = assert(find(tab, function(e) return e.name == "ssk_balance_flow_panel" end))
+    local pane = SK.scroll_pane(parent)
+    local render = storage.sk_render[player.index .. ":focus"]
+    result.inspector_geometry = inspector_geometry(canvas, case.inspect, render.paths)
+    local chart_height = pane.style.minimal_height
+    assert(chart_height == parent.style.minimal_height - parent.ssk_bar.style.minimal_height,
+      "Inspector chart does not fill the space beneath the toolbar")
+    assert(#result.inspector_geometry.overlaps == 0, "Inspector bars overlap")
+    assert((result.inspector_geometry.minimum_port_gap or 0) >= 0, "Incoming Inspector ports overlap")
+    result.expanded_inputs = case.expanded_inputs or nil
     local buckets = {}
     inspector_folds(canvas, buckets, {})
-    result.inspector_overflow = {buckets=buckets}
+    assert(not case.expanded_inputs or #buckets > 0, "Expanded Inspector fixture must fold a connection bucket")
+    result.inspector_overflow = {buckets=buckets, member_rows={}, chart_height=chart_height,
+      chart_width=parent.style.minimal_width, canvas_width=canvas.style.minimal_width,
+      canvas_height=canvas.style.minimal_height}
     if #buckets > 0 then
       state.inspector_case = result
       state.phase, state.next_tick = "inspector-overflow-open", game.tick + 15
@@ -1068,9 +1440,14 @@ function T.tick(UI, Sampler)
   end
   write(player, case.name, result)
   state.cases[#state.cases + 1] = result
+  if Config.draw_profile and case.tab == "sankey" and not case.folded and result.bars >= 40 then
+    state.refresh_case = result
+  end
   if camera then
     state.witness_camera=camera
     state.phase,state.next_tick='camera-witness-prepare',game.tick+15
+  elseif state.refresh_case then
+    state.phase, state.next_tick = "refresh-open", game.tick + 15
   else
     state.step, state.phase, state.next_tick = state.step + 1, "open", game.tick + 30
   end

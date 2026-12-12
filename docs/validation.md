@@ -5,6 +5,32 @@ Current release history is maintained in the
 [root changelog](../CHANGELOG.md). This document preserves historical engineering
 detail and measurements; its version-specific results are not current benchmarks.
 
+## 0.4.19 Full Sankey refresh
+
+The native checks used Factorio 2.1.25 with the K2SE November factory,
+68 companion mods, English, a 1920 × 1080 window and 100% UI scale on an
+Intel Core i7-13700H. With iron plate selected, the chart and sidebar matched
+the previous frame pixel for pixel eight ticks after Refresh. Both the sprite
+and polygon renderers displayed updated rates after the swap. The tests used
+the GUI event handlers. A separate manual playtest used the December factory.
+
+Across one pass of the chart cases, the 95th percentile of deferred script
+calls fell from 6.73 to 5.92 ms. The updated renderer spread more total work
+over 1,834 steps, seven of which exceeded 16.67 ms. The two manual refreshes
+still took 292 and 303 ms to start, up from 252 and 175 ms. Graph construction,
+filtering and tiering are synchronous. The final swaps took 1.3 and 1.6 ms.
+These are script timings on a working factory with other activity on the
+machine. They cannot establish a simulation UPS improvement.
+
+A replacement sidebar can reset the selected material's scroll position or
+close an expanded list of mining patches. Turning off automatic chart updates
+keeps the list in place while browsing. The chart temporarily keeps both sets
+of widgets in memory. The tests verified a native mid-draw save archive and
+resumption after a simulated Lua reload. Native mid-draw reload and a live
+multiplayer session were not exercised.
+
+## Earlier validation notes
+
 The former manually maintained root changelog also recorded these details:
 
 - 0.1.4 refactored the shared material picker, Balance calculations and production

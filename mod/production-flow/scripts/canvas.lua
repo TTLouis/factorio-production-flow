@@ -85,31 +85,36 @@ local function state(pi)
   return st
 end
 
-function C.clear(pi)
-  local st = state(pi)
+function C.clear(pi, limit, layer)
+  local st = layer or state(pi)
+  if limit then
+    for i = #st.objs, math.max(1, #st.objs - limit + 1), -1 do
+      local o = st.objs[i]
+      if o.valid then o.destroy() end
+      st.objs[i] = nil
+    end
+    return #st.objs == 0
+  end
   for _, o in pairs(st.objs) do if o.valid then o.destroy() end end
   st.objs = {}
+  return true
 end
 
 -- premultiplied colour (LuaRendering blends premultiplied); alpha defaults per palette entry
 function C.col(i, a) return palette.tint(i, a) end
 
--- begin a drawing for player pi; returns a painter with px-space primitives
-function C.begin(player, W, H)
-  local pi = player.index
-  C.clear(pi)
-  local s = surface()
-  local st = state(pi)
-  local ox, oy = pi * REGION, 0
-  prepare_area(player, s, ox - 4, oy - 4, ox + W * PX + 4, oy + H * PX + 4)
+-- A painter only lives for the current call. Its objects remain in storage.
+local function painter(pi, s, W, H, background, layer)
+  local st = layer or state(pi)
+  local ox, oy = pi * REGION, st.oy or 0
   local P = { surface = s, ox = ox, oy = oy, W = W, H = H }
   local players = { pi }
   local function keep(o) st.objs[#st.objs + 1] = o; return o end
   local function wp(x, y) return { ox + x * PX, oy + y * PX } end
-
-  -- background (also defines what the camera shows outside the drawing)
-  keep(rendering.draw_rectangle { surface = s, players = players, filled = true,
-    left_top = wp(-64, -64), right_bottom = wp(W + 64, H + 64), color = Colors.background })
+  if background then
+    keep(rendering.draw_rectangle { surface = s, players = players, filled = true,
+      left_top = wp(-64, -64), right_bottom = wp(W + 64, H + 64), color = Colors.background })
+  end
 
   function P.rect(x, y, w, h, color, existing)
     x, y, w, h = Geometry.box(x, y, w, h)
@@ -174,6 +179,33 @@ function C.begin(player, W, H)
     return keep(rendering.draw_polygon { surface = s, players = players, vertices = vertices, color = color })
   end
   return P
+end
+
+-- Begin a drawing, including the background outside the visible plot area.
+-- Two non-overlapping half planes let the camera keep showing the previous
+-- chart until every object of its successor is ready.
+function C.back_layer(pi)
+  return {objs={}, alternate=(state(pi).oy or 0) == 0}
+end
+
+function C.exchange(pi, layer)
+  local old = state(pi)
+  storage.canvas[pi] = layer
+  return old
+end
+
+function C.begin(player, W, H, layer)
+  local pi = player.index
+  C.clear(pi, nil, layer)
+  local st = layer or state(pi)
+  local s, ox, oy = surface(), pi * REGION, st.alternate and -math.ceil(H * PX) - 8 or 0
+  st.oy = oy
+  prepare_area(player, s, ox - 4, oy - 4, ox + W * PX + 4, oy + H * PX + 4)
+  return painter(pi, s, W, H, true, st)
+end
+
+function C.resume(player, W, H, layer)
+  return painter(player.index, game.get_surface(C.SURFACE), W, H, false, layer)
 end
 
 -- camera element sized to the drawing, top-left at layout (0, 0)

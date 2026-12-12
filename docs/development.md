@@ -464,6 +464,32 @@ refresh with either setting. Connected players are assigned stable refresh
 phases within each 300-tick interval. For open, under-budget charts, matching
 chart data skips layout and GUI reconstruction during automatic refresh.
 
+For a running game, Full Sankey schedules work when a chart has at least
+40 nodes, 60 links or 60 routed segments. The first draw shows a progress
+bar. When refreshing a completed chart in the same window, force, surface
+and period, the existing plot and sidebar remain readable and interactive
+until the replacement is ready. Both swap together inside the same scroll
+pane. Polygon cameras alternate between separate regions of the hidden canvas.
+Canceled refreshes discard only the unfinished layers. Small charts and
+requests made while paused draw immediately.
+
+One player advances per tick in round-robin order. The scheduler counts
+operations, so measured time never affects multiplayer state. It batches
+layout passes, drawing, overview, selected rate-card plots and recipe rows,
+and disposal of retired widgets and camera objects. Automatic refresh cannot
+interrupt an active job. Model construction, graph filtering and tiering still
+run on the request tick. Camera surface preparation, individual plots, mining
+lookups and closing a chart can also exceed one tick's time budget.
+
+For native measurements, add `--draw-profile` to the standard
+`tests/modded_gui.py` run. Look for `PF DRAW` in the native log. The fill
+duration includes the initial graph build. Later geometry, paint, inspector
+and retirement samples are logged separately. Script timings cover only the
+measured calls. The fixture also clicks Refresh and checks the active chart
+during and after replacement. Use `--draw-checkpoint` to save a copy during
+the first large draw. Use `--expect-blocking-refresh` only to capture a
+comparison from the previous build that hid the chart during refresh.
+
 ## Chest stock and UPS stress tests
 
 `python tests/stock_stress.py --open --save PATH_TO_COPIED_SPACE_AGE_SAVE`

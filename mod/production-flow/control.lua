@@ -110,6 +110,10 @@ script.on_event(defines.events.on_player_removed, function(e)
   ForceScope.each(Cells.on_player_removed, e.player_index)
 end)
 
+script.on_event(defines.events.on_player_left_game, function(e)
+  UI.on_player_left(e.player_index)
+end)
+
 script.on_event(defines.events.on_player_created, function(e)
   local player = game.get_player(e.player_index)
   track(player.force)
@@ -119,7 +123,7 @@ end)
 script.on_event(defines.events.on_player_joined_game, function(e)
   local player = game.get_player(e.player_index)
   track(player.force)
-  if UI.is_open(player) then UI.open(player) end
+  UI.on_player_joined(player)
 end)
 
 script.on_event(defines.events.on_force_created, function(e)
@@ -132,7 +136,8 @@ script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
     local player = game.get_player(e.player_index)
     if player then UI.on_sankey_viewport_setting_changed(player) end
   end
-  if e.setting == "ssk-detailed-sankey-ribbons" and e.player_index then
+  if (e.setting == "ssk-detailed-sankey-ribbons" or e.setting == "ssk-min-ribbon-px"
+    or e.setting == "ssk-fluid-scale") and e.player_index then
     local player = game.get_player(e.player_index)
     if player then UI.on_sankey_ribbon_setting_changed(player) end
   end
@@ -261,6 +266,7 @@ script.on_event(defines.events.on_tick, function(e)
   ForceScope.each(tick_team, e.tick)
   if se_rockets_active then SERockets.on_tick(e.tick) end
   if se_cannons_active then SECannons.on_tick(e.tick) end
+  UI.step_chart_draws(e.tick)
 end)
 
 script.on_nth_tick(STATS_EVERY, function(e) ForceScope.each(Sampler.on_stats, e.tick) end)

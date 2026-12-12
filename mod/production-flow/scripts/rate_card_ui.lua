@@ -19,6 +19,7 @@ local PINNED = R.NAME .. "_pinned:"
 local MIN_HISTORY_SECONDS = 600
 local PATCH_LIMIT = 8
 local PATCH_OVERFLOW = "ssk_rate_card_patch_overflow"
+local RECIPE_DRAW_BATCH = 6
 
 local function pinned_name(tags)
   local tab = tags.tab and tags.tab .. ":" or ""
@@ -320,11 +321,19 @@ local function jump_to_patch(player, button, close_all)
   end
 end
 
-local function recipe_table(body, rows, mines, width, consuming, recipe_icons, observed, surface)
-  if #rows + #mines == 0 then return end
-  body.add{type="label", style="caption_label", caption=Loc(consuming and "sankey-used-by" or "sankey-made-by")}
-  local grid = body.add{type="table", name=consuming and "ssk_rate_card_used_by" or "ssk_rate_card_made_by", column_count=3}
-  grid.style.horizontal_spacing, grid.style.vertical_spacing = 4, 4
+local function recipe_table(body, rows, mines, width, consuming, recipe_icons, observed, surface, work)
+  if #rows + #mines == 0 then return true end
+  local name = consuming and "ssk_rate_card_used_by" or "ssk_rate_card_made_by"
+  local grid = work and work.index and body[name]
+  local first = work and work.index or 1
+  local limit = consuming and #rows or math.min(#rows, RecipeDetails.MATERIAL_PREVIEW_LIMIT)
+  local total = limit + #mines
+  local last = work and math.min(total, first + RECIPE_DRAW_BATCH - 1) or total
+  if not grid then
+    body.add{type="label", style="caption_label", caption=Loc(consuming and "sankey-used-by" or "sankey-made-by")}
+    grid = body.add{type="table", name=name, column_count=3}
+    grid.style.horizontal_spacing, grid.style.vertical_spacing = 4, 4
+  end
   local machine_w, recipe_w = math.floor(width * 0.17), math.floor(width * 0.56)
   local item_w = width - machine_w - recipe_w - 8
   local function column(caption, column_width, style, tooltip)
@@ -354,11 +363,12 @@ local function recipe_table(body, rows, mines, width, consuming, recipe_icons, o
     end
     return true
   end
-  column(Loc("rate-card-machine"), machine_w, "grey_label")
-  column(Loc(consuming and "rate-card-recipe-to" or "rate-card-recipe-from"), item_w, "grey_label")
-  column(Loc("machine-status-recipe"), recipe_w, "grey_label")
-  local limit = consuming and #rows or math.min(#rows, RecipeDetails.MATERIAL_PREVIEW_LIMIT)
-  for i = 1, limit do
+  if first == 1 then
+    column(Loc("rate-card-machine"), machine_w, "grey_label")
+    column(Loc(consuming and "rate-card-recipe-to" or "rate-card-recipe-from"), item_w, "grey_label")
+    column(Loc("machine-status-recipe"), recipe_w, "grey_label")
+  end
+  for i = first, math.min(last, limit) do
     local row = rows[i]
     local items, recipe = RecipeDetails.material_columns(row, consuming, BalanceUI.format_rate)
     local observation = observed and observed[row.name]
@@ -369,7 +379,8 @@ local function recipe_table(body, rows, mines, width, consuming, recipe_icons, o
     column(items, item_w, nil, recipe)
     column(recipe, recipe_w, nil, recipe)
   end
-  for _, mine in ipairs(mines) do
+  for i = math.max(1, first - limit), last - limit do
+    local mine = mines[i]
     local drill_counts, items, resource = mining_columns(mine, consuming)
     if not machines(surface and mine.drills, nil, mine.resource.name) then
       column(drill_counts, machine_w, nil, Loc("rate-card-mining-drill-count"))
@@ -378,14 +389,17 @@ local function recipe_table(body, rows, mines, width, consuming, recipe_icons, o
     column(items, item_w, nil, item_tip or nil)
     column(resource, recipe_w, nil, Loc("rate-card-mining-resource", mine.resource.caption))
   end
+  if last < total then
+    work.index = last + 1
+    return false
+  end
   if #rows > limit then
     body.add{type="label", style="grey_label", caption=Loc("recipe-details-more", string.format("%d", #rows - limit))}
   end
+  return true
 end
 
-function R.render_body(body, sidx, key, period, width, options)
-  local cell, capacity = options.cell, options.capacity
-  local force = not cell and (options.player and ForceScope.view(options.player) or ForceScope.force())
+local function begin_body(body, sidx, key, period, width, options, force, work)
   local overflow = body.parent and body.parent.parent and body.parent.parent[PATCH_OVERFLOW]
   if overflow then
     local scope = overflow.tags
@@ -395,6 +409,7 @@ function R.render_body(body, sidx, key, period, width, options)
   end
   body.clear()
   body.style.width = width
+  local cell, capacity = options.cell, options.capacity
   local made, used, rates, row
   if cell then
     made, used, rates = cell_totals(cell, key, period, capacity)
@@ -416,21 +431,56 @@ function R.render_body(body, sidx, key, period, width, options)
     capacity and Loc("cells-mode-capacity") or period_caption)}
   context.style.single_line, context.style.maximal_width = false, width
   BalanceUI.card_totals(body, made, used, row)
-  local history = History.card_rates(sidx, history_seconds, key, cell)
+  work.made, work.used, work.rates, work.has_row = made, used, rates, row ~= nil
+  work.units, work.rate_seconds, work.history_seconds, work.period_caption = units, rate_seconds, history_seconds, period_caption
+  return true
+end
+
+local function begin_history(body, sidx, key, options, work)
+  local history = History.card_rates(sidx, work.history_seconds, key, options.cell)
   body.add{type = "line"}
   body.add{type = "label", name = "ssk_rate_card_history", style = "caption_label",
-    caption = Loc("rate-card-history", Sampler.duration(history_seconds))}
+    caption = Loc("rate-card-history", Sampler.duration(work.history_seconds))}
   if history.seconds > 0 then
-    HistoryUI.draw_card_rates(body, history, width, units, options.plot_height)
+    work.history = history
   else
     local caption = body.add{type = "label", style = "grey_label", caption = Loc("rate-card-no-samples")}
     caption.style.single_line = false
   end
+end
+
+local function snapshot_recipe_rows(rows, observed, snapshot)
+  for _, row in ipairs(rows) do
+    local observation = observed[row.name]
+    if observation and not snapshot[row.name] then
+      local names = {}
+      for name in pairs(observation.entities or {}) do names[name] = true end
+      snapshot[row.name] = {entities=names}
+    end
+  end
+end
+
+local function snapshot_patches(mined)
+  -- Mining rows inherit their sampler snapshot through an unregistered
+  -- metatable. Copy the fields this card uses before retaining them in storage.
+  for _, mine in ipairs(mined) do
+    for i, patch in ipairs(mine.patches or {}) do
+      mine.patches[i] = {resource=patch.resource, id=patch.id, x=patch.x, y=patch.y,
+        assigned=patch.assigned, working=patch.working, drills=patch.drills,
+        rate=patch.rate, remaining=patch.remaining, depletion=patch.depletion, yield=patch.yield,
+        fluid=patch.fluid, fluid_rate=patch.fluid_rate}
+    end
+  end
+end
+
+local function begin_recipes(body, sidx, key, width, options, force, work, sliced)
+  local cell, rates = options.cell, work.rates
+  work.rates = nil
   local recipe_caption
-  if not capacity and rate_seconds < history_seconds and (made == 0 or used == 0) then
-    rates = cell and Flow.measured_rates(cell, history_seconds)
-      or RecipeDetails.from_model(Sampler.rates(sidx, history_seconds).recipes)
-    recipe_caption = Loc("rate-card-recent-recipes", Sampler.duration(history_seconds))
+  if not options.capacity and work.rate_seconds < work.history_seconds and (work.made == 0 or work.used == 0) then
+    rates = cell and Flow.measured_rates(cell, work.history_seconds)
+      or RecipeDetails.from_model(Sampler.rates(sidx, work.history_seconds).recipes)
+    recipe_caption = Loc("rate-card-recent-recipes", Sampler.duration(work.history_seconds))
   end
   local recipe_context = {rates = rates}
   local mined, mining_uses = {}, {}
@@ -446,15 +496,20 @@ function R.render_body(body, sidx, key, period, width, options)
         body.add{type="label", caption=recipe_caption, style="grey_label"}
       end
       local observed = options.player and not cell and Sampler.machine_status(sidx, ForceScope.view_index(options.player))
-      local preview_surface = options.player and sidx
-      recipe_table(body, made_by, mined, width, false, options.recipe_icons, observed, preview_surface)
-      recipe_table(body, used_by, mining_uses, width, true, options.recipe_icons, observed, preview_surface)
-      if force and row then
-        patch_section(body, mined, row.prod, period_caption, units,
-          {surface=sidx, force=force.index, key=key, period=period, width=width})
+      if sliced then
+        if observed then
+          local snapshot = {}
+          snapshot_recipe_rows(made_by, observed, snapshot)
+          snapshot_recipe_rows(used_by, observed, snapshot)
+          observed = snapshot
+        end
+        snapshot_patches(mined)
       end
+      work.made_by, work.used_by, work.mined, work.mining_uses = made_by, used_by, mined, mining_uses
+      work.observed = observed
+      return true
     end
-    return
+    return false
   end
   local recipes = RecipeDetails.material(recipe_context, key, BalanceUI.format_rate, nil, options.recipe_icons)
   if recipes then
@@ -464,6 +519,63 @@ function R.render_body(body, sidx, key, period, width, options)
     label.style.single_line = false
     label.style.width = width
   end
+  return false
+end
+
+function R.render_body(body, sidx, key, period, width, options)
+  local force = not options.cell and (options.player and ForceScope.view(options.player) or ForceScope.force())
+  local sliced = options.work ~= nil
+  local work = options.work or {}
+  if work.phase == "done" then return end
+  if not work.phase then
+    if not begin_body(body, sidx, key, period, width, options, force, work) then return false end
+    work.phase = "history"
+    if sliced then return "pending" end
+  end
+  if work.phase == "history" then
+    begin_history(body, sidx, key, options, work)
+    work.phase = work.history and "plots" or "recipes"
+    if sliced then return "pending" end
+  end
+  if work.phase == "plots" then
+    if sliced then work.plot = work.plot or {} end
+    if not HistoryUI.draw_card_rates(body, work.history, width, work.units, options.plot_height, work.plot) then
+      return "pending"
+    end
+    work.history, work.plot = nil, nil
+    work.phase = "recipes"
+    if sliced then return "pending" end
+  end
+  if work.phase == "recipes" then
+    if not begin_recipes(body, sidx, key, width, options, force, work, sliced) then
+      work.phase = "done"
+      return
+    end
+    work.phase = "made_by"
+    if sliced then return "pending" end
+  end
+  local preview_surface = options.player and sidx
+  if work.phase == "made_by" then
+    if sliced then work.recipe_table = work.recipe_table or {} end
+    if not recipe_table(body, work.made_by, work.mined, width, false,
+      options.recipe_icons, work.observed, preview_surface, work.recipe_table) then return "pending" end
+    work.made_by, work.recipe_table = nil, nil
+    work.phase = "used_by"
+    if sliced then return "pending" end
+  end
+  if work.phase == "used_by" then
+    if sliced then work.recipe_table = work.recipe_table or {} end
+    if not recipe_table(body, work.used_by, work.mining_uses, width, true,
+      options.recipe_icons, work.observed, preview_surface, work.recipe_table) then return "pending" end
+    work.used_by, work.mining_uses, work.observed, work.recipe_table = nil, nil, nil, nil
+    work.phase = "patches"
+    if sliced and work.has_row and #work.mined > 0 then return "pending" end
+  end
+  if force and work.has_row then
+    patch_section(body, work.mined, work.made, work.period_caption, work.units,
+      {surface=sidx, force=force.index, key=key, period=period, width=width})
+  end
+  work.mined, work.phase = nil, "done"
 end
 
 local function refresh_card(player, card, us, bring_forward, models, fresh)

@@ -104,9 +104,18 @@ function RD.machine_counts(context)
   return cache.counts
 end
 
+function RD.snapshot_machines(context)
+  if context.machine_snapshot then return end
+  -- Each census replaces the count table. A chart can keep the current one
+  -- while giving its deferred recipe tooltips their own group cache.
+  context.machine_snapshot = { counts = RD.machine_counts(context), groups = {} }
+end
+
 local function machines_for(context, recipe)
-  local counts = RD.machine_counts(context)
-  local groups = cache.groups[recipe]
+  local snapshot = context.machine_snapshot
+  local counts = snapshot and snapshot.counts or RD.machine_counts(context)
+  local group_cache = (snapshot or cache).groups
+  local groups = group_cache[recipe]
   if groups then return groups end
   groups = {}
   for name, by_quality in pairs(counts[recipe] or {}) do
@@ -125,7 +134,7 @@ local function machines_for(context, recipe)
     if a.quality ~= b.quality then return a.quality < b.quality end
     return a.speed > b.speed
   end)
-  cache.groups[recipe] = groups
+  group_cache[recipe] = groups
   return groups
 end
 

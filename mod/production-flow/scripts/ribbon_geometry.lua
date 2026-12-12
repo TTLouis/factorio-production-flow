@@ -155,7 +155,7 @@ function G.route(l, xa, xb, ya, yb)
     G.rect(out, xa, ya, l.curve_x0 - xa, t)
     xa = l.curve_x0
   end
-  if l.route == "early" and l.curve_x1 then xb = l.curve_x1 end
+  if l.curve_x1 then xb = l.curve_x1 end
   if l.ortho and math.abs(xa - l.cx0) < 1 then
     local o = l.ortho
     local R, xv = o.R, o.xv

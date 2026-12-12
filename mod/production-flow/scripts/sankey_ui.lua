@@ -903,10 +903,8 @@ end
 ---------------------------------------------------------------------------
 -- canvas
 ---------------------------------------------------------------------------
-local POLY -- polygon painter while drawing with the camera renderer (nil = sprites)
-
-local function bg(canvas, color, x, y, w, h, kind_, tooltip)
-  if POLY then return POLY.rect(x, y, w, h, Canvas.col(color, kind_ == "bg" and 0.10 or 0.35)) end
+local function bg(canvas, poly, color, x, y, w, h, kind_, tooltip)
+  if poly then return poly.rect(x, y, w, h, Canvas.col(color, kind_ == "bg" and 0.10 or 0.35)) end
   local e = add_sprite(canvas, string.format("ssk-%s-c%02d", kind_, color), tooltip)
   place(e, x, y, w, h)
   return e
@@ -956,6 +954,36 @@ local function chain_contains_link(chain, from, to)
     or chain.downstream[from] and chain.downstream[to]) == true
 end
 
+local function highlight_ribbon(r, chain)
+  local dim = chain ~= nil and not chain_contains_link(chain, r.from, r.to)
+  if r._dimmed == dim then return end
+  r._dimmed = dim
+  -- Keep the darker flow shade at joins so highlighted material bars stay distinct.
+  local c = dim and palette.DIM or palette.muted(r.color)
+  if r.ro then
+    if r.ro.valid then r.ro.color = Canvas.col(c) end
+  elseif r.elem and r.elem.valid then r.elem.sprite = ribbon_sprite(r, c) end
+end
+
+local function highlight_node(node, node_key, chain)
+  local dim = chain ~= nil and not chain_contains(chain, node_key)
+  if node.dimmed == dim then return end
+  node.dimmed = dim
+  for _, sprite in ipairs(node.sprites) do
+    if sprite.element.valid then sprite.element.sprite = dim and (sprite.dim or S.bar(palette.DIM)) or sprite.original end
+  end
+  for _, shape in ipairs(node.shapes) do
+    if shape.object.valid then
+      shape.object.color = dim and Canvas.col(palette.DIM, shape.alpha * palette.dim.alpha)
+        or Canvas.col(shape.color, shape.alpha)
+    end
+  end
+  if node.icon and node.icon.valid then node.icon.style.draw_grayscale_picture = dim or node.grayscale end
+  for _, label in ipairs(node.labels) do
+    if label.element.valid then label.element.style.font_color = dim and {0.4, 0.4, 0.4} or label.original end
+  end
+end
+
 local function highlight(st, key, mining_hover)
   -- Balance keeps the neighborhood visible during ordinary selection and
   -- hover. Hovering a mining source traces its ribbon into the material.
@@ -969,36 +997,8 @@ local function highlight(st, key, mining_hover)
       st.chains[key] = chain
     end
   end
-  for _, r in ipairs(st.ribbons) do
-    local dim = chain ~= nil and not chain_contains_link(chain, r.from, r.to)
-    if r._dimmed ~= dim then
-      r._dimmed = dim
-      -- Keep the darker flow shade at joins so highlighted material bars stay distinct.
-      local c = dim and palette.DIM or palette.muted(r.color)
-      if r.ro then
-        if r.ro.valid then r.ro.color = Canvas.col(c) end
-      elseif r.elem and r.elem.valid then r.elem.sprite = ribbon_sprite(r, c) end
-    end
-  end
-  for node_key, node in pairs(st.node_visuals or {}) do
-    local dim = chain ~= nil and not chain_contains(chain, node_key)
-    if node.dimmed ~= dim then
-      node.dimmed = dim
-      for _, sprite in ipairs(node.sprites) do
-        if sprite.element.valid then sprite.element.sprite = dim and (sprite.dim or S.bar(palette.DIM)) or sprite.original end
-      end
-      for _, shape in ipairs(node.shapes) do
-        if shape.object.valid then
-          shape.object.color = dim and Canvas.col(palette.DIM, shape.alpha * palette.dim.alpha)
-            or Canvas.col(shape.color, shape.alpha)
-        end
-      end
-      if node.icon and node.icon.valid then node.icon.style.draw_grayscale_picture = dim or node.grayscale end
-      for _, label in ipairs(node.labels) do
-        if label.element.valid then label.element.style.font_color = dim and {0.4, 0.4, 0.4} or label.original end
-      end
-    end
-  end
+  for _, r in ipairs(st.ribbons) do highlight_ribbon(r, chain) end
+  for node_key, node in pairs(st.node_visuals or {}) do highlight_node(node, node_key, chain) end
   return chain
 end
 
@@ -1006,7 +1006,7 @@ local RETURN_MARKER_SIZE = 12
 local RETURN_MARKER_SPACING = RETURN_MARKER_SIZE * 5
 local RETURN_ARROW_SIZE = 14
 
-local function draw_return_markers(canvas, y, stops, zoom)
+local function draw_return_markers(y, stops, zoom, draw_sprite)
   local positions, sources_right, targets_right = {}, 0, 0
   for x, stop in pairs(stops) do
     positions[#positions + 1] = x
@@ -1029,19 +1029,15 @@ local function draw_return_markers(canvas, y, stops, zoom)
       local first = x + (length - (count - 1) * RETURN_MARKER_SPACING) / 2
       local sprite = left and "utility/backward_arrow" or "utility/forward_arrow"
       for j = 1, count do
-        local marker = add_sprite(canvas, sprite)
-        marker.ignored_by_interaction = true
-        marker.tags = { ssk_return_direction = left and "left" or "right" }
         local center = first + (j - 1) * RETURN_MARKER_SPACING
-        place(marker, (center - RETURN_MARKER_SIZE / 2) * zoom, (y + 1 - RETURN_MARKER_SIZE / 2) * zoom,
-          RETURN_MARKER_SIZE * zoom, RETURN_MARKER_SIZE * zoom)
+        draw_sprite(sprite, (center - RETURN_MARKER_SIZE / 2) * zoom, (y + 1 - RETURN_MARKER_SIZE / 2) * zoom,
+          RETURN_MARKER_SIZE * zoom, RETURN_MARKER_SIZE * zoom, nil, { ssk_return_direction = left and "left" or "right" })
       end
     end
   end
 end
 
-local function draw_returns(canvas, L, late, width, show_markers, zoom, overview_returns)
-  for i, route in ipairs(L.returns or {}) do
+local function draw_return(L, late, width, show_markers, zoom, overview_returns, i, route, draw_sprite)
     local y = L.return_y + (i - 1) * 28
     local origin = route.sources[1]
     local color = origin.color or origin.ginfo.color
@@ -1050,9 +1046,7 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom, overview
       if overview_returns then
         overview_returns[#overview_returns + 1] = {kind="bar", x=x, y=top, w=w, h=h, color=color}
       end
-      local element = add_sprite(canvas, sprite)
-      element.ignored_by_interaction = true
-      place(element, x * zoom, top * zoom, w * zoom, h * zoom)
+      draw_sprite(sprite, x * zoom, top * zoom, w * zoom, h * zoom)
     end
     local offset = route.offset or (10 + 4 * ((i - 1) % 5))
     local first, last = math.huge, 0
@@ -1091,22 +1085,20 @@ local function draw_returns(canvas, L, late, width, show_markers, zoom, overview
       local material = (route.recipe or origin.kind == "recipe") and consumer or origin
       local tooltip = route.fuel and Loc("cells-fuel-return", localised_name(origin), fmt(user.rate))
         or Loc.join(caption, "\n", Loc("sankey-return-rate", localised_name(material), fmt(user.rate), units(material)))
-      local arrow = add_sprite(canvas, "utility/forward_arrow", tooltip)
       -- The vanilla sprite's point ends before its transparent right edge.
       -- Align the visible point with the bar, which is drawn over the padding.
-      place(arrow, (consumer.x - 9) * zoom, (target_y + 1 - RETURN_ARROW_SIZE / 2) * zoom,
-        RETURN_ARROW_SIZE * zoom, RETURN_ARROW_SIZE * zoom)
+      draw_sprite("utility/forward_arrow", (consumer.x - 9) * zoom, (target_y + 1 - RETURN_ARROW_SIZE / 2) * zoom,
+        RETURN_ARROW_SIZE * zoom, RETURN_ARROW_SIZE * zoom, tooltip)
       stop_at(x, "target")
       first, last = math.min(first, x), math.max(last, x)
     end
     line(first, y, last - first + 2, 2)
-    if stops then draw_return_markers(canvas, y, stops, zoom) end
+    if stops then draw_return_markers(y, stops, zoom, draw_sprite) end
     late[#late + 1] = { first + 2, y + 5, math.min(360, width / zoom - first - 4), 18,
       { type = "label", caption = caption, tooltip = route.fuel and Loc("cells-fuel-cold-start") or caption,
         tags = route.fuel and { ssk_cell_fuel = origin.key }
           or { ssk_loop_return = route.recipe or origin.key } },
       font = "default-small" }
-  end
 end
 
 local function chart_selection(us)
@@ -1119,19 +1111,142 @@ local function plot_background(canvas, w, h)
   place(background, 0, 0, w, h)
 end
 
-local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns, label_bound)
-  st.ribbons = {}
-  st.node_visuals = {}
-  st.chains = nil
-  st.dim_nodes = not us.neighborhood
-  st.selected = chart_selection(us)
-  if us.neighborhood then st.selected=us.pinned end
-  local count = 0
+local PAINT_BUDGET = 72
+local EMPTY_LIST = {}
+
+local function paint_stages(work, sliced, stages, budget)
+  budget = budget or PAINT_BUDGET
+  local remaining = sliced and budget or math.huge
+  local function take(cost)
+    -- An unusually expensive item may use a whole slice on its own.
+    if remaining < cost and remaining < budget then return false end
+    remaining = remaining - cost
+    return true
+  end
+  for phase = work.phase or 1, #stages do
+    local done, fraction = stages[phase](take)
+    if not done then
+      work.phase = phase
+      work.progress = (phase - 1 + (fraction or 0)) / #stages
+      return false
+    end
+    work.index, work.row = nil, nil
+  end
+  work.progress = 1
+  return true
+end
+
+local function paint_list(work, items, take, cost, paint)
+  for i = work.index or 1, #items do
+    local item = items[i]
+    if not take(type(cost) == "number" and cost or cost(item)) then
+      work.index = i
+      return false, (i - 1) / #items
+    end
+    paint(item, i)
+  end
+  return true
+end
+
+local function paint_columns(work, columns, take, cost, paint)
+  local row = work.row or 1
+  for ci = work.index or 1, #columns do
+    local col = columns[ci]
+    for i = row, #col do
+      if not take(cost) then
+        work.index, work.row = ci, i
+        return false, (ci - 1 + (i - 1) / #col) / #columns
+      end
+      paint(col[i])
+    end
+    row = 1
+  end
+  return true
+end
+
+-- One ribbon or return can emit many widgets. Retain only the current item's
+-- pending widget arguments when its placement crosses a tick boundary.
+local function paint_emissions(work, sliced, items, take, prepare_cost, emit, paint)
+  if not sliced then
+    for i, item in ipairs(items) do emit(item, paint, i) end
+    return true
+  end
+  for i = work.index or 1, #items do
+    local emissions = work.emissions
+    if not emissions then
+      if not take(prepare_cost(items[i])) then
+        work.index = i
+        return false, (i - 1) / #items
+      end
+      emissions = {}
+      emit(items[i], function(...) emissions[#emissions + 1] = table.pack(...) end, i)
+    end
+    for j = work.row or 1, #emissions do
+      if not take(2) then
+        work.index, work.row, work.emissions = i, j, emissions
+        return false, (i - 1 + (j - 1) / #emissions) / #items
+      end
+      local args = emissions[j]
+      paint(table.unpack(args, 1, args.n))
+    end
+    work.row, work.emissions = nil, nil
+  end
+  return true
+end
+
+local function paint_reachable(work, neighbors, visited, key, edge_count, take)
+  local queue = work.queue
+  if not queue then
+    queue = { key }
+    work.queue, visited[key] = queue, true
+  end
+  local index, row = work.index or 1, work.row or 0
+  local visited_steps = work.visited_steps or 0
+  while index <= #queue do
+    local edges = neighbors[queue[index]] or EMPTY_LIST
+    while row <= #edges do
+      if not take(1) then
+        work.index, work.row = index, row
+        work.visited_steps = visited_steps
+        return false, visited_steps / (2 * edge_count + 1)
+      end
+      local next_key = edges[row]
+      if next_key and not visited[next_key] then
+        visited[next_key] = true
+        queue[#queue + 1] = next_key
+      end
+      visited_steps = visited_steps + 1
+      row = row + 1
+    end
+    index, row = index + 1, 0
+  end
+  work.queue, work.visited_steps = nil, nil
+  return true
+end
+
+local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns, label_bound, work)
+  local sliced = work ~= nil
+  work = work or {}
+  local first = work.late == nil
+  if first then
+    st.ribbons, st.node_visuals, st.paths = {}, {}, {}
+    st.chains = nil
+    st.dim_nodes = not us.neighborhood
+    st.selected = chart_selection(us)
+    if us.neighborhood then st.selected = us.pinned end
+    st.display_zoom = zoom
+    work.late, work.balance_tooltips = {}, {}
+    work.meshes, work.mesh_order, work.tooltips, work.hover = {}, {}, {}, {}
+    if sliced and st.dim_nodes and st.selected then
+      work.upstream, work.downstream = {}, {}
+      work.chain = { upstream={}, downstream={} }
+    end
+  end
+  local count = work.count or 0
   local cx = L.col_x
-  local late = {} -- deferred labels / buttons
-  local balance_tooltips = {}
+  local late, balance_tooltips = work.late, work.balance_tooltips
+  local meshes, mesh_order, tooltips, hover = work.meshes, work.mesh_order, work.tooltips, work.hover
   local detailed = zoom >= 0.8
-  st.display_zoom = zoom
   local function put(e, x, y, w, h)
     place(e, x * zoom, y * zoom, w * zoom, h * zoom)
   end
@@ -1140,29 +1255,31 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
     local sx, sy, sw, sh = Geometry.box(x * zoom, y * zoom, w * zoom, h * zoom)
     place(e, sx, sy, Geometry.sprite_span(sx, sw, scale), sh)
   end
+  local poly
   local function rect(x, y, w, h, color)
-    return POLY.rect(x * zoom, y * zoom, w * zoom, h * zoom, color)
+    return poly.rect(x * zoom, y * zoom, w * zoom, h * zoom, color)
   end
   local function backdrop(color, x, y, w, h, kind_, tip)
-    return bg(canvas, color, x * zoom, y * zoom, w * zoom, h * zoom, kind_, tip)
+    return bg(canvas, poly, color, x * zoom, y * zoom, w * zoom, h * zoom, kind_, tip)
   end
-  POLY = nil
-  if player then Canvas.clear(player.index) end
   if us.renderer == "poly" and player then
-    POLY = Canvas.begin(player, W, H)
-    local cam = canvas.add(Canvas.camera_spec(player, POLY))
-    place(cam, 0, 0, W, H)
-    cam.ignored_by_interaction = true
-  else
+    poly = first and Canvas.begin(player, W, H, work.camera) or Canvas.resume(player, W, H, work.camera)
+    if first then
+      local cam = canvas.add(Canvas.camera_spec(player, poly))
+      place(cam, 0, 0, W, H)
+      cam.ignored_by_interaction = true
+    end
+  elseif first then
+    if player and not work.camera then Canvas.clear(player.index) end
     plot_background(canvas, W, H)
   end
 
   -- 1. lanes and sub-lanes (behind everything)
-  for _, ln in ipairs(L.lane_list) do
+  local function lane(ln, emit)
     local x0 = cx[ln.c0] - View.LANE_LEFT
     local x1 = cx[ln.c1] + View.NODE_W + View.LANE_RIGHT
-    backdrop(ln.color, x0, ln.y0, x1 - x0, ln.h, "bg", ln.name)
-    backdrop(ln.color, x0, ln.y0, 4, ln.h, "line", ln.name)
+    emit(ln.color, x0, ln.y0, x1 - x0, ln.h, "bg", ln.name)
+    emit(ln.color, x0, ln.y0, 4, ln.h, "line", ln.name)
     late[#late + 1] = { x0 + 10, ln.y0 + 2, 220, 20, { type = "label", caption = ln.name, ignored_by_interaction = true },
                         font = "default-bold", color = { 0.85, 0.85, 0.85 } }
     count = count + 2
@@ -1170,8 +1287,8 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       for _, sb in ipairs(ln.sub_list) do
         local sx0 = cx[sb.c0] - View.LANE_LEFT + 10
         local sx1 = cx[sb.c1] + View.NODE_W + View.LANE_RIGHT - 10
-        backdrop(ln.color, sx0, sb.y0, sx1 - sx0, sb.h, "bg", Loc.join(ln.name, " › ", sb.name))
-        backdrop(ln.color, sx0, sb.y0, sx1 - sx0, 1, "line")
+        emit(ln.color, sx0, sb.y0, sx1 - sx0, sb.h, "bg", Loc.join(ln.name, " › ", sb.name))
+        emit(ln.color, sx0, sb.y0, sx1 - sx0, 1, "line")
         late[#late + 1] = { sx0 + 4, sb.y0 + 1, 200, 14, { type = "label", caption = sb.name, ignored_by_interaction = true },
                             font = "default-small", color = { 0.75, 0.75, 0.75 } }
         count = count + 2
@@ -1180,8 +1297,6 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   end
 
   -- 2. Shared route primitives; backend selection cannot change the route.
-  st.paths = {}
-  local meshes, mesh_order, tooltips, hover = {}, {}, {}, {}
   local function ribbon_color(link)
     local src, dst = link.a, link.b
     if src.kind == "folded" then return src.color end
@@ -1200,6 +1315,13 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
     local route = Geometry.route(l, xa, xb, l.y1, l.y2)
     local link = l.link or l
     st.paths[#st.paths + 1] = { from=l.from, to=l.to, pieces=route, color=color, weight=link.w }
+    if work.chain then
+      local upstream, downstream = work.upstream, work.downstream
+      if not upstream[l.to] then upstream[l.to] = {} end
+      if not downstream[l.from] then downstream[l.from] = {} end
+      upstream[l.to][#upstream[l.to] + 1] = l.from
+      downstream[l.from][#downstream[l.from] + 1] = l.to
+    end
     local pieces = route
     if zoom ~= 1 then
       pieces = {}
@@ -1214,7 +1336,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
           or link.mining and { ssk_sk = "ribbon", key = link.to, mining_node = link.from,
             fx = us.view == "focus", ssk_card_material = material_key(link.a) } }
     end
-    if POLY then
+    if poly then
       local key = Loc.join(l.from, ">", l.to)
       if not meshes[key] then
         meshes[key] = { from = l.from, to = l.to, color = color, pieces = {} }
@@ -1232,37 +1354,45 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if r.ro or r.elem then st.ribbons[#st.ribbons + 1] = r end
     end
   end
-  for _, sg in ipairs(L.segments or {}) do
+  local function segment(sg)
     local x1 = sg.a.kind == "via" and sg.a.x or sg.a.x + (sg.a.width or View.NODE_W)
     if sg.b.x > x1 then
       ribbon(sg, x1, sg.b.x, ribbon_color(sg.link))
       count = count + 1
     end
   end
-  for _, l in ipairs(L.segments and {} or L.links) do
+  local function link(l)
     local x1, x2 = l.a.x + View.NODE_W, l.b.x
     if x2 > x1 then
       ribbon(l, x1, x2, ribbon_color(l))
       count = count + 1
     end
   end
-  for _, key in ipairs(mesh_order) do
+  local function mesh(key)
     local r = meshes[key]
-    r.ro = POLY.ribbon(r.pieces, Canvas.col(r.color))
+    r.ro = poly.ribbon(r.pieces, Canvas.col(r.color))
     st.ribbons[#st.ribbons + 1] = r
   end
-  for _, target in ipairs(hover) do
+  local function hover_hit(spec, x, y, w, h)
+    local hit = wrapped(canvas, x, y, w, h, spec)
+    hit.style.width, hit.style.height = w, h
+  end
+  local function hover_target(target, add_hit)
     Tooltip.ribbon(canvas, target.pieces, target.tip, target.tags or { ssk_sk = "ribbon", from = target.from, to = target.to }, nil,
-      function(spec, x, y, w, h)
-        local hit = wrapped(canvas, x, y, w, h, spec)
-        hit.style.width, hit.style.height = w, h
-      end)
+      add_hit)
+  end
+  local function return_sprite(sprite, x, y, w, h, tip, tags)
+    local element = add_sprite(canvas, sprite, tip)
+    if tip == nil then element.ignored_by_interaction = true end
+    if tags then element.tags = tags end
+    place(element, x, y, w, h)
   end
   local markers = player and player.mod_settings["ssk-return-direction-markers"]
-  draw_returns(canvas, L, late, label_bound, markers and markers.value, zoom, overview_returns)
+  local function return_widgets(route, emit, i)
+    draw_return(L, late, label_bound, markers and markers.value, zoom, overview_returns, i, route, emit)
+  end
   -- 3. stubs + node bars (sprites); buttons and labels deferred
-  for _, col in ipairs(L.cols) do
-    for _, n in ipairs(col) do
+  local function node(n)
       local visual = { sprites = {}, shapes = {}, labels = {}, dimmed = false }
       st.node_visuals[n.key] = visual
       local function stub(x, y, h, tip)
@@ -1270,7 +1400,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         local right = x > n.x
         for step, alpha in ipairs(palette.stub_alpha) do
           local offset = right and (step - 1) * width or View.STUB - step * width
-          if POLY then
+          if poly then
             local object = rect(x + offset, y, width, h, Canvas.col(palette.GREY, alpha))
             if object then visual.shapes[#visual.shapes + 1] = { object=object, color=palette.GREY, alpha=alpha } end
           else
@@ -1428,7 +1558,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       end
       local function node_bar(x, y, width, height, color, caption, tags)
         local bar
-        if POLY then
+        if poly then
           local object = rect(x, y, width, height, Canvas.col(color, 1))
           if object then visual.shapes[#visual.shapes + 1] = { object=object, color=color, alpha=1 } end
           bar = add_sprite(canvas, "ssk-node-hit", caption)
@@ -1436,7 +1566,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
           bar = add_sprite(canvas, S.bar(color), caption)
           visual.sprites[#visual.sprites + 1] = { element=bar, original=bar.sprite }
         end
-        if POLY then put(bar, x, y, width, height) else connected_bar(bar, x, y, width, height) end
+        if poly then put(bar, x, y, width, height) else connected_bar(bar, x, y, width, height) end
         bar.raise_hover_events = true
         bar.tags = tags
         count = count + 1
@@ -1543,11 +1673,10 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         late[#late + 1] = { n.x - 18, iy + 4, 18, 20, { type = "label", caption = "↺", ignored_by_interaction = true }, font = "default-bold", node_label=n.key }
       end
       end
-    end
   end
 
   -- 4. column headers
-  for ci, t in ipairs(L.col_tiers) do
+  local function header(t, ci)
     local heading = L.column_labels and L.column_labels[t] or View.tier_label(t)
     if t == L.mining_column then
       heading = Loc("mining-flow-heading")
@@ -1563,7 +1692,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   end
 
   -- 5. deferred labels / buttons, each in a fixed-size wrapper
-  for _, d in ipairs(late) do
+  local function deferred(d)
     if detailed or d.keep or (d.always and d[3] * zoom >= 28) then
       local x, y, w, h = Geometry.box(d[1] * zoom, d[2] * zoom, d[3] * zoom, d[4] * zoom)
       w, h = math.max(1, w), math.max(d.always and 14 or 1, h)
@@ -1586,10 +1715,56 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       count = count + 1
     end
   end
-  return count, highlight(st, st.selected)
+  local done = paint_stages(work, sliced, {
+    function(take)
+      return paint_emissions(work, sliced, L.lane_list, take,
+        function(ln) return 1 + (ln.titled and #ln.sub_list or 0) end, lane, backdrop)
+    end,
+    function(take)
+      if L.segments then return paint_list(work, L.segments, take, 4, segment) end
+      return paint_list(work, L.links, take, 4, link)
+    end,
+    function(take)
+      return paint_list(work, mesh_order, take, function(key) return 2 + #meshes[key].pieces end, mesh)
+    end,
+    function(take)
+      return paint_emissions(work, sliced, hover, take, function() return 1 end, hover_target, hover_hit)
+    end,
+    function(take)
+      return paint_emissions(work, sliced, L.returns or EMPTY_LIST, take,
+        function(route) return 1 + #route.sources + #route.targets end, return_widgets, return_sprite)
+    end,
+    function(take) return paint_columns(work, L.cols, take, 6, node) end,
+    function(take) return paint_list(work, L.col_tiers, take, 1, header) end,
+    function(take) return paint_list(work, late, take, 2, deferred) end,
+    function(take)
+      if not work.chain then return true end
+      return paint_reachable(work, work.upstream, work.chain.upstream, st.selected, #st.paths, take)
+    end,
+    function(take)
+      if not work.chain then return true end
+      return paint_reachable(work, work.downstream, work.chain.downstream, st.selected, #st.paths, take)
+    end,
+    function(take)
+      if not sliced then return true end
+      return paint_list(work, st.ribbons, take, 1, function(r) highlight_ribbon(r, work.chain) end)
+    end,
+    function(take)
+      if not work.chain then return true end
+      return paint_columns(work, L.cols, take, 3, function(n) highlight_node(st.node_visuals[n.key], n.key, work.chain) end)
+    end,
+  })
+  work.count = count
+  if not done then return nil, nil end
+  if not sliced then return count, highlight(st, st.selected) end
+  if work.chain then st.chains = { [st.selected] = work.chain } end
+  return count, work.chain
 end
 
-local function render_overview(side, L, key, paths, chain, width, height, player, managed_scroll, overview_bands, returns)
+local function render_overview(side, L, key, paths, chain, width, height, player, managed_scroll, overview_bands, returns, work)
+  local sliced = work ~= nil
+  work = work or {}
+  local first = work.drawn == nil
   local overview = side.ssk_overview
   if not overview then
     overview = side.add{type="frame", name="ssk_overview", style="inside_deep_frame", direction="vertical"}
@@ -1600,52 +1775,45 @@ local function render_overview(side, L, key, paths, chain, width, height, player
     map.add{type="flow", name="ssk_overview_paths", direction="vertical", ignored_by_interaction=true}.style.vertical_spacing = 0
     map.add{type="flow", name="ssk_overview_nodes", direction="vertical"}.style.vertical_spacing = 0
   end
-  overview.style.width = width
-  overview.visible = next(L.nodes) ~= nil
   local map = overview.ssk_overview_map
   local ribbons, nodes = map.ssk_overview_paths, map.ssk_overview_nodes
   local map_w, map_h = width - 16, math.max(42, math.min(108, math.floor(height * 0.32)))
-  map.style.width, map.style.height = map_w, map_h
-  ribbons.style.width, ribbons.style.height, ribbons.style.bottom_margin = map_w, map_h, -map_h
-  nodes.style.width, nodes.style.height = map_w, map_h
-  if managed_scroll then
-    nodes.style.bottom_margin = -map_h
-    local outline = map.ssk_viewport_outline
-    if not outline then
-      outline = map.add{type="flow", name="ssk_viewport_outline", direction="vertical", ignored_by_interaction=true}
-      outline.style.vertical_spacing = 0
-      for _ = 1, 4 do place(add_sprite(outline, "ssk-plot-measured"), 0, 0, 1, 1) end
-    end
-    outline.style.width, outline.style.height = map_w, map_h
-  end
-  ribbons.clear()
   local selected = L.nodes[key]
   local selected_key = selected and selected.key
-  if not selected then chain = nil end
-  if nodes.tags.key ~= selected_key then
-    nodes.clear()
-    nodes.tags = {key=selected_key}
+  if not selected or work.has_route == false then chain = nil end
+  if first then
+    overview.style.width = width
+    overview.visible = next(L.nodes) ~= nil
+    map.style.width, map.style.height = map_w, map_h
+    ribbons.style.width, ribbons.style.height, ribbons.style.bottom_margin = map_w, map_h, -map_h
+    nodes.style.width, nodes.style.height = map_w, map_h
+    if managed_scroll then
+      nodes.style.bottom_margin = -map_h
+      local outline = map.ssk_viewport_outline
+      if not outline then
+        outline = map.add{type="flow", name="ssk_viewport_outline", direction="vertical", ignored_by_interaction=true}
+        outline.style.vertical_spacing = 0
+        for _ = 1, 4 do place(add_sprite(outline, "ssk-plot-measured"), 0, 0, 1, 1) end
+      end
+      outline.style.width, outline.style.height = map_w, map_h
+    end
+    ribbons.clear()
+    if nodes.tags.key ~= selected_key then
+      nodes.clear()
+      nodes.tags = {key=selected_key}
+    end
+    work.drawn, work.previous, work.previous_order = {}, {}, {}
   end
   local scale = math.min((map_w - 10) / math.max(1, L.content_w), (map_h - 10) / math.max(1, L.content_h))
   local ox, oy = (map_w - L.content_w * scale) / 2, (map_h - L.content_h * scale) / 2
 
-  -- A visible but isolated selection has no bands to emphasize.
-  if chain then
-    local has_route = false
-    for _, path in ipairs(paths) do
-      if chain_contains_link(chain, path.from, path.to) then has_route = true; break end
-    end
-    if not has_route then chain = nil end
-  end
-  if overview_bands then
-    local drawn = {}
-    local function piece(shape, color)
+  local function piece(shape, color)
       local p = Geometry.overview_piece(shape, scale, ox, oy, player.display_scale)
       local x, y, w, h = p.x, p.y, p.w, p.h
       local sprite = ribbon_sprite(p, color)
       local key = table.concat({sprite, x, y, w, h}, ":")
-      if drawn[key] then return end
-      drawn[key] = true
+      if work.drawn[key] then return end
+      work.drawn[key] = true
       local e = ribbons.add{type="sprite", sprite=sprite, resize_to_sprite=false, ignored_by_interaction=true}
       local style = e.style
       style.stretch_image_to_widget_size = true
@@ -1655,37 +1823,27 @@ local function render_overview(side, L, key, paths, chain, width, height, player
       local reset = ribbons.add{type="empty-widget", ignored_by_interaction=true}
       reset.style.width, reset.style.height, reset.style.top_margin = 0, 0, -y
       reset.style.left_margin, reset.style.bottom_margin = 0, 0
-    end
-    local function draw_paths(emphasized)
-      for _, path in ipairs(paths) do
-        local related = chain ~= nil and chain_contains_link(chain, path.from, path.to)
-        if related == emphasized then
-          local color = related and path.color or chain and palette.OVERVIEW_DIM or palette.muted(path.color)
-          for _, shape in ipairs(path.pieces) do piece(shape, color) end
-        end
-      end
-    end
-    draw_paths(false)
-    for _, col in ipairs(L.cols) do
-      for _, n in ipairs(col) do
-        local color = palette.GREY
-        if n.t_stub_in > 0 then
-          piece({kind="bar", x=n.x-View.STUB, y=n.stub_in_y, w=View.STUB, h=n.t_stub_in}, color)
-        end
-        if n.t_stub_out > 0 then
-          piece({kind="bar", x=n.x+View.NODE_W, y=n.stub_out_y, w=View.STUB, h=n.t_stub_out}, color)
-        end
-      end
-    end
-    for _, shape in ipairs(returns) do piece(shape, palette.muted(shape.color)) end
-    if chain then draw_paths(true) end
   end
-  local previous = {}
-  local children = nodes.children
-  for i = 1, #children, 2 do
-    local widget = children[i].children[1]
-    previous[widget.tags.map_key or widget.tags.key] = {widget=widget, reset=children[i + 1]}
+  local function draw_paths(take, emphasized)
+    local function related(path) return chain ~= nil and chain_contains_link(chain, path.from, path.to) end
+    return paint_list(work, paths, take, function(path)
+      return related(path) == emphasized and (1 + 2 * #path.pieces) or 1
+    end, function(path)
+      if related(path) == emphasized then
+        local color = emphasized and path.color or chain and palette.OVERVIEW_DIM or palette.muted(path.color)
+        for _, shape in ipairs(path.pieces) do piece(shape, color) end
+      end
+    end)
   end
+  local function stub(n)
+    if n.t_stub_in > 0 then
+      piece({kind="bar", x=n.x-View.STUB, y=n.stub_in_y, w=View.STUB, h=n.t_stub_in}, palette.GREY)
+    end
+    if n.t_stub_out > 0 then
+      piece({kind="bar", x=n.x+View.NODE_W, y=n.stub_out_y, w=View.STUB, h=n.t_stub_out}, palette.GREY)
+    end
+  end
+  local previous = work.previous
   local function dot(n, active)
     local old = previous[n.key]
     previous[n.key] = nil
@@ -1701,14 +1859,74 @@ local function render_overview(side, L, key, paths, chain, width, height, player
     local y = oy + (n.y + n.h / 2) * scale - h / 2
     place(e, x, y, w, h, old and old.reset)
   end
-  for _, col in ipairs(L.cols) do
-    for _, n in ipairs(col) do if n.key ~= key then dot(n, false) end end
-  end
-  if selected then dot(selected, true) end
-  for _, obsolete in pairs(previous) do
-    obsolete.widget.parent.destroy()
-    obsolete.reset.destroy()
-  end
+  local done = paint_stages(work, sliced, {
+    function(take)
+      -- A visible but isolated selection has no bands to emphasize.
+      if chain then
+        for i = work.index or 1, #paths do
+          if not take(1) then
+            work.index = i
+            return false, (i - 1) / #paths
+          end
+          local path = paths[i]
+          if chain_contains_link(chain, path.from, path.to) then return true end
+        end
+        chain, work.has_route = nil, false
+      end
+      return true
+    end,
+    function(take)
+      if not overview_bands then return true end
+      return draw_paths(take, false)
+    end,
+    function(take)
+      if not overview_bands then return true end
+      return paint_columns(work, L.cols, take, 3, stub)
+    end,
+    function(take)
+      if not overview_bands then return true end
+      return paint_list(work, returns, take, 2, function(shape) piece(shape, palette.muted(shape.color)) end)
+    end,
+    function(take)
+      if not overview_bands or not chain then return true end
+      return draw_paths(take, true)
+    end,
+    function(take)
+      local children = work.children or nodes.children
+      for i = work.index or 1, #children, 2 do
+        if not take(1) then
+          work.children, work.index = children, i
+          return false, (i - 1) / #children
+        end
+        local widget = children[i].children[1]
+        local old_key = widget.tags.map_key or widget.tags.key
+        previous[old_key] = {widget=widget, reset=children[i + 1]}
+        work.previous_order[#work.previous_order + 1] = old_key
+      end
+      work.children = nil
+      return true
+    end,
+    function(take)
+      return paint_columns(work, L.cols, take, 2, function(n) if n.key ~= key then dot(n, false) end end)
+    end,
+    function(take)
+      if selected then
+        if not take(2) then return false end
+        dot(selected, true)
+      end
+      return true
+    end,
+    function(take)
+      return paint_list(work, work.previous_order, take, 1, function(old_key)
+        local obsolete = previous[old_key]
+        if obsolete then
+          obsolete.widget.parent.destroy()
+          obsolete.reset.destroy()
+        end
+      end)
+    end,
+  }, 180)
+  if not done then return nil end
   return scale, ox, oy
 end
 
@@ -1826,7 +2044,8 @@ local function render_selection(parent, L, us, width, height, player, options, d
     local kind, name = material:match("^(%a+)/(.+)$")
     if not prototypes[kind][name] then material = nil end
   end
-  local summary = parent.ssk_selected_material
+  local name = options.hidden_drawer and "ssk_next_material" or "ssk_selected_material"
+  local summary = parent[name]
   local has_bars = next(L.nodes) ~= nil
   if summary and (summary.tags.key ~= key or summary.tags.width ~= width or summary.tags.can_deselect ~= can_deselect
     or not key and summary.tags.has_bars ~= has_bars) then
@@ -1837,7 +2056,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
   if drawer_x and not key then return end
   local text_width = width - 36
   if not summary then
-    summary = parent.add{type="frame", name="ssk_selected_material", style="inside_deep_frame", direction="vertical",
+    summary = parent.add{type="frame", name=name, style="inside_deep_frame", direction="vertical",
       tags={key=key, width=width, has_bars=has_bars, can_deselect=can_deselect}}
     summary.style.width, summary.style.padding = width, 8
     summary.style.vertically_stretchable = key ~= nil and not drawer_x
@@ -1883,7 +2102,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
     local top, drawer_height = -height + 4, inspector_h - 8
     summary.style.height, summary.style.left_margin = drawer_height, drawer_x
     summary.style.top_margin, summary.style.bottom_margin = top, -(top + drawer_height)
-    summary.visible = not us.settings_open
+    summary.visible = not (options.hidden_drawer or us.settings_open)
   end
 
   local pane = summary.ssk_selected_scroll
@@ -1916,7 +2135,9 @@ local function render_selection(parent, L, us, width, height, player, options, d
     return label
   end
   if material then
-    if RateCard.render_body(body, sidx, material, us.period or Sampler.DEFAULT_PERIOD, text_width, options) == false then return end
+    local result = RateCard.render_body(body, sidx, material, us.period or Sampler.DEFAULT_PERIOD, text_width, options)
+    if result == "pending" then return result end
+    if result == false then return end
     if selected then
       local masked = recipe_summary(selected, 3, options.recipe_icons, true)
       if #masked > 0 then
@@ -1953,83 +2174,131 @@ local function rstate(pi, view)
 end
 
 local function close_folded_panel(inspector)
-  local parent = inspector and inspector.parent
-  if not parent or not parent.valid then return end
-  local panel = parent.ssk_inspector_overflow or parent.ssk_inspector_recipe
-  if panel then
-    panel.destroy()
-    local pane = inspector.pane
-    if pane and pane.valid and pane == parent.ssk_sp then pane.style.height = inspector.height end
-  end
+  local left = inspector and inspector.left
+  if not (left and left.valid) then return false end
+  local list, recipe = left.ssk_inspector_overflow, left.ssk_inspector_recipe
+  if not (list or recipe) then return false end
+  if list then list.destroy() end
+  if recipe then recipe.destroy() end
+  if left.ssk_bal_root then left.ssk_bal_root.visible = true end
+  return true
+end
+
+function SK.close_balance_overflow(player)
+  local st = storage.sk_render and storage.sk_render[player.index .. ":focus"]
+  return st and close_folded_panel(st.folded_inspector)
 end
 
 local function folded_scope_matches(inspector, player, us)
-  return inspector and us.neighborhood and inspector.parent.valid and inspector.pane and inspector.pane.valid
+  return inspector and us.neighborhood and inspector.left and inspector.left.valid and inspector.left.ssk_bal_root
+    and inspector.parent.valid and inspector.pane and inspector.pane.valid
     and inspector.pane == inspector.parent.ssk_sp and inspector.focus == us.focus and inspector.period == us.period
     and inspector.surface == (us.sidx or player.surface.index) and inspector.force == ForceScope.view_index(player)
 end
 
-local function folded_panel(inspector, name, caption, height)
-  close_folded_panel(inspector)
-  local parent = inspector.parent
-  local pane = parent.ssk_sp
-  local panel = parent.add { type = "frame", style = "inside_deep_frame", direction = "vertical",
-    name = name, index = pane.get_index_in_parent() }
-  panel.style.width, panel.style.height = inspector.width, height
-  panel.style.padding = 4
-  pane.style.height = math.max(60, inspector.height - height - 4)
-  local header = panel.add { type = "flow", style = "frame_header_flow" }
-  header.style.vertical_align, header.style.horizontally_stretchable = "center", true
-  header.style.width = inspector.width - 8
-  local title = header.add { type = "label", style = "caption_label", caption = caption, tooltip = caption }
+local FOLDED_HEADER_H = ROW_H + 4 + 24 + 2 * STRIP_PAD_Y
+
+local function folded_panel(inspector, name, caption, context, back_tip)
+  local left = inspector.left
+  local panel = left.add { type = "frame", name = name, style = "inside_deep_frame", direction = "vertical" }
+  panel.style.width, panel.style.height = inspector.width, inspector.height
+  panel.style.padding = 0
+  local header = panel.add { type = "frame", style = "subheader_frame", direction = "vertical" }
+  header.style.horizontally_stretchable = true
+  header.style.height = FOLDED_HEADER_H
+  header.style.left_padding, header.style.right_padding = STRIP_PAD_X, STRIP_PAD_X
+  header.style.top_padding, header.style.bottom_padding = STRIP_PAD_Y, STRIP_PAD_Y
+  local row = header.add { type = "flow", direction = "horizontal" }
+  row.style.horizontally_stretchable, row.style.vertical_align = true, "center"
+  row.style.horizontal_spacing, row.style.height = STRIP_PAD_Y, ROW_H
+  if back_tip then
+    row.add { type = "sprite-button", style = "tool_button", sprite = "utility/left_arrow",
+      tooltip = back_tip, tags = { ssk_sk = "inspector_back" } }
+  end
+  local title = row.add { type = "label", style = "subheader_caption_label", caption = caption, tooltip = caption }
   title.style.horizontally_squashable = true
-  title.style.maximal_width = math.max(120, inspector.width - 56)
-  header.add { type = "empty-widget" }.style.horizontally_stretchable = true
-  header.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close",
+  title.style.single_line = true
+  title.style.maximal_width = inspector.width - (back_tip and 96 or 64)
+  row.add { type = "empty-widget" }.style.horizontally_stretchable = true
+  row.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close",
     tooltip = Loc("help-close"), tags = { ssk_sk = "inspector_close" } }
+  local subtitle = header.add { type = "label", style = "subheader_semibold_label", caption = context, tooltip = context }
+  subtitle.style.single_line, subtitle.style.maximal_width = true, inspector.width - 2 * STRIP_PAD_X
   return panel
 end
 
+local function folded_list(parent, name, scrolls)
+  local list = parent.add { type = "scroll-pane", name = name, style = "naked_scroll_pane",
+    horizontal_scroll_policy = "never",
+    vertical_scroll_policy = scrolls and "auto-and-reserve-space" or "dont-show-but-allow-scrolling" }
+  list.style.horizontally_stretchable, list.style.vertically_stretchable = true, true
+  list.style.minimal_height = 0
+  list.style.margin = STRIP_PAD_X
+  return list
+end
+
 local function show_folded_members(inspector, key, bucket)
-  local height = math.min(36 + #bucket.members * 30, 190, math.max(68, math.floor(inspector.height / 2)))
-  local panel = folded_panel(inspector, "ssk_inspector_overflow", bucket.caption, height)
+  local left = inspector.left
+  local previous = left.ssk_inspector_overflow
+  if previous and previous.tags.key == key then
+    if left.ssk_inspector_recipe then
+      left.ssk_inspector_recipe.destroy()
+      previous.visible = true
+    else
+      close_folded_panel(inspector)
+    end
+    return
+  end
+  close_folded_panel(inspector)
+  local material = material_caption(inspector.focus)
+  local context = Loc.join(material, " · ", bucket.column)
+  local panel = folded_panel(inspector, "ssk_inspector_overflow", bucket.caption, context)
   panel.tags = { key = key }
-  local list = panel.add { type = "scroll-pane", name = "ssk_inspector_members", style = "naked_scroll_pane",
-    horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
-  list.style.horizontally_stretchable, list.style.height = true, height - 34
+  left.ssk_bal_root.visible = false
+  local scrolls = (#bucket.members + 1) * ROW_H > inspector.height - FOLDED_HEADER_H - 2 * STRIP_PAD_X
+  local list = folded_list(panel, "ssk_inspector_members", scrolls)
+  local rows = list.add { type = "table", name = "ssk_inspector_rows", style = "ssk_striped_rows", column_count = 1 }
+  rows.style.top_cell_padding, rows.style.bottom_cell_padding, rows.style.vertical_spacing = 0, 0, 0
+  rows.style.left_cell_padding, rows.style.right_cell_padding = 0, 0
+  local row_width = inspector.width - 2 * STRIP_PAD_X - (scrolls and (SCROLLBAR + 8) or 0)
+  local rate_width = math.min(152, math.floor(row_width / 3))
   for i, member in ipairs(bucket.members) do
-    local row = list.add { type = "flow", direction = "horizontal" }
-    row.style.vertical_align, row.style.horizontally_stretchable = "center", true
+    local row = rows.add { type = "flow", direction = "horizontal" }
+    row.style.vertical_align = "center"
+    row.style.width, row.style.height, row.style.horizontal_spacing = row_width, ROW_H, 4
+    row.style.left_padding, row.style.right_padding = 4, 4
     local rate, display = folded_member_rate(member), localised_name(member)
     local tags = member.transport and transport_tags(member.transport, member)
       or { ssk_sk = "inspector_member", key = member.key, kind = member.kind, index = i,
         ssk_card_material = material_key(member) }
     local tooltip = member.transport and transport_tooltip(member.transport, true) or Loc.join(display, "\n", rate)
-    row.add { type = "sprite-button", style = "tool_button", sprite = sprite_for(member), tooltip = tooltip, tags = tags }
+    local icon = row.add { type = "sprite-button", style = "tool_button", sprite = sprite_for(member), tooltip = tooltip, tags = tags }
+    icon.style.width, icon.style.height = 24, 24
     local label = row.add { type = "label", style = "clickable_label", caption = display, tooltip = tooltip, tags = tags }
-    label.style.horizontally_stretchable = true
-    label.style.maximal_width = math.max(60, inspector.width - 180)
+    label.style.horizontally_stretchable, label.style.single_line = true, true
+    label.style.width = row_width - rate_width - (member.mining_target and 68 or 40)
     if member.mining_target then
-      row.add { type = "sprite-button", style = "tool_button", sprite = "utility/search",
+      local mining = row.add { type = "sprite-button", style = "tool_button", sprite = "utility/search",
         tooltip = Loc.join(mining_caption({mining_material = member.mining_target}), "\n", Loc("mining-flow-select")),
         tags = { ssk_sk = "inspector_member", kind = "mining", key = member.mining_target, index = i,
           ssk_card_material = member.mining_target } }
+      mining.style.width, mining.style.height = 24, 24
     end
-    row.add { type = "label", style = "grey_label", caption = rate, ignored_by_interaction = true }.style.left_margin = 8
+    local value = row.add { type = "label", style = "label", caption = rate, tooltip = tooltip }
+    value.style.width, value.style.single_line, value.style.horizontal_align = rate_width, true, "right"
   end
 end
 
-local function show_folded_recipe(inspector, member)
+local function show_folded_recipe(inspector, member, list, bucket)
   local caption = Loc.join(rt(sprite_for(member)), " ", localised_name(member))
-  local height = math.min(142, math.max(82, math.floor(inspector.height / 2)))
-  local panel = folded_panel(inspector, "ssk_inspector_recipe", caption, height)
+  local panel = folded_panel(inspector, "ssk_inspector_recipe", caption, material_caption(inspector.focus),
+    Loc("sankey-back-to", bucket.caption))
   panel.tags = { key = member.key }
-  local pane = panel.add { type = "scroll-pane", style = "naked_scroll_pane",
-    horizontal_scroll_policy = "never", vertical_scroll_policy = "auto-and-reserve-space" }
-  pane.style.horizontally_stretchable, pane.style.height = true, height - 34
+  list.visible = false
+  local pane = folded_list(panel, "ssk_inspector_recipe_detail", true)
   local detail = pane.add { type = "label", style = "label", caption = Loc("sankey-consumes-selected",
     localised_name({key = inspector.focus}), folded_member_rate(member), member.context or "") }
-  detail.style.single_line, detail.style.maximal_width = false, inspector.width - 36
+  detail.style.single_line, detail.style.maximal_width = false, inspector.width - 2 * STRIP_PAD_X - SCROLLBAR
 end
 
 function SK.toolbar_height(us)
@@ -2045,6 +2314,7 @@ function SK.scroll_pane(c)
 end
 
 function SK.pan_to(player, c, us, x, y)
+  if SK.draw_blocks_input(player.index) then return false end
   local st = rstate(player.index, us.view)
   local v = st.viewport
   if not (v and c and c.valid and c.ssk_body and c.ssk_body.ssk_viewport) then return false end
@@ -2056,7 +2326,517 @@ function SK.pan_to(player, c, us, x, y)
   return true
 end
 
-function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph)
+local function update_chart_inspector(inspector, layout, model, us, width, height, player,
+    read_balance, recipe_icons, fresh, drawer_x, inspector_h, work, hidden_drawer)
+  local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
+    recipe_icons=recipe_icons, plot_height=100, recipe_tables=true, player=player, fresh=fresh}
+  options.work, options.hidden_drawer = work, hidden_drawer
+  return render_selection(inspector, layout, us, width, height, player, options, drawer_x, inspector_h)
+end
+
+local DRAW_NODE_THRESHOLD, DRAW_LINK_THRESHOLD = 40, 60
+local CLEAR_WIDGET_BATCH, CLEAR_CAMERA_BATCH = 288, 72
+local WIDGET_RETIRE_PROGRESS = {0.18, 0.28, 0.31, 0.32}
+local MIN_CHART_DISPLAY_TICKS = 150
+
+function SK.draw_pending(index)
+  local draws = storage.sk_draws
+  return draws ~= nil and draws.jobs[index] ~= nil
+end
+
+function SK.draw_blocks_input(index)
+  local draws = storage.sk_draws
+  local job = draws and draws.jobs[index]
+  return job ~= nil and not job.buffered
+end
+
+-- A replacement draws into hidden siblings. Keep the scroll pane itself so
+-- the native scroll offset and the player's current hit targets survive.
+local function retire_layers(index, canvas, side, drawer, camera)
+  if drawer and drawer.valid then drawer.destroy() end
+  local queues = storage.sk_retired or {}
+  local queue = queues[index] or {}
+  local layers = {camera=camera, containers={}}
+  local function hide(element)
+    if not (element and element.valid) then return end
+    element.visible = false
+    element.name = "ssk_retired_" .. (#queue + 1) .. "_" .. element.name
+    layers.containers[#layers.containers + 1] = element
+  end
+  hide(canvas)
+  hide(side)
+  local overview = side and side.valid and side.ssk_overview
+  local map = overview and overview.ssk_overview_map
+  if map then
+    layers.containers[#layers.containers + 1] = map.ssk_overview_nodes
+    layers.containers[#layers.containers + 1] = map.ssk_overview_paths
+  end
+  queue[#queue + 1] = layers
+  queues[index], storage.sk_retired = queue, queues
+end
+
+-- Drain the largest child lists in reverse order before their parent. No
+-- layout, tooltip or model data needs to be retained once the swap is done.
+local function drain_retired(index, immediate)
+  local queues = storage.sk_retired
+  local queue = queues and queues[index]
+  if not queue then return end
+  repeat
+    local layer = queue[#queue]
+    local containers = layer.containers
+    local container = containers[#containers]
+    if container then
+      if container.valid then
+        if not immediate then
+          local children = layer.children or container.children
+          for i = #children, math.max(1, #children - CLEAR_WIDGET_BATCH + 1), -1 do
+            if children[i].valid then children[i].destroy() end
+            children[i] = nil
+          end
+          if #children > 0 then layer.children = children; return end
+        end
+        container.destroy()
+      end
+      containers[#containers], layer.children = nil, nil
+    elseif layer.camera and #layer.camera.objs > 0 then
+      local limit
+      if not immediate then limit = CLEAR_CAMERA_BATCH end
+      Canvas.clear(index, limit, layer.camera)
+    else
+      queue[#queue] = nil
+    end
+  until not immediate or #queue == 0
+  if #queue == 0 then queues[index] = nil end
+  if not next(queues) then storage.sk_retired = nil end
+end
+
+function SK.discard_retired(index, cameras_only)
+  if cameras_only then
+    -- Other tabs reuse the player's camera region immediately. The hidden
+    -- widgets, however, can still be disposed of within the normal budget.
+    for _, layer in ipairs(storage.sk_retired and storage.sk_retired[index] or {}) do
+      if layer.camera then Canvas.clear(index, nil, layer.camera) end
+    end
+    return
+  end
+  drain_retired(index, true)
+end
+
+function SK.cancel_draw(index, replace)
+  local draws = storage.sk_draws
+  local job = draws and draws.jobs[index]
+  if not job then return end
+  draws.jobs[index] = nil
+  if not next(draws.jobs) then storage.sk_draws = nil end
+  if job.progress.valid then job.progress.destroy() end
+  if job.buffered then
+    retire_layers(index, job.canvas, job.side, job.c.valid and job.c.ssk_next_material, job.plot.camera)
+    return
+  end
+  if job.body.valid then job.body.visible = true end
+  if job.drawer and job.c.valid then
+    if job.c.ssk_next_material then job.c.ssk_next_material.destroy() end
+    if job.c.ssk_selected_material then job.c.ssk_selected_material.visible = true end
+  end
+  job.us.render_fingerprint = nil
+  -- A replacement draw can retire the partial widgets in bounded batches.
+  if replace == job.c and job.c.valid then return end
+  job.us.chart_viewport, job.st.viewport = nil, nil
+  job.st.paths, job.st.ribbons, job.st.node_visuals, job.st.chains = nil, {}, {}, nil
+  if job.canvas.valid then job.canvas.clear() end
+  if job.side and job.side.valid then job.side.clear() end
+  if job.drawer and job.c.valid and job.c.ssk_selected_material then job.c.ssk_selected_material.destroy() end
+  Canvas.clear(index)
+end
+
+function SK.cancel_draws()
+  local draws = storage.sk_draws
+  if draws then
+    for index in pairs(draws.jobs) do SK.cancel_draw(index) end
+  end
+  for index in pairs(storage.sk_retired or {}) do SK.discard_retired(index) end
+end
+
+local function chart_readers(player, job)
+  local icons, reader
+  if (job.full_chart and job.nn > 0) or (job.inspector and chart_selection(job.us)) then
+    if job.icons then icons = function(key) return job.icons[key] end
+    else icons = observed_recipe_icons(player, job.us) end
+  end
+  local model = job.model
+  if not job.source and model and model.used and model.rates
+    and (job.nn > 0 or (job.inspector and chart_selection(job.us))) then
+    local read
+    reader = function(key)
+      read = read or Balance.material_reader(job.us.sidx or player.surface.index, model, true, job.balance_snapshot)
+      return read(key)
+    end
+  end
+  return icons, reader
+end
+
+local function finish_chart(player, job, read_balance, recipe_icons)
+  local L, us, st = job.layout, job.us, job.st
+  local chart_w, viewH, zoom = job.chart_w, job.viewH, job.zoom
+  local CW, CH, inner_w, inner_h = job.CW, job.CH, job.inner_w, job.inner_h
+  local canvas, pane, side = job.canvas, job.pane, job.side
+  if job.nn > 0 and not job.managed_scroll
+    and (us.center_pending or (us.neighborhood and (us.centered_focus ~= us.focus or job.full))) then
+    local n = L.nodes[chart_selection(us)]
+    local aw, ah = inner_w, inner_h
+    if not job.sidebar_chart then aw, ah = math.min(chart_w - 26, CW), math.min(viewH - 24, CH) end
+    local mx = n and (n.x + View.NODE_W / 2) * zoom or (us.fit_pending and aw / 2 or job.width / 2)
+    local my = n and (n.y + n.h / 2) * zoom or (us.fit_pending and ah / 2 or job.height / 2)
+    local x = math.max(0, math.min(CW - aw, mx - aw / 2))
+    local y = math.max(0, math.min(CH - ah, my - ah / 2))
+    local anchor = canvas.add{type="empty-widget", ignored_by_interaction=true}
+    place(anchor, x, y, aw, ah)
+    pane.scroll_to_element(anchor)
+    us.center_pending, us.centered_focus = false, us.focus
+    us.fit_pending = nil
+  end
+  if side and job.managed_scroll then
+    side.ssk_overview.ssk_overview_map.ssk_viewport_outline.visible = job.nn > 0
+  end
+  if job.managed_scroll then
+    local previous = us.chart_viewport
+    local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h,
+      reserve_horizontal=job.reserve_horizontal}
+    local x, y = previous and previous.x or 0, previous and previous.y or 0
+    if us.fit_pending or job.nn == 0 then
+      x, y = 0, 0
+    elseif us.center_pending and not us.zoom_pending then
+      local n = L.nodes[chart_selection(us)]
+      x = (n and (n.x + View.NODE_W / 2) * zoom or job.width / 2) - v.w / 2
+      y = (n and (n.y + n.h / 2) * zoom or job.height / 2) - v.h / 2
+    elseif previous and previous.zoom ~= zoom then
+      x = (x + previous.w / 2) * zoom / previous.zoom - v.w / 2
+      y = (y + previous.h / 2) * zoom / previous.zoom - v.h / 2
+    end
+    v.x, v.y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
+    st.viewport, us.chart_viewport = v, v
+    v.content_w, v.content_h, v.has_nodes = L.content_w, L.content_h, job.nn > 0
+    v.map_scale, v.map_x, v.map_y = job.map_scale, job.map_x, job.map_y
+    render_viewport(job.c, st)
+    us.center_pending, us.fit_pending = nil, nil
+  end
+  if job.full_chart then
+    st.completed_canvas, st.surface, st.period = canvas, us.sidx, us.period
+    st.force = ForceScope.view_index(player)
+  end
+  us.zoom_pending, us.render_fingerprint = nil, L.render_fingerprint
+  us.last_order, us.last_lanes, us.last_subs = L.order, L.lane_order, L.sub_order
+end
+
+local function compute_zoom(us, L, source, scalable_chart, chart_w, viewH)
+  local zoom = 1
+  if scalable_chart then
+    zoom = us.chart_zoom or 1
+    local default_fit = source and source.fit_if_readable and us.chart_fit == nil and us.chart_zoom == nil
+    if us.chart_fit or default_fit then
+      zoom = math.min(1, math.max(1, chart_w - 26) / math.max(1, L.content_w),
+        math.max(1, viewH - 12) / math.max(1, L.content_h))
+      local step = math.floor(zoom * 10) / 10
+      if step > 0 then zoom = step end
+      -- Dense modded cells open at reading size. The Fit button still frames the entire network.
+      if default_fit and zoom < 0.7 then zoom = 1 end
+    end
+    us.render_zoom = zoom
+  end
+  return zoom
+end
+
+-- Dimensions depend on the finished geometry, including return routes. Both
+-- immediate views and the scheduled chart apply the same viewport rules.
+local function size_canvas(job, zoom)
+  local L, canvas, pane, body = job.layout, job.canvas, job.pane, job.body
+  local chart_w, viewH, inspector_w = job.chart_w, job.viewH, job.inspector_w
+  local sidebar_chart, drawer = job.sidebar_chart, job.drawer
+  local cell_chart = job.source and job.source.chart_zoom
+  local managed_scroll, reserve_horizontal = job.managed_scroll, job.reserve_horizontal
+  local drawer_x, inspector_h
+  local width = math.ceil(L.content_w * zoom)
+  local height = math.ceil(L.content_h * zoom)
+  local inner_w, inner_h, scroll_x, scroll_y
+  if sidebar_chart then
+    inner_w, inner_h, scroll_x, scroll_y = chart_viewport_size(chart_w, viewH, width, height, reserve_horizontal)
+    if drawer then drawer_x, inspector_h = inner_w - inspector_w, inner_h end
+    if not job.buffered or job.publishing then
+      pane.style.width, pane.style.height = chart_w, viewH
+      pane.horizontal_scroll_policy = (not managed_scroll and scroll_x) and "always" or "never"
+      pane.vertical_scroll_policy = (not managed_scroll and scroll_y) and "always" or "never"
+      if managed_scroll then
+        pane.style.width, pane.style.height = inner_w, inner_h
+        body.ssk_viewport.ssk_scroll_x.visible = scroll_x or reserve_horizontal
+        body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = scroll_y
+      end
+    end
+  else
+    inner_h = viewH - 4
+    inner_w = cell_chart and chart_w - (height > inner_h and SCROLLBAR or 0) or chart_w
+    pane.style.height = viewH
+    pane.horizontal_scroll_policy = width > inner_w and "auto" or "never"
+  end
+  local CW = math.max(inner_w, width)
+  local CH = math.max(inner_h, height)
+  canvas.style.width = CW
+  canvas.style.height = CH
+  job.width, job.height, job.zoom = width, height, zoom
+  job.CW, job.CH, job.inner_w, job.inner_h = CW, CH, inner_w, inner_h
+  job.drawer_x, job.inspector_h = drawer_x, inspector_h
+  job.label_bound = sidebar_chart and math.max(width, chart_w - SCROLLBAR) or CW
+end
+
+local function paint_chart(player, job)
+  local L, us, st = job.layout, job.us, job.st
+  local request = job.layout_request
+  if request then
+    if not View.step_layout(L, us, request) then
+      local progress = request.work and (request.work.progress or 0) or 1
+      job.bar.value = math.max(job.bar.value, 0.18 * progress)
+      return false
+    end
+    local zoom = compute_zoom(us, L, nil, true, job.chart_w, job.viewH)
+    size_canvas(job, zoom)
+    local label = job.zoom_label
+    if label and label.valid then label.caption = SK.zoom_caption(us) end
+    job.zoom_label, job.layout_request = nil, nil
+    job.bar.value = 0.18
+    return false
+  end
+  local recipe_icons, read_balance = chart_readers(player, job)
+  if not job.paint_done then
+    if job.nn > 0 and not job.plot_done then
+      local count, chain = draw(job.canvas, L, us, st, player, job.CW, job.CH, job.zoom, recipe_icons, read_balance,
+        job.detailed_ribbons, job.overview_returns, job.label_bound, job.plot)
+      if job.progress then
+        job.bar.value = 0.36 + 0.46 * (job.plot.progress or 0)
+        if count == nil then return false end
+      end
+      job.plot_done, job.chain = true, chain
+      if job.progress and job.side then return false end
+    end
+    if job.side then
+      local scale, x, y = render_overview(job.side, L, chart_selection(us), st.paths or {}, job.chain,
+        job.sidebar_w, job.viewH, player, job.managed_scroll, job.overview_bands, job.overview_returns, job.map)
+      if job.progress and not scale then
+        job.bar.value = 0.82 + 0.13 * (job.map.progress or 0)
+        return false
+      end
+      job.map_scale, job.map_x, job.map_y = scale, x, y
+    end
+    job.paint_done = true
+    if job.progress and job.inspector then
+      job.bar.value = 0.95
+      job.card = {}
+      return false
+    end
+  end
+  if job.inspector then
+    local pending = update_chart_inspector(job.inspector, L, job.model, us, job.inspector_w, job.viewH, player,
+      read_balance, recipe_icons, not job.only_auto, job.drawer_x, job.inspector_h, job.card, job.progress and job.drawer)
+    if pending == "pending" then return false end
+  end
+  if job.progress then
+    if job.buffered then
+      SK.clear_hover(player.index)
+      local old = Canvas.exchange(player.index, job.plot.camera)
+      retire_layers(player.index, job.pane.ssk_canvas, job.body.ssk_sidebar, nil, old)
+      job.canvas.name, job.canvas.visible = "ssk_canvas", true
+      if job.side then job.side.name, job.side.visible = "ssk_sidebar", true end
+      storage.sk_render[player.index] = st
+      job.publishing = true
+      size_canvas(job, job.zoom)
+    end
+    if job.drawer then
+      local previous = job.c.ssk_selected_material
+      if previous then previous.destroy() end
+      local next_card = job.c.ssk_next_material
+      if next_card then next_card.name, next_card.visible = "ssk_selected_material", not us.settings_open end
+    end
+    job.progress.destroy()
+    job.body.visible = true
+  end
+  finish_chart(player, job, read_balance, recipe_icons)
+  return true
+end
+
+local function enqueue_draw(player, job, width)
+  local c, body = job.c, job.body
+  local progress = c.add{type="flow", name="ssk_chart_drawing", direction="vertical", index=body.get_index_in_parent()}
+  local style = progress.style
+  style.width, style.height, style.vertical_spacing = width, job.viewH, 8
+  style.horizontal_align, style.vertical_align = "center", "center"
+  progress.add{type="label", caption=Loc("sankey-drawing-chart")}
+  local bar = progress.add{type="progressbar", name="ssk_draw_bar", value=0}
+  bar.style.width = math.min(240, width - 32)
+  job.progress, job.bar, job.plot, job.map = progress, bar, {}, {}
+  if job.buffered then
+    progress.visible = false
+    job.plot.camera = Canvas.back_layer(player.index)
+  else
+    body.visible = false
+    if job.drawer and c.ssk_selected_material then c.ssk_selected_material.visible = false end
+  end
+  local model = job.model
+  if model and model.used and model.rates then
+    job.model = {used=model.used, rates=model.rates, residuals=model.residuals, capacity=model.capacity}
+    job.balance_snapshot = {}
+    Balance.material_reader(job.us.sidx or player.surface.index, job.model, true, job.balance_snapshot)
+  end
+  local observed = observed_recipe_icons(player, job.us)
+  job.icons = {}
+  local details = job.layout.details
+  for name in pairs(details and details.rates or {}) do
+    local key = "recipe/" .. name
+    job.icons[key] = observed(key)
+  end
+  for key, node in pairs(job.layout.nodes) do
+    if details and node.kind == "recipe" then RecipeDetails.snapshot_machines(details) end
+    if key:sub(1, 7) == "recipe/" then job.icons[key] = observed(key) end
+  end
+  job.force_index, job.owner_index = ForceScope.view(player).index, player.force.index
+  job.surface_index, job.period = job.us.sidx, job.us.period
+  local resolution = player.display_resolution
+  job.display_width, job.display_height, job.display_scale = resolution.width, resolution.height, player.display_scale
+  job.request_tick = game.tick
+  local draws = storage.sk_draws or {jobs={}, last_player=0}
+  draws.jobs[player.index] = job
+  storage.sk_draws = draws
+end
+
+local function retire_container(job, stage)
+  if stage == 1 then return job.canvas end
+  local overview = job.side and job.side.ssk_overview
+  local map = overview and overview.ssk_overview_map
+  if not map then return end
+  if stage == 2 then return map.ssk_overview_paths end
+  local selected = job.layout.nodes[chart_selection(job.us)]
+  local nodes = map.ssk_overview_nodes
+  if nodes.tags.key ~= (selected and selected.key) then return nodes end
+end
+
+local function prepare_draw(index, job)
+  local stage = job.retire_stage or 1
+  while stage < #WIDGET_RETIRE_PROGRESS do
+    local retire = job.retire
+    if not retire then
+      local container = retire_container(job, stage)
+      if container then
+        -- Fetch the children of only this container. Yield before looking up
+        -- any sibling container, even if this list fits in one batch.
+        retire = container.children
+        job.retire, job.retire_initial = retire, #retire
+      end
+    end
+    if retire then
+      for i = #retire, math.max(1, #retire - CLEAR_WIDGET_BATCH + 1), -1 do
+        local child = retire[i]
+        if child.valid then child.destroy() end
+        retire[i] = nil
+      end
+      local from, to = WIDGET_RETIRE_PROGRESS[stage], WIDGET_RETIRE_PROGRESS[stage + 1]
+      if #retire > 0 then
+        job.bar.value = from + (to - from) * (1 - #retire / job.retire_initial)
+        job.retire_stage = stage
+      else
+        job.bar.value = to
+        job.retire_stage, job.retire, job.retire_initial = stage + 1, nil, nil
+      end
+      return false
+    end
+    stage = stage + 1
+  end
+  job.retire_stage = stage
+  local camera = not job.buffered and storage.canvas and storage.canvas[index]
+  if camera and #camera.objs > 0 then
+    job.retire_camera_initial = job.retire_camera_initial or #camera.objs
+    Canvas.clear(index, CLEAR_CAMERA_BATCH)
+    job.bar.value = 0.32 + (0.36 - 0.32) * (1 - #camera.objs / job.retire_camera_initial)
+    return false
+  end
+  job.prepared = true
+  job.bar.value = 0.36
+  return true
+end
+
+local function draw_force(player, index, job)
+  local us = storage.ui and storage.ui[index]
+  if not (player and player.valid ~= false and player.connected ~= false and player.index == index
+    and us == job.us and us.tab_id == "sankey" and us.sidx == job.surface_index and us.period == job.period
+    and job.c.valid and job.pane.valid and job.canvas.valid and job.body.valid and job.progress.valid
+    and job.bar.valid and (not job.side or job.side.valid) and player.force.index == job.owner_index) then
+    return
+  end
+  local resolution = player.display_resolution
+  if resolution.width ~= job.display_width or resolution.height ~= job.display_height
+    or player.display_scale ~= job.display_scale or (us.spectator_access == true) ~= ForceScope.spectator(player) then
+    return
+  end
+  local force = ForceScope.view(player)
+  if force and force.valid ~= false and force.index == job.force_index
+    and (force == game.forces.player or ForceScope.selectable(force)) then
+    return force
+  end
+end
+
+function SK.can_resume_draw(player, chart)
+  local draws = storage.sk_draws
+  local job = draws and draws.jobs[player.index]
+  return job ~= nil and job.c == chart and draw_force(player, player.index, job) ~= nil
+end
+
+function SK.step_draws(tick)
+  local draws = storage.sk_draws
+  if not draws and not storage.sk_retired then return end
+  if not draws then
+    draws = {jobs={}, last_player=0}
+    storage.sk_draws = draws
+  end
+  if draws.last_tick == tick then return end
+  local first, after
+  local function consider(index)
+    if not first or index < first then first = index end
+    if index > draws.last_player and (not after or index < after) then after = index end
+  end
+  for index, job in pairs(draws.jobs) do
+    if tick > job.request_tick then consider(index) end
+  end
+  for index in pairs(storage.sk_retired or {}) do consider(index) end
+  local index = after or first
+  if not index then
+    if not next(draws.jobs) then storage.sk_draws = nil end
+    return
+  end
+  draws.last_player, draws.last_tick = index, tick
+  local job = draws.jobs[index]
+  if storage.sk_retired and storage.sk_retired[index] and not (job and job.layout_request and tick > job.request_tick) then
+    drain_retired(index)
+    return
+  end
+  local player = game.get_player(index)
+  local force = draw_force(player, index, job)
+  if not force then
+    SK.cancel_draw(index)
+    return
+  end
+  if not job.layout_request and not job.prepared and not prepare_draw(index, job) then return end
+  if not ForceScope.run(force, paint_chart, player, job) then return end
+  job.us.last_staged_draw_tick = tick - job.request_tick >= MIN_CHART_DISPLAY_TICKS and tick or nil
+  draws.jobs[index] = nil
+  if not next(draws.jobs) and not storage.sk_retired then storage.sk_draws = nil end
+  return player
+end
+
+function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph, balance_left, staged)
+  if SK.draw_pending(player.index) then
+    if only_auto and not full then return end
+    SK.cancel_draw(player.index, c)
+  end
+  if staged and only_auto and not full and us.last_staged_draw_tick
+    and game.tick - us.last_staged_draw_tick < MIN_CHART_DISPLAY_TICKS then
+    return
+  end
   local st = rstate(player.index, us.view)
   local folded = st.folded_inspector
   if folded then
@@ -2064,7 +2844,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       close_folded_panel(folded)
       st.folded_inspector = nil
       SK.clear_hover(player.index)
-    elseif only_auto and not full and not refresh_graph and (c.ssk_inspector_overflow or c.ssk_inspector_recipe) then
+    elseif only_auto and not full and not refresh_graph and folded.left.ssk_inspector_overflow then
       return
     end
   end
@@ -2195,18 +2975,12 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     if layout_changed then us.layout_snapshot = nil end
     us.chart_layout_width, us.chart_layout_height = layout_w, layout_height
   end
+  local defer = staged and full_chart and not game.tick_paused
+    and {nodes=DRAW_NODE_THRESHOLD, links=DRAW_LINK_THRESHOLD}
   local L, model, unchanged = View.build(player, us, layout_w, layout_height, source,
-    only_auto and not full and not layout_changed and #canvas.children > 0)
+    only_auto and not full and not layout_changed and (st.completed_canvas == canvas or #canvas.children > 0), defer)
   local inspector = expanded and (side or c)
   local drawer_x, inspector_h
-  local function position_drawer(inner_w, inner_h)
-    if drawer then drawer_x, inspector_h = inner_w - inspector_w, inner_h end
-  end
-  local function update_inspector(layout, read_balance, recipe_icons, fresh)
-    local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
-      recipe_icons=recipe_icons, plot_height=100, recipe_tables=true, player=player, fresh=fresh}
-    render_selection(inspector, layout, us, inspector_w, viewH, player, options, drawer_x, inspector_h)
-  end
   if not L then
     -- The history clock advances even when every rate and ribbon on the chart is unchanged.
     local summary = inspector and inspector.ssk_selected_material
@@ -2215,17 +2989,18 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     if unchanged and body and body.tags.tick ~= math.floor(game.tick / 300) then
       if drawer then
         local v = managed_scroll and us.chart_viewport
-        position_drawer(v and v.w or pane.style.width - (pane.vertical_scroll_policy == "always" and SCROLLBAR or 0),
-          v and v.h or pane.style.height - (pane.horizontal_scroll_policy == "always" and SCROLLBAR or 0))
+        drawer_x = (v and v.w or pane.style.width - (pane.vertical_scroll_policy == "always" and SCROLLBAR or 0)) - inspector_w
+        inspector_h = v and v.h or pane.style.height - (pane.horizontal_scroll_policy == "always" and SCROLLBAR or 0)
       end
-      update_inspector(unchanged, nil, observed_recipe_icons(player, us), false)
+      update_chart_inspector(inspector, unchanged, model, us, inspector_w, viewH, player,
+        nil, observed_recipe_icons(player, us), false, drawer_x, inspector_h)
     end
     return
   end
   close_folded_panel(st.folded_inspector)
   st.folded_inspector = nil
   local size_changed = us.oversized ~= (L.budget ~= nil)
-  us.oversized, us.render_fingerprint = L.budget ~= nil, L.render_fingerprint
+  us.oversized = L.budget ~= nil
   local notice = c.ssk_size_notice
   if full_chart then
     if notice then notice.destroy() end
@@ -2240,20 +3015,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
       viewH = math.max(100, viewH - 24)
     end
   end
-  local zoom = 1
-  if scalable_chart then
-    zoom = us.chart_zoom or 1
-    local default_fit = source and source.fit_if_readable and us.chart_fit == nil and us.chart_zoom == nil
-    if us.chart_fit or default_fit then
-      zoom = math.min(1, math.max(1, chart_w - 26) / math.max(1, L.content_w),
-        math.max(1, viewH - 12) / math.max(1, L.content_h))
-      local step = math.floor(zoom * 10) / 10
-      if step > 0 then zoom = step end
-      -- Dense modded cells open at reading size. The Fit button still frames the entire network.
-      if default_fit and zoom < 0.7 then zoom = 1 end
-    end
-    us.render_zoom = zoom
-  end
+  local layout_request = defer and defer.request
+  local zoom = layout_request and (us.render_zoom or us.chart_zoom or 1)
+    or compute_zoom(us, L, source, scalable_chart, chart_w, viewH)
   local strip = c.ssk_bar.ssk_toolbar_strip
   local rows = strip and strip.ssk_toolbar_rows
   local compact = rows and rows.ssk_toolbar_compact
@@ -2280,58 +3044,58 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     update_size_notice(notice, L.budget)
     middle.tooltip = L.budget and Loc.join(notice.caption, "\n", notice.tooltip) or nil
   end
-  us.last_order = L.order
-  us.last_lanes = L.lane_order
-  us.last_subs = L.sub_order
-
-  canvas.clear()
-  local width = math.ceil(L.content_w * zoom)
-  local height = math.ceil(L.content_h * zoom)
-  local inner_w, inner_h, scroll_x, scroll_y
-  if sidebar_chart then
-    inner_w, inner_h, scroll_x, scroll_y = chart_viewport_size(chart_w, viewH, width, height, reserve_horizontal)
-    position_drawer(inner_w, inner_h)
-    pane.style.width, pane.style.height = chart_w, viewH
-    pane.horizontal_scroll_policy = (not managed_scroll and scroll_x) and "always" or "never"
-    pane.vertical_scroll_policy = (not managed_scroll and scroll_y) and "always" or "never"
-    if managed_scroll then
-      pane.style.width, pane.style.height = inner_w, inner_h
-      body.ssk_viewport.ssk_scroll_x.visible = scroll_x or reserve_horizontal
-      body.ssk_viewport.ssk_viewport_row.ssk_scroll_y.visible = scroll_y
-    end
-  else
-    inner_h = viewH - 4
-    inner_w = cell_chart and chart_w - (height > inner_h and SCROLLBAR or 0) or chart_w
-    pane.style.height = viewH
-    pane.horizontal_scroll_policy = width > inner_w and "auto" or "never"
-  end
-  local CW = math.max(inner_w, width)
-  local CH = math.max(inner_h, height)
-  canvas.style.width = CW
-  canvas.style.height = CH
   local nn = 0
   local buckets = {}
   for _, n in pairs(L.nodes) do
     nn = nn + 1
-    if n.folded_members then buckets[n.key] = { caption = n.caption, members = n.folded_members } end
+    if n.folded_members and balance_left then
+      local distance = (L.center_ci or 2) - n.ci
+      local column = distance < 0 and Loc("sankey-used-by")
+        or distance == 1 and Loc("sankey-materials") or Loc("sankey-inputs-2", distance)
+      buckets[n.key] = { caption = n.caption, members = n.folded_members, column = column }
+    end
   end
   if next(buckets) then
-    st.folded_inspector = { parent = c, pane = pane, focus = us.focus, period = us.period,
+    local size = balance_left.style
+    st.folded_inspector = { parent = c, pane = pane, left = balance_left, focus = us.focus, period = us.period,
       surface = us.sidx or player.surface.index, force = ForceScope.view_index(player),
-      width = inner_w - 8, height = viewH, buckets = buckets }
+      width = size.minimal_width, height = size.minimal_height, buckets = buckets }
   end
-  local recipe_icons = (full_chart and nn > 0 or inspector and chart_selection(us)) and observed_recipe_icons(player, us)
-  local paths = {}
-  local overview_returns = overview_bands and {} or nil
-  local chain
-  st.viewport = nil
-  if sidebar_chart and not managed_scroll then us.chart_viewport = nil end
-  local read_balance
-  if not source and model and model.used and model.rates and (nn > 0 or (inspector and chart_selection(us))) then
-    read_balance = Balance.material_reader(us.sidx or player.surface.index, model, true)
+  local buffered = layout_request and st.completed_canvas == canvas and st.surface == us.sidx
+    and st.period == us.period and st.force == ForceScope.view_index(player)
+  if buffered then
+    st = {ribbons={}}
+    canvas = pane.add{type="flow", name="ssk_next_canvas", direction="vertical"}
+    canvas.style.vertical_spacing, canvas.visible = 0, false
+    if side then
+      side = body.add{type="flow", name="ssk_next_sidebar", direction="vertical"}
+      side.visible = false
+      inspector = side
+    end
+  else
+    st.viewport, st.completed_canvas = nil, nil
+    if sidebar_chart and not managed_scroll then us.chart_viewport = nil end
   end
+  if side then
+    side.style.width, side.style.height, side.style.vertical_spacing = sidebar_w, viewH, 8
+  end
+  local job = {c=c, body=body, pane=pane, canvas=canvas, side=side, inspector=inspector, us=us, st=st,
+    full_chart=full_chart, sidebar_chart=sidebar_chart, drawer=drawer, full=full, only_auto=only_auto,
+    source=source, model=model, layout=L, nn=nn, layout_request=layout_request, buffered=buffered,
+    chart_w=chart_w, viewH=viewH, inspector_w=inspector_w, sidebar_w=sidebar_w,
+    detailed_ribbons=detailed_ribbons, managed_scroll=managed_scroll, reserve_horizontal=reserve_horizontal,
+    overview_bands=overview_bands, overview_returns=overview_bands and {} or nil}
+  if layout_request then
+    local actions = controls and controls.ssk_toolbar_actions
+    job.zoom_label = actions and actions.ssk_zoom
+    enqueue_draw(player, job, W)
+    return
+  end
+  size_canvas(job, zoom)
+  canvas.clear()
   if nn == 0 then
     Canvas.clear(player.index)
+    st.paths = nil
     local caption = (L.seconds < 2)
       and Loc("sankey-collecting-data-rates-appear-after-the-first")
       or Loc("sankey-nothing-to-show-for-this-preset-scope")
@@ -2340,66 +3104,15 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     end
     local l = canvas.add { type = "label", caption = source and source.empty or caption }
     l.style.single_line = false
-    local empty_width = (sidebar_chart and inner_w or chart_w) - 48
-    if drawer_x and chart_selection(us) and not us.settings_open then
-      empty_width = drawer_x - 32
+    local empty_width = (sidebar_chart and job.inner_w or chart_w) - 48
+    if job.drawer_x and chart_selection(us) and not us.settings_open then
+      empty_width = job.drawer_x - 32
       l.visible = empty_width >= 100
     end
     place(l, 24, 40, math.max(100, empty_width), 80)
-  else
-    local label_bound = sidebar_chart and math.max(width, chart_w - SCROLLBAR) or CW
-    local _, selection = draw(canvas, L, us, st, player, CW, CH, zoom, recipe_icons, read_balance,
-      detailed_ribbons, overview_returns, label_bound)
-    chain = selection
-    paths = st.paths
-    if not managed_scroll and (us.center_pending or (us.neighborhood and (us.centered_focus ~= us.focus or full))) then
-      local n=L.nodes[chart_selection(us)]
-      do
-        local aw, ah = inner_w, inner_h
-        if not sidebar_chart then aw, ah = math.min(chart_w-26,CW), math.min(viewH-24,CH) end
-        local mx=n and (n.x+View.NODE_W/2)*zoom or (us.fit_pending and aw/2 or width/2)
-        local my=n and (n.y+n.h/2)*zoom or (us.fit_pending and ah/2 or height/2)
-        local x=math.max(0,math.min(CW-aw,mx-aw/2))
-        local y=math.max(0,math.min(CH-ah,my-ah/2))
-        local anchor=canvas.add{type="empty-widget", ignored_by_interaction=true}
-        place(anchor,x,y,aw,ah)
-        pane.scroll_to_element(anchor)
-      end
-      us.center_pending,us.centered_focus=false,us.focus
-      us.fit_pending=nil
-    end
   end
-  local map_scale, map_x, map_y
-  if side then
-    side.style.width, side.style.height, side.style.vertical_spacing = sidebar_w, viewH, 8
-    map_scale, map_x, map_y = render_overview(side, L, chart_selection(us), paths, chain, sidebar_w, viewH, player,
-      managed_scroll, overview_bands, overview_returns)
-    if managed_scroll then side.ssk_overview.ssk_overview_map.ssk_viewport_outline.visible = nn > 0 end
-  end
-  if managed_scroll then
-    local previous = us.chart_viewport
-    local v = {w=inner_w, h=inner_h, zoom=zoom, max_x=CW-inner_w, max_y=CH-inner_h,
-      reserve_horizontal=reserve_horizontal}
-    local x, y = previous and previous.x or 0, previous and previous.y or 0
-    if us.fit_pending or nn == 0 then
-      x, y = 0, 0
-    elseif us.center_pending and not us.zoom_pending then
-      local n = L.nodes[chart_selection(us)]
-      x = (n and (n.x + View.NODE_W / 2) * zoom or width / 2) - v.w / 2
-      y = (n and (n.y + n.h / 2) * zoom or height / 2) - v.h / 2
-    elseif previous and previous.zoom ~= zoom then
-      x = (x + previous.w / 2) * zoom / previous.zoom - v.w / 2
-      y = (y + previous.h / 2) * zoom / previous.zoom - v.h / 2
-    end
-    v.x, v.y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
-    st.viewport, us.chart_viewport = v, v
-    v.content_w, v.content_h, v.has_nodes = L.content_w, L.content_h, nn > 0
-    v.map_scale, v.map_x, v.map_y = map_scale, map_x, map_y
-    render_viewport(c, st)
-    us.center_pending, us.fit_pending = nil, nil
-  end
-  if inspector then update_inspector(L, read_balance, recipe_icons, not only_auto) end
-  us.zoom_pending = nil
+  paint_chart(player, job)
+  if staged then us.last_staged_draw_tick = nil end
 end
 
 ---------------------------------------------------------------------------
@@ -2488,24 +3201,33 @@ function SK.on_click(e, us)
   SK.defaults(us)
   local player = game.get_player(e.player_index)
   local pi = player.index
-  if a == "inspector_folded" or a == "inspector_member" or a == "inspector_close" then
+  if a == "inspector_folded" or a == "inspector_member" or a == "inspector_close" or a == "inspector_back" then
     local inspector = us.neighborhood and rstate(pi, us.view).folded_inspector
     if not folded_scope_matches(inspector, player, us) then return "none" end
+    local left = inspector.left
+    local list, recipe = left.ssk_inspector_overflow, left.ssk_inspector_recipe
+    local target = a == "inspector_folded" and inspector.parent
+      or a == "inspector_member" and not recipe and list
+      or a == "inspector_back" and recipe
+      or a == "inspector_close" and (recipe or list)
+    if not target then return "none" end
     local ancestor = e.element
-    while ancestor and ancestor ~= inspector.parent do ancestor = ancestor.parent end
+    while ancestor and ancestor ~= target do ancestor = ancestor.parent end
     if not ancestor then return "none" end
     if a == "inspector_close" then
       close_folded_panel(inspector)
+    elseif a == "inspector_back" then
+      recipe.destroy()
+      list.visible = true
     elseif a == "inspector_folded" then
       local bucket = inspector.buckets[tags.key]
       if bucket then show_folded_members(inspector, tags.key, bucket) end
     else
-      local panel = inspector.parent.ssk_inspector_overflow
-      local bucket = panel and inspector.buckets[panel.tags.key]
+      local bucket = inspector.buckets[list.tags.key]
       local member = bucket and bucket.members[tags.index]
       if member and member.key == tags.key then
         if member.kind == "recipe" then
-          show_folded_recipe(inspector, member)
+          show_folded_recipe(inspector, member, list, bucket)
         else
           local key = tags.kind == "mining" and member.mining_target or material_key(member)
           close_folded_panel(inspector)
@@ -2694,6 +3416,7 @@ end
 function SK.on_hover(e, entering)
   local tags = e.element.valid and e.element.tags
   if not tags or (tags.ssk_sk ~= "node" and tags.ssk_sk ~= "ribbon" and tags.ssk_sk ~= "inspector_folded") then return false end
+  if SK.draw_blocks_input(e.player_index) then return true end
   -- Hover events are player/tick events. The saved element reference must also
   -- survive a script reload, since it controls deterministic GUI rebuilds.
   storage.sk_hover=storage.sk_hover or {}
