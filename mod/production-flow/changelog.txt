@@ -1,4 +1,17 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.19
+Date: 2026-12-11
+  Features:
+    - Open a mined material's rate card to compare the current patch estimate with measured production. Check drills, mining fluid, reserves and depletion time or average yield. Browse additional patches and jump to any listed patch on the map.
+    - Trace measured mining in Full Sankey, Groups and Focus. Source bars match the ore colour. Hover to see the rate, drills and required fluid.
+  Gui:
+    - Open +N others in Balance Flow to browse hidden connections. Select a material to follow it or open a recipe to see what it consumes.
+    - Show or hide the overview and details together in Focus and Full Sankey. Both panels sit flush against the chart.
+    - Ores mined mainly by drills appear at the start of the chart or after their required fluid. Recycling recipes feed back into them along return lines that avoid labels where space allows.
+    - Space Exploration Transfers Flow opens on items and remembers your choice.
+  Bugfixes:
+    - Balance Flow divides shared ingredients among products by their share of output. Material colours stay consistent and lines spread out between columns.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.18
 Date: 2026-12-01
   Features:
