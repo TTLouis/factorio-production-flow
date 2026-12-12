@@ -35,7 +35,10 @@ local function scroll_input(s)
     local panel=window.ssk_inner.ssk_tabs.content_sankey.ssk_chart
     local pane=SK.scroll_pane(panel)
     local map=panel.ssk_body.ssk_sidebar.ssk_overview.ssk_overview_map
-    assert(pane.vertical_scroll_policy=='auto-and-reserve-space' and pane.horizontal_scroll_policy=='auto',
+    local canvas=pane.ssk_canvas
+    assert(canvas.style.minimal_width>pane.style.minimal_width and canvas.style.minimal_height>pane.style.minimal_height,
+      'Native scrollbar fixture must still overflow on both axes after opting out')
+    assert(pane.vertical_scroll_policy=='always' and pane.horizontal_scroll_policy=='always',
       'Native scrolling must own both axes after opting out')
     assert(not panel.ssk_body.ssk_viewport and not map.ssk_viewport_outline,
       'Disabled view must keep the overview without a viewport box')
@@ -191,6 +194,11 @@ local function scroll_input(s)
       'Disabling the setting changed another player preference')
     set_overview(true)
     assert(chart.chart_viewport and p.gui.screen.ssk_main==frame,'Enabling must restore the viewport')
+    local pane=SK.scroll_pane(frame.ssk_inner.ssk_tabs.content_sankey.ssk_chart)
+    assert(pane.vertical_scroll_policy=='never' and pane.horizontal_scroll_policy=='never',
+      'Re-enabling the managed viewport must disable both native scrollbars')
+    assert(p.gui.screen.ssk_scroll_thumb_x and p.gui.screen.ssk_scroll_thumb_y,
+      'Re-enabling the managed viewport must restore both custom scrollbar targets')
     UI.close(p)
     sim.move_cursor{position={x=0,y=0},speed=10000}
   elseif index==30 then
