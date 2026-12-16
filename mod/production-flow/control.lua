@@ -163,7 +163,7 @@ end)
 ---------------------------------------------------------------------------
 local build_filter = { {filter="type",type="container"}, {filter="type",type="logistic-container"},
   {filter="type",type="temporary-container"}, {filter="type",type="cargo-landing-pad"}, {filter="type",type="space-platform-hub"},
-  {filter="type",type="mining-drill"} }
+  {filter="type",type="storage-tank"}, {filter="type",type="mining-drill"} }
 for _, t in ipairs(Sampler.TYPES) do build_filter[#build_filter + 1] = { filter = "type", type = t } end
 
 -- The original registry also detects eventless changes of entity ownership.

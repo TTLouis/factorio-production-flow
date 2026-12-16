@@ -152,6 +152,37 @@ local function cell_material_amounts(graph, key)
   return made, used
 end
 
+local function cell_crafts(sample, shared)
+  if not sample then return 0, 0 end
+  local normal = Sampler.normal_crafts(sample)
+  if not shared then return normal, sample.c - normal end
+  local count = sample.c - shared.c
+  if count <= 1e-9 then return 0, 0 end
+  normal = math.max(0, normal - Sampler.normal_crafts(shared))
+  return normal, math.max(0, count - normal)
+end
+
+local function cell_material_totals(source, bin, id, outputs, inputs, recipes, exclusive)
+  local samples = bin.cell and bin.cell[id]
+  local shared = exclusive and bin.cell_shared and bin.cell_shared[id]
+  local made, used, estimates = 0, 0, {}
+  if samples then
+    for name, amount in pairs(outputs) do
+      local normal, bonus = cell_crafts(samples[name], shared and shared[name])
+      made = made + normal * amount.normal + bonus * amount.bonus
+    end
+    for name, amount in pairs(inputs) do
+      local normal = cell_crafts(samples[name], shared and shared[name])
+      used = used + normal * amount
+      local recipe = recipes and recipes[name]
+      if recipe and normal > 0 then
+        estimates[recipe.key] = (estimates[recipe.key] or 0) + normal * recipe.amount
+      end
+    end
+  end
+  source.made, source.used, source.estimates = made, used, estimates
+end
+
 -- The pinned card needs rates only. Read the same recorded coverage as
 -- History, without computing stock estimates or recipe usage bands.
 function H.card_rates(sidx, period, key, cell)
@@ -167,22 +198,7 @@ function H.card_rates(sidx, period, key, cell)
     if source.known then
       if cell then
         source.first = math.max(source.first, since)
-        local samples = source.bin.cell and source.bin.cell[cell.id]
-        local made, used = 0, 0
-        if samples then
-          for name, amount in pairs(outputs) do
-            local sample = samples[name]
-            if sample then
-              local normal = Sampler.normal_crafts(sample)
-              made = made + normal * amount.normal + (sample.c - normal) * amount.bonus
-            end
-          end
-          for name, amount in pairs(inputs) do
-            local sample = samples[name]
-            if sample then used = used + Sampler.normal_crafts(sample) * amount end
-          end
-        end
-        source.made, source.used, source.estimates = made, used, {}
+        cell_material_totals(source, source.bin, cell.id, outputs, inputs)
       else
         material_totals(source, sidx, key)
       end
@@ -260,6 +276,18 @@ local function rolling_points(points, window_ticks)
     end
   end
   return rolling
+end
+
+local function add_rolling(result, points)
+  local rolling = rolling_points(points, result.rolling_seconds * TICKS_PER_SECOND)
+  local has_other = false
+  result.rolling_points = {}
+  for i = #points - #result.points + 1, #points do
+    local point = rolling[i]
+    result.rolling_points[#result.rolling_points + 1] = point
+    has_other = has_other or point.uses and (point.uses[H.OTHER] or 0) > 1e-9
+  end
+  return has_other
 end
 
 local function stock_count(snap, sidx, key)
@@ -494,22 +522,27 @@ local function stock_points(result, sources, scans, sidx, key)
   end
 end
 
----Return bounded rate buckets and chest stock for one material. Times use game
----ticks; made, used, net and usage bands are rates per second. A missing rate is
----a gap. Stock comes from scans or rate-based estimates, including after the latest scan.
-function H.build(sidx, period, key)
-  local force_data = ForceScope.data()
+local function history_window(period, stock_supported)
   local requested = period and period > 0 and period or settings.global["ssk-window-seconds"].value
   local now = game.tick
   local result = { start_tick = now - requested * TICKS_PER_SECOND, end_tick = now, seconds = 0,
     bucket_seconds = math.ceil(requested / MAX_BUCKETS), points = {}, usage_keys = {}, stock = {},
-    stock_supported = key:sub(1, 5) == "item/" }
-  local scans = result.stock_supported and force_data.stock_basis == "physical-storage-v2" and force_data.stock or {}
+    stock_supported = stock_supported }
   local rate_start_tick = result.start_tick
   if requested >= ROLLING_MIN_PERIOD then
     result.rolling_seconds = result.bucket_seconds * ROLLING_BUCKETS
     rate_start_tick = rate_start_tick - result.rolling_seconds * TICKS_PER_SECOND
   end
+  return result, rate_start_tick
+end
+
+-- Measured surface rates and stock from scans or estimates. Times are game
+-- ticks, and missing rate buckets remain gaps in the chart.
+function H.build(sidx, period, key)
+  local force_data = ForceScope.data()
+  local result, rate_start_tick = history_window(period, key:sub(1, 5) == "item/")
+  local now = result.end_tick
+  local scans = result.stock_supported and force_data.stock_basis == "physical-storage-v2" and force_data.stock or {}
   local start_tick = result.start_tick
   -- A scan just before the visible range can still anchor estimates in it.
   for i = #scans, 1, -1 do
@@ -546,17 +579,177 @@ function H.build(sidx, period, key)
       points = rate_points(result, lookback, lab_input, rate_start_tick)
       group_uses(points, result.usage_keys)
     end
-    local rolling = rolling_points(points, result.rolling_seconds * TICKS_PER_SECOND)
-    result.rolling_points = {}
-    for i = #points - #result.points + 1, #points do
-      local point = rolling[i]
-      result.rolling_points[#result.rolling_points + 1] = point
-      has_other = has_other or point.uses and (point.uses[H.OTHER] or 0) > 1e-9
-    end
+    has_other = add_rolling(result, points) or has_other
   end
   if has_other then result.usage_keys[#result.usage_keys + 1] = H.OTHER end
   result.stock_events=stock_events(result,scans,sidx,key,start_tick,now)
   stock_points(result, sources, scans, sidx, key)
+  return result
+end
+
+local function cell_source_duration(source, sidx, since)
+  local runs = source.bin.coverage and source.bin.coverage[sidx]
+  if not runs then return source.last - math.max(source.first, since) end
+  local duration = 0
+  for i = 1, #runs, 2 do
+    local first, last = runs[i] * TICKS_PER_SECOND, runs[i + 1] * TICKS_PER_SECOND
+    duration = duration + math.max(0, last - math.max(first, since))
+  end
+  return duration
+end
+
+local function cell_history_sources(cell, first, last, outputs, inputs, recipes)
+  local result, bins = {}, {}
+  local surface, since = cell.surface_index, cell.since or 0
+  if not surface or math.max(first, since) >= last then return result end
+  for _, source in ipairs(Sampler.history_sources(surface, math.max(first, since), last, false)) do
+    local left = math.max(source.first, since)
+    if source.known and source.last > left then
+      local bin = source.bin
+      local sample = bins[bin]
+      if not sample then
+        -- A coarse bin records only crafts after the cell was created. Weight
+        -- its counts over that coverage, including runs outside the view.
+        sample = {duration = cell_source_duration(source, surface, since)}
+        cell_material_totals(sample, bin, cell.id, outputs, inputs, recipes, true)
+        bins[bin] = sample
+      end
+      if sample.duration > 0 then
+        result[#result + 1] = {first = left, last = source.last, duration = sample.duration, known = true,
+          made = sample.made, used = sample.used, estimates = sample.estimates, fine = not bin.secs}
+      end
+    end
+  end
+  return result
+end
+
+local function cell_poll(result)
+  local data = ForceScope.data()
+  local cycle = data.cycle
+  local ticks, read_end = cycle and cycle.last, result.end_tick
+  if type(ticks) ~= "number" or ticks <= 0 then
+    -- A registry rebuild can reset the measured interval while saved bins remain.
+    local budget = settings.global["ssk-entities-per-tick"]
+    if not data.mlist or not budget or budget.value <= 0 then return end
+    ticks = #data.mlist / budget.value
+    -- First visits after rebuilding may only have a fraction of a pass's delta.
+    if cycle and cycle.start then read_end = math.min(read_end, cycle.start) end
+  end
+  if ticks > TICKS_PER_SECOND
+      and (not result.rolling_seconds or ticks * 2 >= result.bucket_seconds * TICKS_PER_SECOND) then
+    return ticks, math.floor(read_end / TICKS_PER_SECOND) * TICKS_PER_SECOND
+  end
+end
+
+-- Fine bins put the entire counter delta in the second the machine was read.
+-- Spread it backward over one registry pass for plotting, bounded by continuous
+-- coverage. Partial edges retain the full denominator so they cannot spike.
+local function spread_cell_run(result, sources, first, last, poll_ticks, read_end)
+  local left, right = sources[first].first, sources[last].last
+  local plot_end = right
+  if last == #sources and right > read_end - poll_ticks then
+    -- Machines read at different points in the pass can still be missing from
+    -- its latest spans. A full pass without any activity confirms idle instead.
+    local complete = right - poll_ticks
+    for i = last, first, -1 do
+      local source = sources[i]
+      if source.last <= complete then break end
+      if source.made > 0 or source.used > 0 then plot_end = complete; break end
+    end
+  end
+
+  local events, times = {}, {}
+  local function change(tick, source, weight)
+    local event = events[tick]
+    if not event then
+      event = {made = 0, used = 0, estimates = {}}
+      events[tick] = event
+      times[#times + 1] = tick
+    end
+    if source then
+      event.made = event.made + source.made * weight
+      event.used = event.used + source.used * weight
+      add_weighted_rates(event.estimates, source.estimates, weight)
+    end
+  end
+  change(left)
+  change(right)
+  for i = first, last do
+    local source = sources[i]
+    if source.made > 0 or source.used > 0 then
+      local weight = (source.last - source.first) / source.duration / poll_ticks
+      change(math.max(left, source.last - poll_ticks), source, weight)
+      change(source.last, source, -weight)
+    end
+  end
+  table.sort(times)
+  local made, used, rates = 0, 0, {}
+  for i = 1, #times - 1 do
+    local at = times[i]
+    if at >= plot_end then break end
+    local following = math.min(times[i + 1], plot_end)
+    local event, duration = events[at], following - at
+    made, used = made + event.made, used + event.used
+    add_weighted_rates(rates, event.estimates, 1)
+    local estimates = {}
+    for key, rate in pairs(rates) do
+      if rate > 1e-12 then estimates[key] = rate * duration end
+    end
+    result[#result + 1] = {first = at, last = following, known = true, duration = duration,
+      made = math.max(0, made) * duration, used = math.max(0, used) * duration, estimates = estimates}
+  end
+end
+
+local function spread_cell_sources(sources, poll_ticks, read_end)
+  local result, i = {}, 1
+  while i <= #sources do
+    local source = sources[i]
+    if source.fine then
+      local last = i
+      while sources[last + 1] and sources[last + 1].fine and sources[last].last == sources[last + 1].first do
+        last = last + 1
+      end
+      spread_cell_run(result, sources, i, last, poll_ticks, read_end)
+      i = last + 1
+    else
+      result[#result + 1], i = source, i + 1
+    end
+  end
+  return result
+end
+
+-- An individual production cell's recorded crafts, with no surface stock or
+-- transport data. Shared crafts use the same exclusive attribution as Balance.
+function H.cell_history(period, key, cell)
+  local result, rate_start_tick = history_window(period, false)
+  local outputs, inputs = cell_material_amounts(Graph.get(), key)
+  local recipes = candidate_recipes(key)
+  local sources = cell_history_sources(cell, result.start_tick, result.end_tick, outputs, inputs, recipes)
+  result.points, result.usage_totals, result.seconds = rate_points(result, sources, nil, result.start_tick)
+  result.usage_keys = ranked_uses(result.usage_totals)
+  local has_other = group_uses(result.points, result.usage_keys, result.usage_totals)
+  local plot_points = result.points
+  local poll_ticks, read_end = cell_poll(result)
+  if poll_ticks then
+    -- Keep measured bucket totals for the summary and use the allocation only
+    -- for the plot and its tooltips. Include the preceding pass at the left edge.
+    local detailed = cell_history_sources(cell, rate_start_tick - poll_ticks, read_end, outputs, inputs, recipes)
+    local spread = spread_cell_sources(detailed, poll_ticks, read_end)
+    plot_points = rate_points(result, spread, nil, rate_start_tick)
+    has_other = group_uses(plot_points, result.usage_keys) or has_other
+  elseif result.rolling_seconds and (cell.since or 0) < result.start_tick then
+    local lookback = cell_history_sources(cell, rate_start_tick, result.end_tick, outputs, inputs, recipes)
+    if lookback[1] and lookback[1].first < result.start_tick then
+      plot_points = rate_points(result, lookback, nil, rate_start_tick)
+      group_uses(plot_points, result.usage_keys)
+    end
+  end
+  if result.rolling_seconds then
+    has_other = add_rolling(result, plot_points) or has_other
+  elseif poll_ticks then
+    result.rolling_points = plot_points
+  end
+  if has_other then result.usage_keys[#result.usage_keys + 1] = H.OTHER end
   return result
 end
 

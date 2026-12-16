@@ -339,6 +339,25 @@ function Rail.summary(unit, from_tick)
   return Rail.sorted(loaded), Rail.sorted(unloaded), truncated
 end
 
+function Rail.cargo_directions(unit)
+  local rail = ForceScope.data().cell_rail
+  local history = rail and rail.history[unit]
+  local directions = {}
+  if not history then return directions end
+  local function observe(items, role)
+    for _, item in ipairs(items) do
+      local key = item.kind .. "/" .. item.name
+      local previous = directions[key]
+      directions[key] = (previous == nil or previous == role) and role or false
+    end
+  end
+  for _, visit in pairs(history.rows) do
+    observe(visit.unloaded, "import")
+    observe(visit.loaded, "export")
+  end
+  return directions
+end
+
 function Rail.traffic(stops, surface, force, selected_stop)
   local status, targets = {}, {}
   for unit, stop in pairs(stops) do

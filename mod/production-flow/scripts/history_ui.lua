@@ -128,7 +128,7 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
   scroll.style.height = scroll_height
   scroll.style.margin = SCROLL_INSET
   local body = scroll.add { type = "flow", name = "ssk_history_body", direction = "vertical",
-    tags = { ssk_history_layout = "flush_header" } }
+    tags = { ssk_history_layout = "scoped_heading" } }
   body.style.width = chart_width
   -- Match the reserved scrollbar width on the left so plot gutters stay even.
   body.style.left_margin = SCROLLBAR_WIDTH
@@ -136,7 +136,7 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
   body.style.vertical_spacing = 4
 
   local rate = row(body, "ssk_history_rate_title")
-  label(rate, nil, Loc("history-rate-history"), "caption_label")
+  label(rate, "ssk_history_rate_caption", Loc("history-rate-history"), "caption_label")
   spacer(rate)
   small(rate, "ssk_history_rate_legend", "")
   body.add { type = "flow", name = "ssk_history_rate_plot", direction = "vertical" }
@@ -174,7 +174,7 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
 
   body.add { type = "line", direction = "horizontal" }
   local stock = row(body, "ssk_history_stock_title")
-  label(stock, nil, Loc("help-chest-stock"), "caption_label")
+  label(stock, "ssk_history_stock_caption", Loc("help-chest-stock"), "caption_label")
   spacer(stock)
   small(stock, "ssk_history_stock_legend", Loc("history-measured-estimated", swatch(MEASURED), swatch(ESTIMATED)))
   small(stock,"ssk_history_import_legend",Loc("transfer-import-marker","[color=#8bd49c]■[/color]")).visible=false
@@ -316,23 +316,26 @@ local function blend(a, b, fraction)
 end
 
 local function trace(painter, path, y, field, line_color, dashed, zero)
-  local first = path[1]
+  local first, last = path[1], path[#path]
   local start_x, previous_x = first.x, first.x
   local previous_y = y(first.a[field])
+  local first_y, last_y = previous_y, y(blend(last.a[field], last.b[field], last.mix))
   local offset = 0
   local negative = zero and color(USED)
   local function line(x1, y1, x2, y2)
+    local join_start = x1 > first.x or y1 ~= first_y
+    local join_end = x2 < last.x or y2 ~= last_y
     if zero then
       if (y1 < zero and y2 > zero) or (y1 > zero and y2 < zero) then
         local crossing = x1 + (x2 - x1) * (zero - y1) / (y2 - y1)
-        painter.line(x1, y1, crossing, zero, y1 < zero and line_color or negative, 2)
-        painter.line(crossing, zero, x2, y2, y2 < zero and line_color or negative, 2)
+        painter.line(x1, y1, crossing, zero, y1 < zero and line_color or negative, 2, false, nil, join_start, true)
+        painter.line(crossing, zero, x2, y2, y2 < zero and line_color or negative, 2, false, nil, true, join_end)
       else
         local tint = (y1 < zero or y2 < zero) and line_color or (y1 > zero or y2 > zero) and negative or BASELINE
-        painter.line(x1, y1, x2, y2, tint, 2)
+        painter.line(x1, y1, x2, y2, tint, 2, false, nil, join_start, join_end)
       end
     else
-      painter.line(x1, y1, x2, y2, line_color, 2, dashed, offset)
+      painter.line(x1, y1, x2, y2, line_color, 2, dashed, offset, join_start, join_end)
       if dashed then offset = (offset + math.sqrt((x2 - x1) ^ 2 + (y2 - y1) ^ 2)) % 8 end
     end
   end
@@ -403,7 +406,7 @@ local function draw_rates(painter, h, width, height, mode, top, paths, from_zero
           visible = visible or (amount > 0 and upper > min_value)
           base[j] = upper
         end
-        if visible then painter.polygon(vertices, color(USES[key == History.OTHER and 4 or i])) end
+        if visible then painter.polygon(vertices, color(USES[key == History.OTHER and 4 or i]), y(min_value)) end
       end
     end
   end
@@ -471,16 +474,20 @@ local function draw_stock(painter, h, width, height, top, receipts)
       if sample.joined and previous and previous.measured then local _,finish=marker(previous.tick);x1=finish end
       if following and following.joined and following.measured then x2=marker(following.tick) end
     end
-    x2=math.max(x1,x2)
+    -- Estimates can join to samples before the selected window. Clip the
+    -- finished span, after computing joins, so its fill cannot cover the axes.
+    x1 = math.max(left, math.min(right, x1))
+    x2 = math.max(x1, math.min(right, x2))
+    local visible = not sample.measured or sample.tick >= h.start_tick and sample.tick <= h.end_tick
     -- Very close scans can share a pixel on long windows. Keep measurements
     -- visible and use the same rounded edge for both bars in a joined pair.
-    if x1 == x2 and sample.measured then
+    if visible and x1 == x2 and sample.measured then
       x1 = math.min(x1, right - 1)
       x2 = x1 + 1
     end
     local y1 = math.min(bottom - 1, y(sample.count))
-    painter.rect(x1, y1, x2 - x1, bottom - y1, color(sample.measured and MEASURED or ESTIMATED))
-    if x2 > x1 then
+    if visible and x2 > x1 then
+      painter.rect(x1, y1, x2 - x1, bottom - y1, color(sample.measured and MEASURED or ESTIMATED))
       local source = sample.measured and Loc("history-measured-stock") or sample.live and Loc("history-estimated-stock-since-last-scan") or Loc("history-estimated-stock")
       local tooltip = Loc("history-items", elapsed(h, sample.tick), source, string.format("%.0f", sample.count))
       if h.stock_transport_incomplete and not sample.measured then
@@ -490,7 +497,7 @@ local function draw_stock(painter, h, width, height, top, receipts)
       -- a newer bar owns the pixels it covers in the time-only hover row.
       for pixel = x1, x2 - 1 do hover_by_x[pixel] = tooltip;sample_by_x[pixel]=sample end
     end
-    if sample.measured and center - last_label >= 56 then
+    if visible and sample.measured and center - last_label >= 56 then
       local label_x = math.min(right - 12, math.max(left + 12, center))
       painter.text(label_x, math.max(plot_top - 4, y1 - 8), number(sample.count), TICK_TEXT, "center")
       last_label = center
@@ -500,7 +507,8 @@ local function draw_stock(painter, h, width, height, top, receipts)
     if receipt.count>0 and receipt.tick>=h.start_tick and receipt.tick<=h.end_tick then
       local px=math.max(left+1,math.min(right-1,Geometry.round(x(receipt.tick))))
       painter.line(px,plot_top,px,bottom,{139/255,212/255,156/255,1},2)
-      painter.rect(px-3,plot_top-3,6,4,{139/255,212/255,156/255,1})
+      local marker_left, marker_right = math.max(left, px - 3), math.min(right, px + 3)
+      painter.rect(marker_left, plot_top - 3, marker_right - marker_left, 4, {139/255,212/255,156/255,1})
       local seconds=math.floor(receipt.tick/60)
       local clock=string.format("%02d:%02d:%02d",math.floor(seconds/3600),math.floor(seconds/60)%60,seconds%60)
       local tip=Loc("transfer-import-receipt",clock,string.format("%.0f",receipt.count))
@@ -576,11 +584,11 @@ end
 
 local GUI_PLOT = "ssk_history_gui_plot"
 
-local function gui_plot(parent, camera_name, width, height, visible)
+local function gui_plot(parent, camera_name, width, height, visible, display_scale)
   if parent[GUI_PLOT] then parent[GUI_PLOT].destroy() end
   if parent[camera_name] then parent[camera_name].destroy() end
   parent.visible = not not visible
-  if visible then return GuiPlot.begin(parent, width, height, GUI_PLOT) end
+  if visible then return GuiPlot.begin(parent, width, height, GUI_PLOT, display_scale) end
 end
 
 local function gui_targets(parent, painter, height, regions, bands)
@@ -620,7 +628,10 @@ function H.on_hover(e, entering)
   if not (target.valid and target.tags.ssk_history_bucket) then return false end
   local view = storage.history_hover and storage.history_hover[e.player_index]
   if view then
-    if entering then highlight(view, target)
+    if entering then
+      local container = target
+      while container and container ~= view.panel do container = container.parent end
+      if container then highlight(view, target) end
     elseif target == view.target then highlight(view) end
   end
   return true
@@ -632,11 +643,15 @@ function H.clear_hover(index)
 end
 
 function H.fill(player, panel, us, key, width, panel_height, toolbar_height, options)
+  local cell = options and options.cell or nil
+  local surface_scope = options and options.surface_scope
+  local hover = storage.history_hover and storage.history_hover[player.index]
+  if hover and (hover.panel ~= panel or hover.cell_id ~= (cell and cell.id)) then H.clear_hover(player.index) end
   local chart_width = width - 2 * (SCROLL_INSET + SCROLLBAR_WIDTH)
   local scroll_height = math.max(1, panel_height - toolbar_height - 2 * SCROLL_INSET)
   local scroll = panel.ssk_history_scroll
   local body = scroll and scroll.ssk_history_body
-  if not body or body.tags.ssk_history_layout ~= "flush_header" then
+  if not body or body.tags.ssk_history_layout ~= "scoped_heading" then
     panel.clear()
     build(panel, width, chart_width, toolbar_height, scroll_height)
     body = panel.ssk_history_scroll.ssk_history_body
@@ -650,17 +665,30 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   MaterialPicker.update_heading(header.ssk_material_heading, key)
   local readout = body.ssk_history_readout
   local summary = readout.ssk_history_summary
-  local h = options and options.history or key and History.build(us.sidx, us.period, key)
-  local receipts=options and options.receipts or h and h.import_receipts
+  local h, receipts
+  if cell then
+    if key then h = History.cell_history(us.period, key, cell) end
+  else
+    h = options and options.history or key and History.build(us.sidx, us.period, key)
+    receipts = options and options.receipts or h and h.import_receipts
+  end
   local rates = h and h.seconds > 0
   local made, used, uses, partial
   if rates then made, used, uses, partial = averages(h) end
   local active = rates and (made > 0 or used > 0)
-  local measured_stock = h and #h.stock > 0
+  local measured_stock = not cell and h and #h.stock > 0
   local stock = measured_stock or receipts and #receipts>0
   summary.caption = rates and Loc("history-made-s-used-s-net-s", number(made), number(used), made > used and "+" or "", number(made - used)) or ""
   summary.visible = rates == true
   local legend = body.ssk_history_rate_title.ssk_history_rate_legend
+  local rate_caption = body.ssk_history_rate_title.ssk_history_rate_caption
+  rate_caption.caption = cell and key and Loc("balance-cell-history-heading", tostring(cell.id), material(key))
+    or surface_scope and key and Loc.join(Loc("balance-surface-scope"), " · ", material(key))
+    or Loc("history-rate-history")
+  rate_caption.tooltip = cell and Loc.join(rate_caption.caption, "\n", Loc("balance-cell-history-help"))
+    or surface_scope and Loc.join(rate_caption.caption, "\n", Loc("balance-measured-inspector-help")) or ""
+  rate_caption.style.single_line = true
+  rate_caption.style.maximal_width = math.max(48, chart_width - 180)
   local units = key and key:sub(1, 6) == "fluid/" and Loc("unit-fluid-rate") or Loc("history-items-s")
   local period_tip = usage_tooltip(Loc("history-average-over-recorded-time-in-the-selected"),
     rates and (h.usage_totals or {}) or {}, rates and h.seconds or 1, units)
@@ -712,20 +740,28 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   end
 
   local stock_state = body.ssk_history_stock_state
+  local stock_title = body.ssk_history_stock_title
+  stock_title.ssk_history_stock_caption.caption = cell and Loc("balance-cell-linked-stock")
+    or surface_scope and Loc.join(Loc("balance-surface-scope"), " · ", Loc("balance-stock"))
+    or Loc("help-chest-stock")
   stock_state.visible = not measured_stock
-  stock_state.caption = not key and Loc("history-select-an-item-to-view-chest-stock")
+  stock_state.caption = cell and Loc("balance-cell-stock-now", options.stock or "—")
+    or not key and Loc("history-select-an-item-to-view-chest-stock")
     or h and not h.stock_supported and Loc("history-chest-stock-history-is-available-for-items")
     or Loc("history-no-completed-chest-stock-scan-in-the")
-  body.ssk_history_stock_title.ssk_history_stock_legend.visible = stock == true
-  body.ssk_history_stock_title.ssk_history_import_legend.visible=receipts~=nil
-  body.ssk_history_stock_title.ssk_history_import_legend.tooltip=Loc("transfer-import-marker-help")
+  stock_state.tooltip = cell and Loc("balance-cell-linked-stock-help") or ""
+  stock_title.ssk_history_stock_legend.visible = stock == true
+  stock_title.ssk_history_import_legend.visible = receipts ~= nil
+  stock_title.ssk_history_import_legend.tooltip = Loc("transfer-import-marker-help")
   local stock_note = body.ssk_history_stock_note
-  stock_note.visible = measured_stock == true
-  stock_note.tooltip = h and h.stock_transport_incomplete
+  stock_note.visible = cell ~= nil or measured_stock == true
+  stock_note.tooltip = cell and Loc("balance-cell-linked-stock-help") or h and h.stock_transport_incomplete
     and Tooltip.lines({Loc("history-estimates-use-the-recorded-made-minus-used"), "\n\n", Loc("transport-flow-partial")})
     or Loc("history-estimates-use-the-recorded-made-minus-used")
-  body.ssk_history_stock_title.ssk_history_stock_legend.tooltip = stock_note.tooltip
-  if measured_stock then
+  stock_title.ssk_history_stock_legend.tooltip = stock_note.tooltip
+  if cell then
+    stock_note.caption = Loc("balance-cell-stock-unrecorded")
+  elseif measured_stock then
     local last = h.stock[#h.stock]
     if last.live then
       stock_note.caption = Loc("history-latest-estimate-items-updated-from-recorded-rates", number(last.count), elapsed(h, last.tick))
@@ -751,12 +787,13 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   -- Keep space for the fixed captions, dividers, and insets. Only budget
   -- space for the coverage and usage rows when they are shown.
   local chart_space = scroll_height - 132
+  if cell then chart_space = chart_space - 24 end -- Keep both linked stock lines in view.
   if readout.visible then chart_space = chart_space - 24 end
   if usage.visible then chart_space = chart_space - 46 end
   local rate_height = 0
   if active then
     rate_height = math.max(72, chart_space - net_height - stock_height)
-  elseif rates then
+  elseif rates and not cell then
     net_height = math.max(net_height, chart_space - 24 - stock_height)
   elseif stock then
     -- The rate status replaces its chart and the Net section is hidden.
@@ -771,8 +808,9 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   -- Keep ordinary History plots outside the world-camera colour lookup.
   if us.renderer~="poly" then
     Canvas.clear(player.index)
-    local rate_gui = gui_plot(rate_plot, "ssk_history_camera", chart_width, rate_height, active)
-    local net_gui = gui_plot(net_plot, "ssk_history_net_camera", chart_width, net_height, rates)
+    local scale = player.display_scale
+    local rate_gui = gui_plot(rate_plot, "ssk_history_camera", chart_width, rate_height, active, scale)
+    local net_gui = gui_plot(net_plot, "ssk_history_net_camera", chart_width, net_height, rates, scale)
     local stock_gui = gui_plot(stock_plot, "ssk_history_stock_camera", chart_width, stock_height, stock)
     local paths = rate_gui and draw_rates(rate_gui, h, chart_width, rate_height, breakdown and "breakdown" or "total", 0, nil, from_zero)
     if net_gui then draw_rates(net_gui, h, chart_width, net_height, "net", 0, paths) end
@@ -804,7 +842,8 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   local target = previous and previous.target
   -- Save only serializable coordinates and LuaObject references, never painter
   -- closures. A joining/reloading peer can apply the same hover event immediately.
-  local view = #bands > 0 and { ox=painter and painter.ox,oy=painter and painter.oy,bands=bands,key=key,period=us.period,surface=us.sidx }
+  local view = #bands > 0 and { ox=painter and painter.ox,oy=painter and painter.oy,bands=bands,key=key,period=us.period,
+    surface=us.sidx,panel=panel,cell_id=cell and cell.id }
   storage.history_hover[player.index] = view
   if view and target and target.valid and target.visible and target.parent.parent.visible
     and previous.key == key and previous.period == us.period and previous.surface == us.sidx then

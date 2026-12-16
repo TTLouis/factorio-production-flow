@@ -417,6 +417,7 @@ end
 -- later rows are tool-button height.
 local STRIP_PAD_X, STRIP_PAD_Y, FIRST_ROW_H, ROW_H = 12, 8, 40, 28
 local COMPACT_TOOLBAR_W = 1280
+local CELL_ENTRY_TOOLBAR_W = 720
 
 local function option_row(bar, name)
   local row = bar.add { type = "flow", name = name, direction = "horizontal" }
@@ -611,6 +612,9 @@ local function separate_trail_row(us)
 end
 
 local function separate_focus_actions(us)
+  if us and us.view == "focus" and us.neighborhood and us.balance_cell_entries then
+    return (us.canvas_w or 900) < CELL_ENTRY_TOOLBAR_W
+  end
   return separate_trail_row(us) and (us.canvas_w or 900) < SIDEBAR_MIN_W
 end
 
@@ -765,8 +769,11 @@ function SK.update_balance_actions(panel, us, chart, player_index)
   local key = chart.focus
   local bar = panel.ssk_bar
   local strip = bar and bar.ssk_toolbar_strip
-  local main = strip and strip.ssk_toolbar_rows.ssk_toolbar_main
-  local actions = main and main.ssk_toolbar_actions
+  local rows = strip and strip.ssk_toolbar_rows
+  local main = rows and rows.ssk_toolbar_main
+  local separate = rows and rows.ssk_focus_actions
+  local action_row = separate or main
+  local actions = action_row and action_row.ssk_toolbar_actions
   if not actions then return end
   if main.ssk_material_heading then folded_back(main.ssk_material_heading, chart, key) end
   local watch, machines = actions.ssk_watch_action, actions.ssk_machine_action
@@ -776,6 +783,7 @@ function SK.update_balance_actions(panel, us, chart, player_index)
     or Loc("sankey-star-this-material-or-its-group-to")
   machines.enabled = key ~= nil
   if actions.ssk_rate_card_action then actions.ssk_rate_card_action.enabled = key ~= nil end
+  return separate ~= nil
 end
 
 local function selection_links(row, key, focus_key)
@@ -2302,7 +2310,7 @@ local function show_folded_recipe(inspector, member, list, bucket)
 end
 
 function SK.toolbar_height(us)
-  local extra_rows = separate_focus_actions(us) and 2 or separate_trail_row(us) and 1 or 0
+  local extra_rows = (separate_trail_row(us) and 1 or 0) + (separate_focus_actions(us) and 1 or 0)
   return 2 * STRIP_PAD_Y + FIRST_ROW_H + extra_rows * (ROW_H + STRIP_PAD_Y)
 end
 
@@ -3023,6 +3031,9 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local compact = rows and rows.ssk_toolbar_compact
   local controls = rows and (compact or rows.ssk_focus_actions or rows.ssk_toolbar_main)
   local toolbar_changed = full_chart and (compact_toolbar ~= (compact ~= nil) or not (controls and controls.ssk_toolbar_middle))
+  if us.neighborhood and rows then
+    toolbar_changed = separate_focus_actions(us) ~= (rows.ssk_focus_actions ~= nil)
+  end
   if not source and (not keep_controls or size_changed or not controls or toolbar_changed) then
     controls = build_toolbar(c.ssk_bar, us, player)
     settings_panel(c, us, L, W, viewH)

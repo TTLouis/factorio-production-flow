@@ -187,12 +187,69 @@ local BALANCE_TAB_HEADER_HEIGHT = 48 -- Vanilla tab strip and its top content pa
 local TAB_PAD_Y = 12
 local function tab_pane_height(us) return us.canvas_h + 100 end
 
+local function balance_heading(modes, mode)
+  if not modes then return end
+  if mode == "history" or mode == "cell_history" then
+    local panel = mode == "history" and modes.ssk_history_panel or modes.ssk_balance_cell_history_panel
+    local toolbar = panel and panel.ssk_history_toolbar
+    local controls = toolbar and toolbar.ssk_history_controls
+    local header = controls and controls.ssk_history_header
+    return header and header.ssk_material_heading
+  end
+  local bar = modes.ssk_balance_flow_panel.ssk_bar
+  local strip = bar and bar.ssk_toolbar_strip
+  local main = strip and strip.ssk_toolbar_rows.ssk_toolbar_main
+  return main and main.ssk_material_heading
+end
+
+local function clear_balance_entry(us)
+  us.bal_entry_cell_id, us.bal_entry_material = nil, nil
+end
+
+local function balance_entry_record(sidx, id, key)
+  if type(id) ~= "number" or type(key) ~= "string" then return end
+  local kind, name = key:match("^(%a+)/(.+)$")
+  if (kind ~= "item" and kind ~= "fluid") or not prototypes[kind][name] then return end
+  local cells = ForceScope.data().production_cells
+  local record = cells and cells.records[id]
+  local outputs = record and record.ports and record.ports.outputs
+  if record and not record.parent_id and record.surface_index == sidx and outputs and outputs[key] then return record end
+end
+
+local function balance_filter_prefix(us)
+  return us.bal_cell_entries and "bal_entries_" or us.bal_cell_capacity and "bal_cell_" or "bal_"
+end
+
+local function sync_balance_cell_history(player, modes, us, inspector_height, entry)
+  local tab, panel = modes.ssk_balance_cell_history_tab, modes.ssk_balance_cell_history_panel
+  if entry and not tab then
+    tab = modes.add { type = "tab", name = "ssk_balance_cell_history_tab", caption = Loc("balance-cell-history"),
+      tooltip = Loc("balance-cell-history-help") }
+    panel = modes.add { type = "frame", name = "ssk_balance_cell_history_panel", style = "inside_deep_frame", direction = "vertical" }
+    panel.style.width, panel.style.height, panel.style.padding = us.bal_chart_w, inspector_height, 0
+    modes.add_tab(tab, panel)
+  elseif not entry and tab then
+    if modes.selected_tab_index == 3 then
+      HistoryUI.clear_hover(player.index)
+      modes.selected_tab_index = 2
+    end
+    modes.remove_tab(tab)
+    tab.destroy()
+    panel.destroy()
+    panel = nil
+  end
+  if not panel and us.bal_mode == "cell_history" then us.bal_mode = "history" end
+  local index = us.bal_mode == "cell_history" and 3 or us.bal_mode == "history" and 2 or 1
+  if modes.selected_tab_index ~= index then modes.selected_tab_index = index end
+  return panel
+end
+
 function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph)
   local pane_height = tab_pane_height(us)
   local inspector_height = pane_height - BALANCE_TAB_HEADER_HEIGHT
   local split = c.ssk_balance_split
   local modes = split and split.ssk_balance_focus.ssk_balance_inspector_tabs
-  if not modes or modes.tags.ssk_balance_material_header ~= "flush" then
+  if not modes or not modes.ssk_balance_flow_tab then
     c.clear()
     split = c.add { type = "flow", name = "ssk_balance_split", direction = "horizontal" }
     split.style.horizontal_spacing = 12
@@ -210,10 +267,12 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
       style = "tabbed_pane_with_no_side_padding", tags = { ssk_balance_material_header = "flush" } }
     modes.style.top_margin = 0
     modes.style.horizontally_stretchable = true
-    local flow = modes.add { type = "tab", caption = Loc("help-flow"), tooltip = Loc("ui-show-the-selected-material-s-inputs-and") }
+    local flow = modes.add { type = "tab", name = "ssk_balance_flow_tab", caption = Loc("help-flow"),
+      tooltip = Loc("ui-show-the-selected-material-s-inputs-and") }
     local flow_panel = modes.add { type = "frame", name = "ssk_balance_flow_panel", style = "inside_deep_frame", direction = "vertical" }
     modes.add_tab(flow, flow_panel)
-    local history = modes.add { type = "tab", caption = Loc("help-history"), tooltip = Loc("ui-show-the-selected-material-s-rates-and") }
+    local history = modes.add { type = "tab", name = "ssk_balance_history_tab", caption = Loc("help-history"),
+      tooltip = Loc("ui-show-the-selected-material-s-rates-and") }
     local history_panel = modes.add { type = "frame", name = "ssk_history_panel", style = "inside_deep_frame", direction = "vertical" }
     modes.add_tab(history, history_panel)
     for _, panel in ipairs({ flow_panel, history_panel }) do
@@ -222,22 +281,54 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     end
     modes.selected_tab_index = us.bal_mode == "history" and 2 or 1
   end
+  local cell_scope = us.bal_cell_capacity == true or us.bal_cell_entries == true
+  if modes.tags.cell_capacity ~= cell_scope then
+    local tags = modes.tags
+    tags.cell_capacity = cell_scope
+    modes.tags = tags
+    modes.ssk_balance_flow_tab.caption = Loc(cell_scope and "balance-measured-flow" or "help-flow")
+    modes.ssk_balance_history_tab.caption = Loc(cell_scope and "balance-measured-history" or "help-history")
+    modes.ssk_balance_flow_tab.tooltip = Loc(cell_scope and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-inputs-and")
+    modes.ssk_balance_history_tab.tooltip = Loc(cell_scope and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-rates-and")
+  end
   local left = split.ssk_balance_table
-  if us.bal_mode == "history" then SK.close_balance_overflow(player) end
-  local first = BalanceUI.fill(player, left, us, scope_caption(player, us), only_auto or keep_balance_rows or refresh_graph)
+  local showing_history = us.bal_mode == "history" or us.bal_mode == "cell_history"
+  if showing_history then SK.close_balance_overflow(player) end
+  local keep_rows = keep_balance_rows or refresh_graph
   local fx = SK.balance_state(us)
-  if not fx.focus then fx.focus = first end
+  local entries = us.bal_cell_entries == true
+  fx.balance_cell_entries = entries and not showing_history or nil
+  if entries and (us.bal_entry_material ~= fx.focus or not balance_entry_record(us.sidx, us.bal_entry_cell_id, fx.focus)) then
+    clear_balance_entry(us)
+  end
+  local first, first_cell, selected_cell, linked_stock = BalanceUI.fill(player, left, us, scope_caption(player, us),
+    only_auto or keep_rows, keep_rows and not only_auto,
+    entries and CellsUI.favourites(player), entries and CellsUI.favourite_scope())
+  if not fx.focus then
+    fx.focus = first
+    if entries and first_cell then us.bal_entry_cell_id, us.bal_entry_material = first_cell, first end
+  end
   fx.sel = fx.focus
-  if us.bal_mode == "history" then
-    HistoryUI.fill(player, modes.ssk_history_panel, us, fx.focus, us.bal_chart_w, inspector_height, SK.toolbar_height(fx))
+  local entry = entries and selected_cell == us.bal_entry_cell_id
+    and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
+  local jump, name = entry and selected_cell, entry and entry.name
+  local cell_history_panel = sync_balance_cell_history(player, modes, us, inspector_height, entry)
+  if showing_history then
+    local cell_history = us.bal_mode == "cell_history"
+    local panel = cell_history and cell_history_panel or modes.ssk_history_panel
+    local options = cell_history and { cell = entry, stock = linked_stock } or entries and { surface_scope = true } or nil
+    HistoryUI.fill(player, panel, us, fx.focus, us.bal_chart_w, inspector_height, SK.toolbar_height(fx), options)
+    MaterialPicker.update_balance_jump(balance_heading(modes, us.bal_mode), fx.focus, jump, name, true)
     return
   end
   local flow = modes.ssk_balance_flow_panel
-  fx.canvas_w, fx.canvas_h = us.bal_chart_w, inspector_height - SK.toolbar_height(fx)
+  fx.canvas_w = us.bal_chart_w
+  fx.canvas_h = inspector_height - SK.toolbar_height(fx)
   if not only_auto or fx.live ~= false then
     SK.fill(player, flow, fx, fx.canvas_w, fx.canvas_h, false, only_auto, nil, refresh_graph, left)
   end
-  SK.update_balance_actions(flow, us, fx, player.index)
+  local separate_actions = SK.update_balance_actions(flow, us, fx, player.index)
+  MaterialPicker.update_balance_jump(balance_heading(modes, "flow"), fx.focus, jump, name, false, separate_actions, entries)
 end
 
 function fill.transfers(player, c, us)
@@ -285,6 +376,32 @@ local function content(player, id)
   return tabs and tabs[Loc.join("content_", id)]
 end
 
+local function balance_left(player)
+  local c = content(player, "balance")
+  local split = c and c.ssk_balance_split
+  return split and split.ssk_balance_table
+end
+
+local function close_balance_settings(player, us)
+  if not us.bal_settings_open then return false end
+  us.bal_settings_open = nil
+  BalanceUI.settings(balance_left(player), us)
+  return true
+end
+
+local BALANCE_SELECTION_FIELDS = { "focus", "sel", "pinned", "folded_visit", "focus_hist", "focus_forward",
+  "earlier_focus_materials", "focus_trail_prefix" }
+
+local function swap_balance_selection(us, field_name)
+  field_name = field_name or "bal_other_selection"
+  local fx = SK.balance_state(us)
+  local saved, current = us[field_name] or {}, {}
+  for _, field in ipairs(BALANCE_SELECTION_FIELDS) do
+    current[field], fx[field] = fx[field], saved[field]
+  end
+  us[field_name] = current
+end
+
 local function update_header(player,us)
   local frame=player.gui.screen[WIN]
   local bar=frame and frame.ssk_window_bar
@@ -319,6 +436,18 @@ local function close_inspectors(player)
   MachineStatus.close(player)
 end
 
+local function switch_balance_cell_scope(player, us, option, enabled)
+  if (us[option] == true) == enabled then return end
+  close_inspectors(player)
+  SK.close_balance_overflow(player)
+  if us.bal_cell_entries then swap_balance_selection(us, "bal_entry_other_selection")
+  elseif us.bal_cell_capacity then swap_balance_selection(us) end
+  us.bal_cell_entries = enabled and option == "bal_cell_entries"
+  us.bal_cell_capacity = enabled and option == "bal_cell_capacity"
+  if us.bal_cell_entries then swap_balance_selection(us, "bal_entry_other_selection")
+  elseif us.bal_cell_capacity then swap_balance_selection(us) end
+end
+
 -- full = rebuild the Sankey tab from scratch (otherwise its scroll position is kept)
 function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if ForceScope.view(player) ~= ForceScope.force() then
@@ -333,8 +462,11 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if not c then SK.cancel_draw(player.index); return end
   local surface = sidx_for(player, us)
   if us.sidx ~= surface then
+    if us.bal_cell_entries and us.bal_entry_cell_id then SK.balance_state(us).focus = nil end
+    clear_balance_entry(us)
     us.selection_actions = nil
     close_inspectors(player)
+    close_balance_settings(player, us)
     SK.close_balance_overflow(player)
   end
   us.sidx = surface
@@ -390,6 +522,8 @@ function UI.close(player)
   clear_scroll_thumbs(player)
   CellOutlines.on_window_closed(player.index)
   close_inspectors(player)
+  local us = storage.ui and storage.ui[player.index]
+  if us then us.bal_settings_open = nil end
   SK.close_balance_overflow(player)
   RateCard.close(player)
   MaterialPicker.close(player)
@@ -406,6 +540,7 @@ end
 function UI.sanitize_saved_states()
   SK.cancel_draws()
   for _,us in pairs(storage.ui or {}) do
+    if us.bal_cell_entries then us.bal_cell_capacity = nil end
     CellsUI.sanitize_view(us.cells)
     MaterialPicker.sanitize_state(us)
     for _,field in ipairs({"fx","bal_fx"}) do
@@ -435,6 +570,7 @@ end
 function UI.on_player_removed(index)
   clear_view(index)
   if storage.pgroups then storage.pgroups[index] = nil end
+  if storage.cell_favourites then storage.cell_favourites[index] = nil end
 end
 
 function UI.on_player_left(index)
@@ -778,8 +914,43 @@ local function jump_to_map(player, state)
   if best_entity then player.centered_on = best_entity end
 end
 
+local function jump_to_balance_cell(player, us, button)
+  if us.tab_id ~= "balance" or not us.bal_cell_entries or ForceScope.view(player) ~= ForceScope.force()
+    or not button.enabled or not button.visible then return end
+  local panel = content(player, "balance")
+  local split = panel and panel.ssk_balance_split
+  local modes = split and split.ssk_balance_focus.ssk_balance_inspector_tabs
+  local heading = balance_heading(modes, us.bal_mode)
+  local id, key = button.tags.cell_id, button.tags.key
+  if not heading or heading.ssk_jump_to_cells ~= button or id ~= us.bal_entry_cell_id
+    or key ~= us.bal_entry_material or key ~= SK.balance_state(us).focus then return end
+  if not balance_entry_record(sidx_for(player, us), id, key) then
+    clear_balance_entry(us)
+    UI.refresh(player, false, false, true)
+    return
+  end
+  local tabs = player.gui.screen[WIN].ssk_inner.ssk_tabs
+  for index, tab in ipairs(tabs.tags.ssk_tab_ids) do
+    if tab == "cells" then
+      us.cells = us.cells or {}
+      CellsUI.navigate(us.cells, id)
+      us.cells.view = nil
+      tabs.selected_tab_index = index
+      UI.on_tab_changed{element = tabs, player_index = player.index}
+      local cell_tab = content(player, "cells")
+      local scroll = cell_tab.ssk_cell_split.ssk_cell_sidebar.ssk_cell_list_scroll
+      local line = scroll.ssk_cell_list_line
+      local selected = line.ssk_cell_list.selected_index
+      local target = line.ssk_cell_list_actions.children[selected]
+      if target then scroll.scroll_to_element(target, "in-view") end
+      return
+    end
+  end
+end
+
 function UI.on_click(e)
   local el = e.element
+  if not el or el.valid == false then return false end
   local tags = el.tags
   if el.name ~= "ssk_toggle" and (not tags or next(tags) == nil) then return false end
   local player = game.get_player(e.player_index)
@@ -879,6 +1050,7 @@ function UI.on_click(e)
   elseif a == "rate_card" then RateCard.toggle(player, us, chart.focus)
   elseif a == "rate_card_close" then RateCard.close(player)
   elseif a == "cells" then UI.close(player); Cells.open(player)
+  elseif a == "balance_jump_cells" then jump_to_balance_cell(player, us, el)
   elseif a == "cell_new" and us.tab_id == "cells" then
     UI.close(player)
     Cells.on_click(player, { tags = { ssk_cell = "select" } })
@@ -912,6 +1084,8 @@ function UI.on_click(e)
     local id = el.tags.cell_id or us.cells.selected
     UI.close(player)
     Cells.on_click(player, { tags = { ssk_cell = "edit", cell_id = id } })
+  elseif a == "cell_fav" and us.tab_id == "cells" then
+    if CellsUI.toggle_favourite(player, us.cells, el.tags.cell_id, el.tags.force_scope) then UI.refresh(player) end
   elseif a == "cell_jump" and us.tab_id == "cells" then
     jump_to_map(player, us.cells)
   elseif a == "rail_train_jump" and us.tab_id == "cells" then
@@ -958,16 +1132,26 @@ function UI.on_click(e)
     if us.tab_id == "balance" and Watch.apply(player, us, sidx_for(player, us), chart.focus, a == "watch_remove") then
       UI.refresh(player, true)
     end
-  elseif a == "bal_update" then
-    local c=content(player,"balance")
-    local root=c and c.ssk_balance_split and c.ssk_balance_split.ssk_balance_table.ssk_bal_root
+  elseif a == "bal_settings" and us.tab_id == "balance" then
+    local left = balance_left(player)
+    if left and left.ssk_bal_root then
+      if not close_balance_settings(player, us) then
+        SK.close_balance_overflow(player)
+        us.bal_settings_open = true
+        BalanceUI.settings(left, us)
+      end
+    end
+  elseif a == "bal_update" and us.tab_id == "balance" then
+    local left = balance_left(player)
+    local root = left and left.ssk_bal_root
     if root then root.tags={} end
     UI.refresh(player)
   elseif a == "refresh" then
     if us.tab_id=="transfers" and us.se_logistics then us.se_logistics.rescan_endpoints=true end
     UI.refresh(player, false, false, false, true)
-  elseif a == "bal_more" then
-    us.bal_limit = (us.bal_limit or 200) + 200
+  elseif a == "bal_more" and us.tab_id == "balance" then
+    local limit_field = balance_filter_prefix(us) .. "limit"
+    us[limit_field] = (us[limit_field] or 200) + 200
     UI.refresh(player)
   elseif a == "bal_fav" or a == "bal_fav_group" then
     local favs = BalanceUI.favourites(us)
@@ -978,6 +1162,19 @@ function UI.on_click(e)
       if chart.focus and not Watch.available(player.index, us, chart.focus) then Watch.close(player) end
     end
     UI.refresh(player)
+  elseif a == "bal_cell_entry" and us.tab_id == "balance" and us.bal_cell_entries then
+    local id, key = el.tags.cell_id, el.tags.key
+    if el.tags.force_scope ~= CellsUI.favourite_scope() or ForceScope.view(player) ~= ForceScope.force()
+      or not balance_entry_record(sidx_for(player, us), id, key) then return true end
+    local fx = SK.balance_state(us)
+    local previous = fx.focus
+    us.bal_entry_cell_id, us.bal_entry_material = id, key
+    SK.select_focus(fx, key)
+    refresh_material(player, fx, previous, false)
+  elseif a == "bal_cell_entry_fav" and us.tab_id == "balance" and us.bal_cell_entries then
+    local sidx, id = sidx_for(player, us), el.tags.cell_id
+    if balance_entry_record(sidx, id, el.tags.key)
+      and CellsUI.toggle_favourite(player, {sidx = sidx}, id, el.tags.force_scope) then UI.refresh(player) end
   elseif a == "sankey_material_tab" and (us.tab_id == "sankey" or us.tab_id == "focus") then
     local key, target = el.tags.key, el.tags.target
     if type(key) ~= "string" then return true end
@@ -990,11 +1187,13 @@ function UI.on_click(e)
       if SK.select_focus(fx, key) then refresh_material(player, fx, previous, false) end
       return true
     end
+    if target == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     if SK.select_focus(fx, key) then fx.pinned = nil end
     if target == "balance" then us.bal_mode = "flow" end
     us.tab_id = target
     UI.open(player)
   elseif a == "focus_item" or a == "bal_material" then
+    if us.tab_id == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     local fx = us.tab_id == "balance" and SK.balance_state(us) or SK.focus_state(us)
     local previous = fx.focus
     SK.select_focus(fx, el.tags.key)
@@ -1095,6 +1294,7 @@ function UI.on_selection(e)
           chart.focus_hist, chart.focus_forward, chart.earlier_focus_materials = {}, {}, nil
           chart.focus_trail_prefix = nil
         else
+          if us.bal_cell_entries then clear_balance_entry(us) end
           SK.select_focus(chart, key)
         end
         refresh_material(player, chart, previous, false)
@@ -1154,18 +1354,23 @@ function UI.on_selection(e)
     UI.refresh(game.get_player(e.player_index), false, true)
     return true
   end
-  if tags and tags.ssk_ui == "bal_filter" then
-    local us = ustate(e.player_index)
-    us.bal_filter = BalanceUI.FILTERS[e.element.selected_index] or "problems"
-    us.bal_limit = nil
-    UI.refresh(game.get_player(e.player_index))
-    return true
-  end
-  if tags and (tags.ssk_ui == "bal_group" or tags.ssk_ui == "bal_sort") then
-    local us = ustate(e.player_index)
-    if tags.ssk_ui == "bal_group" then us.bal_group = (us.bal_group_ids or {})[e.element.selected_index]
-    else us.bal_sort = BalanceUI.SORTS[e.element.selected_index] or "priority" end
-    us.bal_limit = nil
+  local balance_option = tags and tags.ssk_ui
+  if balance_option == "bal_filter" or balance_option == "bal_group" or balance_option == "bal_sort" then
+    if us.tab_id ~= "balance" then return false end
+    local capacity = us.bal_cell_capacity == true
+    local entries = us.bal_cell_entries == true
+    local prefix = balance_filter_prefix(us)
+    local index = e.element.selected_index
+    if balance_option == "bal_filter" then
+      local filters = entries and BalanceUI.ENTRY_FILTERS or capacity and BalanceUI.CELL_FILTERS or BalanceUI.FILTERS
+      us[prefix .. "filter"] = filters[index] or filters[1]
+    elseif balance_option == "bal_group" then
+      us[prefix .. "group"] = (us[prefix .. "group_ids"] or {})[index]
+    else
+      local sorts = entries and BalanceUI.ENTRY_SORTS or capacity and BalanceUI.CELL_SORTS or BalanceUI.SORTS
+      us[prefix .. "sort"] = sorts[index] or sorts[1]
+    end
+    us[prefix .. "limit"] = nil
     UI.refresh(game.get_player(e.player_index))
     return true
   end
@@ -1208,16 +1413,29 @@ function UI.on_checked(e)
   end
   local tags = e.element.tags
   local history_option = tags and tags.ssk_ui
-  if u0.tab_id == "balance" and u0.bal_mode == "history"
+  if u0.tab_id == "balance" and (u0.bal_mode == "history" or u0.bal_mode == "cell_history")
     and (history_option == "history_usage" or history_option == "history_zero") then
     if history_option == "history_usage" then u0.bal_usage_breakdown = e.element.state
     else u0.bal_history_from_zero = e.element.state end
     UI.refresh(game.get_player(e.player_index), false, false, true)
     return true
   end
-  if tags and tags.ssk_ui == "bal_details" then
-    u0.bal_details = e.element.state
-    UI.refresh(game.get_player(e.player_index))
+  if u0.tab_id == "balance" and (history_option == "bal_details" or history_option == "bal_cell_capacity"
+    or history_option == "bal_cell_entries" or history_option == "bal_cell_ports" or history_option == "bal_cell_full_speed") then
+    if e.element.valid == false or e.element.enabled == false then return false end
+    local player = game.get_player(e.player_index)
+    if history_option == "bal_cell_capacity" or history_option == "bal_cell_entries" then
+      switch_balance_cell_scope(player, u0, history_option, e.element.state)
+    elseif not u0.bal_cell_capacity and not u0.bal_cell_entries and history_option == "bal_details" then
+      u0.bal_details = e.element.state
+    elseif u0.bal_cell_capacity and history_option == "bal_cell_ports" then
+      u0.bal_cell_ports = e.element.state
+    elseif (u0.bal_cell_capacity or u0.bal_cell_entries) and history_option == "bal_cell_full_speed" then
+      u0.bal_cell_full_speed = e.element.state
+    else
+      return false
+    end
+    UI.refresh(player)
     return true
   end
   local r = SK.on_checked(e, chart_state(u0))
@@ -1306,9 +1524,11 @@ function UI.on_tab_changed(e)
     local split = c and c.ssk_balance_split
     if us.tab_id ~= "balance" or not split or f ~= split.ssk_balance_focus.ssk_balance_inspector_tabs then return false end
     HistoryUI.clear_hover(e.player_index)
-    us.bal_mode = f.selected_tab_index == 2 and "history" or "flow"
+    us.bal_mode = f.selected_tab_index == 3 and f.ssk_balance_cell_history_tab and "cell_history"
+      or f.selected_tab_index == 2 and "history" or "flow"
     MaterialPicker.close(player)
     close_inspectors(player)
+    close_balance_settings(player, us)
     close_chart_settings(us)
     UI.refresh(player, false, false, true)
     return true
@@ -1320,6 +1540,7 @@ function UI.on_tab_changed(e)
   if not (f.name == "ssk_tabs" and f.parent and f.parent.parent and f.parent.parent.name == WIN) then return false end
   HistoryUI.clear_hover(e.player_index)
   SK.close_balance_overflow(player)
+  close_balance_settings(player, us)
   local ids = f.tags.ssk_tab_ids or {}
   us.tab_id = ids[f.selected_tab_index] or "balance"
   SK.cancel_draw(e.player_index)
@@ -1370,7 +1591,12 @@ function UI.on_closed(e)
       Help.close(player);player.opened=player.gui.screen[WIN]
       return true
     end
-    if close_chart_settings(ustate(player.index)) then
+    local us = ustate(player.index)
+    if close_balance_settings(player, us) then
+      player.opened = e.element
+      return true
+    end
+    if close_chart_settings(us) then
       player.opened = player.gui.screen[WIN]
       UI.refresh(player, false, false, true)
       return true

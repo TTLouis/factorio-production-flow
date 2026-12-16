@@ -10,6 +10,12 @@ local Loc = require("scripts.locale")
 local Graph = require("scripts.graph")
 local Model = require("scripts.model")
 local Sampler = require("scripts.sampler")
+local ForceScope = require("scripts.force_scope")
+local Cells = require("scripts.cells")
+local Capacity = require("scripts.cell_capacity")
+local Ratio = require("scripts.cell_ratio")
+local Rail = require("scripts.cell_rail")
+local RailSuggestions = require("scripts.cell_rail_suggestions")
 
 local B = {}
 
@@ -73,20 +79,22 @@ end
 -- Copy membership without mutating model residuals; positive stock adds empty
 -- residual entries so stored-only materials can become rows.
 ---@return table<string, table> residuals Original residual values or empty tables.
-local function residuals_with_stock(model_residuals, stock)
+local function residuals_with_stock(model_residuals, stock, tanks)
   local residuals = {}
   for key, residual in pairs(model_residuals) do residuals[key] = residual end
-  for key, entry in pairs(stock) do
-    if entry.count > 0 and not residuals[key] then residuals[key] = {} end
+  for _, snapshot in ipairs({stock, tanks}) do
+    for key, entry in pairs(snapshot) do
+      if entry.count > 0 and not residuals[key] then residuals[key] = {} end
+    end
   end
   return residuals
 end
 
--- A completed stock scan supplies known zeros for items, never for fluids.
+-- A completed scan supplies known zeros only for its own material kind.
 ---@return ProductionFlowStockEntry|nil entry
 local function stock_for(key, stock, known)
   local entry = stock[key]
-  if not entry and known and key:sub(1, 5) == "item/" then entry = { count = 0 } end
+  if not entry and known and (key:sub(1, 5) == "item/" or key:sub(1, 6) == "fluid/") then entry = { count = 0 } end
   return entry
 end
 
@@ -153,6 +161,8 @@ end
 
 local SORT_VALUES = {
   deficit = function(row) return row.net < 0 and row.net or math.huge end,
+  surplus = function(row) return row.net and row.net > 0 and -row.net or math.huge end,
+  made = function(row) return row.prod and -row.prod or math.huge end,
   empty = function(row) return row.eta or math.huge end,
 }
 
@@ -182,9 +192,13 @@ function B.material_reader(sidx, model, include_inactive, snapshot)
     snapshot.used = used_recipes(graph, model)
   end
   local capacity, stock, known, used = snapshot.capacity, snapshot.stock, snapshot.known, snapshot.used
+  local tanks, tanks_known = snapshot.tanks or {}, snapshot.tanks_known
   local function read(key)
     local totals = model.residuals[key]
     if not totals and include_inactive then totals = model.rates.nodes and model.rates.nodes[key] end
+    if key:sub(1, 6) == "fluid/" then
+      return material_row(key, totals, graph, model, capacity, used, tanks, tanks_known, include_inactive)
+    end
     return material_row(key, totals, graph, model, capacity, used, stock, known, include_inactive)
   end
   return read, stock, known
@@ -194,13 +208,14 @@ end
 ---@param period number|nil Model sampling period, passed through unchanged.
 ---@return table[] rows Sorted by status, descending absolute netp, then material key.
 ---@return number seconds Model's measured window length.
----@return table<string, ProductionFlowStockEntry> stock Physical stock measurements.
+---@return table<string, ProductionFlowStockEntry> stock Physical item stock measurements for watches.
 ---@return boolean known Whether items missing from stock can be treated as empty.
 ---@return table<string, table> totals Measured production and consumption rates per second.
 function B.rows(sidx, period)
   local model = Model.build(sidx, period)
-  local read, stock, known = B.material_reader(sidx, model)
-  local residuals = residuals_with_stock(model.residuals, stock)
+  local tanks = Sampler.stock(sidx, "fluid")
+  local read, stock, known = B.material_reader(sidx, model, false, {tanks = tanks, tanks_known = Sampler.stock_known(sidx, "fluid")})
+  local residuals = residuals_with_stock(model.residuals, stock, tanks)
   local rows = {}
   for key in pairs(residuals) do
     local row = read(key)
@@ -208,6 +223,443 @@ function B.rows(sidx, period)
   end
   table.sort(rows, row_before)
   return rows, model.seconds, stock, known, model.rates and model.rates.nodes or model.residuals
+end
+
+local function sorted_keys(map)
+  local keys = {}
+  for key in pairs(map) do keys[#keys + 1] = key end
+  table.sort(keys)
+  return keys
+end
+
+local function add_capacity(totals, key, side, amount, include_idle)
+  if amount <= 0 and not include_idle then return end
+  local total = totals[key]
+  if not total then
+    total = { key = key, prod = 0, cons = 0 }
+    totals[key] = total
+  end
+  total[side] = total[side] + amount
+  return total
+end
+
+local function material_totals(rates, fuels, activity)
+  local totals = {}
+  local function flow(side, name, key, amount)
+    local total = add_capacity(totals, key, side, amount)
+    if activity and total and rates[name].normal > 0 then
+      total.recipes = total.recipes or {prod = {}, cons = {}}
+      total.recipes[side][name] = true
+    end
+  end
+  Capacity.flows(rates, function(...) flow("cons", ...) end, function(...) flow("prod", ...) end)
+  for key, users in pairs(fuels or {}) do
+    for _, name in ipairs(sorted_keys(users)) do
+      local total = add_capacity(totals, key, "cons", users[name])
+      if activity and total then total.fuel = true end
+    end
+  end
+  return totals
+end
+
+local function cell_memberships(records, ids)
+  local members_by_cell, assigned, shared = {}, {}, {}
+  -- The oldest top-level cell owns each shared unit for this calculation.
+  for _, id in ipairs(ids) do
+    local members = Cells.members(records[id])
+    for unit in pairs(members) do
+      if assigned[unit] then
+        members[unit], shared[unit] = nil, true
+      else
+        assigned[unit] = true
+      end
+    end
+    members_by_cell[id] = members
+  end
+  return members_by_cell, shared
+end
+
+local function cell_activity(record, id, members, shared, period, sources)
+  local surface = record.surface_index
+  if not sources[surface] then
+    local bins, start_tick = Sampler.rate_sources(surface, period)
+    sources[surface] = {bins = bins, start_tick = start_tick}
+  end
+  local source = sources[surface]
+  local measured, seconds = Sampler.cell_rates(id, surface, period, record.since, true, source.bins, source.start_tick)
+  local ambiguous = {}
+  if shared and next(shared) then
+    for unit, machine in pairs(members) do
+      local name = shared[unit] and Sampler.current_recipe(machine)
+      if name then ambiguous[name] = true end
+    end
+  end
+  return {id = id, measured = measured, covered = seconds > 0, ambiguous = ambiguous}
+end
+
+local function recipe_activity(capacity, side, rates, activity)
+  local names = capacity and capacity.recipes and capacity.recipes[side]
+  if not activity.covered or not names or not next(names) or (side == "cons" and capacity.fuel) then return end
+  local possible, completed = 0, 0
+  for _, name in ipairs(sorted_keys(names)) do
+    if activity.ambiguous[name] then return end
+    local measured = activity.measured[name]
+    possible = possible + rates[name].normal
+    completed = completed + (measured and measured.normal_cps or 0)
+  end
+  return possible, completed
+end
+
+local function add_cell_flow(totals, key, capacity, side, amount, rates, activity, include_idle)
+  local row = add_capacity(totals, key, side, amount, include_idle)
+  if not row or not activity then return end
+  row.activity = row.activity or {prod = {possible = 0, completed = 0}, cons = {possible = 0, completed = 0}, low = {}}
+  local combined = row.activity[side]
+  local possible, completed = recipe_activity(capacity, side, rates, activity)
+  if not possible then combined.unknown = true; return end
+  combined.possible, combined.completed = combined.possible + possible, combined.completed + completed
+  if completed < B.LOW * possible then
+    local low = row.activity.low
+    low[activity.id] = low[activity.id] or {}
+    low[activity.id][side] = true
+  end
+end
+
+local function recorded_totals(activity, capacity)
+  local rates = {}
+  local recipes = storage.graph and storage.graph.recipes or {}
+  for name, rate in pairs(activity.measured) do
+    if recipes[name] then
+      rates[name] = {normal = rate.normal_cps, bonus = math.max(0, rate.cps - rate.normal_cps)}
+    end
+  end
+  local totals = material_totals(rates)
+  for key in pairs(capacity) do
+    if not totals[key] then totals[key] = {key = key, prod = 0, cons = 0} end
+  end
+  return totals
+end
+
+local function cell_totals(records, ports_only, period, measured)
+  local ids, totals, sources = sorted_keys(records), {}, {}
+  local members_by_cell, shared = cell_memberships(records, ids)
+  for _, id in ipairs(ids) do
+    local record, members = records[id], members_by_cell[id]
+    local ports = record.ports
+    local activity
+    if measured then activity = cell_activity(record, id, members, nil, period, sources) end
+    if (measured and activity.covered) or (not measured and next(members)) then
+      local rates, fuels = Capacity.rates(members, measured and shared or nil, ports and ports.inputs, not measured)
+      local capacity = material_totals(rates, fuels, measured or period ~= nil)
+      if not measured and period and next(capacity) then
+        activity = cell_activity(record, id, members, shared, period, sources)
+      end
+      local visible = measured and recorded_totals(activity, capacity) or capacity
+      for key, total in pairs(visible) do
+        local possible = capacity[key]
+        if ports_only then
+          local net = total.prod - total.cons
+          local idle = measured and possible and total.prod == 0 and total.cons == 0
+          local direction = idle and (possible.prod - possible.cons) or net
+          if direction > Ratio.EPSILON and (not ports or ports.outputs[key]) then
+            add_cell_flow(totals, key, possible, "prod", net, rates, activity, idle)
+          elseif direction < -Ratio.EPSILON and (not ports or ports.inputs[key]) then
+            add_cell_flow(totals, key, possible, "cons", -net, rates, activity, idle)
+          end
+        else
+          add_cell_flow(totals, key, possible, "prod", total.prod, rates, activity, measured and possible and possible.prod > 0)
+          add_cell_flow(totals, key, possible, "cons", total.cons, rates, activity, measured and possible and possible.cons > 0)
+        end
+      end
+    end
+  end
+  return totals
+end
+
+local function activity_fraction(activity)
+  if activity and not activity.unknown and activity.possible > 0 then
+    return activity.completed / activity.possible
+  end
+end
+
+local function material_kind(key)
+  return key:match("^[^/]+")
+end
+
+local function buffer_materials(stop, ports)
+  local candidates = RailSuggestions.materials(Rail.name(stop) or "")
+  if not next(candidates) and ports then
+    if stop.role == "import" or stop.role == "both" then
+      for key in pairs(ports.inputs) do candidates[key] = true end
+    end
+    if stop.role == "export" or stop.role == "both" then
+      for key in pairs(ports.outputs) do candidates[key] = true end
+    end
+  end
+  local single = {}
+  for key in pairs(candidates) do
+    local kind = material_kind(key)
+    if single[kind] == nil then single[kind] = key else single[kind] = false end
+  end
+  return candidates, single
+end
+
+local function buffer_kind(entity)
+  if entity.type == "storage-tank" then return "fluid" end
+  if entity.type == "container" or entity.type == "logistic-container" then return "item" end
+end
+
+local function dedicated_buffer(entity, kind, key, contents)
+  local item = contents[1]
+  if not key or #contents > 1 or (item and key ~= item.kind .. "/" .. item.name) then return end
+  local count, maximum, quality = item and item.count or 0
+  if kind == "fluid" then
+    local boxes = entity.prototype.fluidbox_prototypes
+    if boxes and #boxes == 1 then
+      maximum = entity.get_fluid_capacity(1)
+    end
+  else
+    local inventory = entity.get_inventory(defines.inventory.chest)
+    if inventory and inventory.get_insertable_count then
+      quality = item and item.quality or "normal"
+      maximum = count + inventory.get_insertable_count({name = key:sub(6), quality = quality})
+    end
+  end
+  if maximum and maximum > 0 and count <= maximum then
+    return {count = count, maximum = maximum, quality = quality}
+  end
+end
+
+local function record_buffer(target, key, fill)
+  local total = target[key] or {count = 0, maximum = 0}
+  target[key] = total
+  if not fill or (total.maximum > 0 and total.quality ~= fill.quality) then
+    total.unknown = true
+  else
+    total.count = total.count + fill.count
+    total.maximum = total.maximum + fill.maximum
+    total.quality = fill.quality
+  end
+end
+
+local function cell_root(id, records, roots)
+  local root = id
+  while not roots[root] and records[root] and records[root].parent_id do root = records[root].parent_id end
+  root = roots[root] or root
+  local at = id
+  while at ~= root and not roots[at] do
+    roots[at] = root
+    at = records[at].parent_id
+  end
+  roots[root] = root
+  return root
+end
+
+local function linked_buffer_stock(records, totals, all_records, root_id, seen)
+  local stock, maxima, by_cell, roots = {}, {}, {}, {}
+  seen = seen or {}
+  local force = ForceScope.force()
+  for _, id in ipairs(sorted_keys(records)) do
+    local record = records[id]
+    local surface, stops = record.surface_index, record.stops
+    local root = root_id or cell_root(id, all_records, roots)
+    local cell = by_cell[root] or {import = {}, export = {}}
+    by_cell[root] = cell
+    for _, unit in ipairs(sorted_keys(stops)) do
+      local stop = stops[unit]
+      local ports = record.ports
+      local candidates, single = buffer_materials(stop, ports)
+      local cargo_directions
+      local function observe(key, fill)
+        if not totals[key] then return end
+        record_buffer(maxima, key, fill)
+        local role = stop.role
+        if role == "both" then
+          local input, output = ports and ports.inputs[key], ports and ports.outputs[key]
+          if input and output then return end
+          if input then
+            role = "import"
+          elseif output then
+            role = "export"
+          else
+            cargo_directions = cargo_directions or Rail.cargo_directions(unit)
+            role = cargo_directions[key]
+          end
+        end
+        local directional = cell[role]
+        if directional then record_buffer(directional, key, fill) end
+      end
+      if Rail.live_stop(stop, surface) then
+        for _, buffer in ipairs(sorted_keys(stop.buffers)) do
+          local entity = stop.buffers[buffer]
+          local kind = entity.valid and entity.unit_number and entity.force == force
+            and entity.surface.index == surface and buffer_kind(entity)
+          if not kind then
+            for key in pairs(candidates) do observe(key) end
+          elseif not seen[entity.unit_number] then
+            seen[entity.unit_number] = true
+            local contents = Rail.stock({buffers = {[entity.unit_number] = entity}}, surface)
+            local dedicated = single[kind]
+            local fill = dedicated_buffer(entity, kind, dedicated, contents)
+            for _, item in ipairs(contents) do
+              local key = item.kind .. "/" .. item.name
+              if totals[key] then stock[key] = (stock[key] or 0) + item.count end
+              if not candidates[key] then observe(key) end
+            end
+            for key in pairs(candidates) do
+              if material_kind(key) == kind then
+                if totals[key] and #contents == 0 then stock[key] = stock[key] or 0 end
+                observe(key, key == dedicated and fill or nil)
+              end
+            end
+          else
+            for key in pairs(candidates) do if material_kind(key) == kind then observe(key) end end
+          end
+        end
+      else
+        for key in pairs(candidates) do observe(key) end
+      end
+    end
+  end
+  return stock, maxima, by_cell
+end
+
+local function low_activity_status(empty, full, low)
+  if empty and not full then return "limited" end
+  if full and not empty then return "overbuilt" end
+  if low then return "starved" end
+end
+
+local function activity_status(row, by_cell)
+  local low_activity, empty, full
+  for id, low in pairs(row.activity.low) do
+    local producer, consumer = row.pu and low.prod, row.cu and low.cons
+    if producer or consumer then
+      low_activity = true
+      local cell = by_cell[id]
+      local input = consumer and cell and cell.import[row.key]
+      local output = producer and cell and cell.export[row.key]
+      empty = empty or (input and not input.unknown and input.count == 0)
+      full = full or (output and not output.unknown and output.maximum - output.count <= Ratio.EPSILON)
+    end
+  end
+  return low_activity_status(empty, full, low_activity)
+end
+
+local function scoped_cells(sidx, include_stock)
+  local cells = ForceScope.data().production_cells
+  local records, stock_records = {}, {}
+  for id, record in pairs(cells and cells.records or {}) do
+    if not sidx or record.surface_index == sidx then
+      if not record.parent_id then records[id] = record end
+      if include_stock and record.stops and next(record.stops) then stock_records[id] = record end
+    end
+  end
+  return records, stock_records, cells and cells.records
+end
+
+-- Scope production to saved cells on the viewed force and surface. Measured
+-- rows use recorded crafts, while full-speed rows use current machine capacity.
+-- In port mode each top-level cell's internal flows are netted before combining.
+function B.cell_rows(sidx, ports_only, period, measured)
+  local records, stock_records, all = scoped_cells(sidx, measured or period)
+  local totals = cell_totals(records, ports_only, period, measured)
+  local stock, maxima, by_cell = {}, {}, {}
+  if next(stock_records) and next(totals) then stock, maxima, by_cell = linked_buffer_stock(stock_records, totals, all) end
+  local rows = {}
+  for _, row in pairs(totals) do
+    local reference = math.max(row.prod, row.cons)
+    row.net = row.prod - row.cons
+    row.netp = reference > 0 and row.net / reference or 0
+    if math.abs(row.net) <= math.max(Ratio.EPSILON, Ratio.TOLERANCE * reference) then
+      row.status = "ok"
+    else
+      row.status = row.net > 0 and "surplus" or "deficit"
+    end
+    if row.activity then
+      row.pu, row.cu = activity_fraction(row.activity.prod), activity_fraction(row.activity.cons)
+      row.activity_status = activity_status(row, by_cell)
+      row.activity = nil
+    end
+    row.stock = stock[row.key]
+    local maximum = maxima[row.key]
+    if maximum and not maximum.unknown then row.stock_max = maximum.maximum end
+    rows[#rows + 1] = row
+  end
+  table.sort(rows, row_before)
+  return rows
+end
+
+local function input_activity(keys, recorded, capacity, rates, activity, evidence)
+  local sum, count, limited = 0, 0, false
+  for _, key in ipairs(keys) do
+    local possible = capacity[key]
+    if recipe_activity(possible, "cons", rates, activity) then
+      local ratio = (recorded[key] and recorded[key].cons or 0) / possible.cons
+      sum, count = sum + ratio, count + 1
+      local buffer = evidence and evidence.import[key]
+      limited = limited or (ratio < B.LOW and buffer and not buffer.unknown and buffer.count == 0)
+    end
+  end
+  return count > 0 and sum / count or nil, limited
+end
+
+-- Keep each configured output tied to a specific top-level cell. Input activity
+-- averages material ratios, so abundant fluids do not outweigh small item inputs.
+function B.cell_entries(sidx, period, measured)
+  local records, stock_records, all = scoped_cells(sidx, true)
+  local ids, rows, sources, roots, buffers, seen = sorted_keys(records), {}, {}, {}, {}, {}
+  local members, shared = cell_memberships(records, ids)
+  for id, record in pairs(stock_records) do
+    local root = cell_root(id, all, roots)
+    buffers[root] = buffers[root] or {}
+    buffers[root][id] = record
+  end
+  for _, id in ipairs(ids) do
+    local record = records[id]
+    local ports = record.ports
+    if ports and next(ports.outputs) then
+      local rates, fuels = Capacity.rates(members[id], nil, ports.inputs, true)
+      local capacity = material_totals(rates, fuels, true)
+      local activity = cell_activity(record, id, members[id], shared, period, sources)
+      local recorded = activity.covered and recorded_totals(activity, capacity) or nil
+      local visible = capacity
+      if measured then visible = recorded end
+
+      local stock, maxima, evidence = {}, {}, nil
+      if buffers[id] then
+        local relevant, by_cell = {}, nil
+        for key in pairs(ports.inputs) do relevant[key] = true end
+        for key in pairs(ports.outputs) do relevant[key] = true end
+        stock, maxima, by_cell = linked_buffer_stock(buffers[id], relevant, all, id, seen)
+        evidence = by_cell[id]
+      end
+      local inputs = sorted_keys(ports.inputs)
+      local cu, limited
+      if recorded then cu, limited = input_activity(inputs, recorded, capacity, rates, activity, evidence) end
+
+      for key in pairs(ports.outputs) do
+        local total = visible and visible[key]
+        local possible, completed = recipe_activity(capacity[key], "prod", rates, activity)
+        local pu = possible and completed / possible or nil
+        local maximum, output = maxima[key], evidence and evidence.export[key]
+        local low_output = pu and pu < B.LOW
+        local full = low_output and output and not output.unknown and output.maximum - output.count <= Ratio.EPSILON
+        rows[#rows + 1] = {
+          key = key, cell_id = id, cell_name = record.name, input_count = #inputs,
+          prod = visible and (total and total.prod - total.cons or 0) or nil,
+          pu = pu, cu = cu, stock = stock[key], stock_max = maximum and not maximum.unknown and maximum.maximum or nil,
+          activity_status = low_activity_status(limited, full, low_output or cu and cu < B.LOW),
+        }
+      end
+    end
+  end
+  table.sort(rows, function(a, b)
+    if a.cell_name ~= b.cell_name then return a.cell_name < b.cell_name end
+    if a.cell_id ~= b.cell_id then return a.cell_id < b.cell_id end
+    return a.key < b.key
+  end)
+  return rows
 end
 
 return B

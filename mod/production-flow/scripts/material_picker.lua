@@ -92,30 +92,94 @@ function P.button(row, key, target, name)
   return b
 end
 
+local function add_heading_caption(heading, index)
+  local caption = heading.add { type = "label", name = "ssk_material_name", style = "caption_label", index = index }
+  caption.style.maximal_width = 160
+  caption.style.single_line = true
+  return caption
+end
+
 function P.add_heading(row, width)
-  local heading = row.add { type = "flow", name = "ssk_material_heading", direction = "horizontal" }
+  local heading = row.add { type = "flow", name = "ssk_material_heading", direction = "horizontal", tags = { width = width } }
   heading.style.vertical_align = "center"
   heading.style.horizontal_spacing = 8
-  heading.add { type = "label", caption = Loc("material-picker-item-fluid") }
+  heading.add { type = "label", name = "ssk_material_prompt", caption = Loc("material-picker-item-fluid") }
   P.button(heading, nil, "balance", "ssk_material_slot")
-  if width >= 680 then
-    local caption = heading.add { type = "label", name = "ssk_material_name", style = "caption_label" }
-    caption.style.maximal_width = 160
-    caption.style.single_line = true
-  end
+  if width >= 680 then add_heading_caption(heading) end
   return heading
 end
 
-function P.update_heading(heading, key)
+local function heading_material(key)
   local kind, name
   if key then kind, name = key:match("^([^/]+)/(.+)$") end
   local proto = kind and prototypes[kind] and prototypes[kind][name]
-  local caption = proto and proto.localised_name or name or Loc("history-no-material-selected")
-  P.update_button(heading.ssk_material_slot, proto and key, "balance")
+  return proto and proto.localised_name or name or Loc("history-no-material-selected"), proto and key
+end
+
+function P.update_heading(heading, key)
+  local caption, material = heading_material(key)
+  P.update_button(heading.ssk_material_slot, material, "balance")
   if heading.ssk_material_name then
     heading.ssk_material_name.caption = caption
     heading.ssk_material_name.tooltip = caption
   end
+end
+
+function P.update_balance_jump(heading, key, cell_id, cell_name, history, separate_actions, surface_scope)
+  if not heading then return end
+  local button = heading.ssk_jump_to_cells
+  local show = type(cell_id) == "number" and valid_material(key)
+  if show and not button then
+    button = heading.add { type = "sprite-button", name = "ssk_jump_to_cells", style = "tool_button",
+      sprite = "utility/right_arrow", tooltip = Loc("balance-jump-to-cell") }
+    button.style.width, button.style.height = 28, 28
+  end
+  if button then
+    button.enabled, button.visible = show, show
+    button.tags = show and { ssk_ui = "balance_jump_cells", key = key, cell_id = cell_id } or {}
+  end
+  local name, prompt = heading.ssk_material_name, heading.ssk_material_prompt
+  local width, back = heading.tags.width or 0, heading.ssk_folded_back
+  -- Reserve space for the material slot, arrow, and adjacent toolbar controls.
+  local reserved = (separate_actions and 116 or history and 368 or 536) + (back and 36 or 0)
+  local material = heading_material(key)
+  if prompt then
+    if surface_scope then
+      local context = key and Loc.join(Loc("balance-surface-scope"), " · ", material) or Loc("balance-surface-scope")
+      local context_width = math.max(44, math.min(180, math.floor((width - reserved) * 0.45)))
+      prompt.caption, prompt.tooltip = context, Loc.join(context, "\n", Loc("balance-measured-inspector-help"))
+      prompt.style.maximal_width, prompt.style.single_line = context_width, true
+      prompt.style.horizontally_squashable = true
+      reserved = reserved + context_width + 8
+    else
+      prompt.caption, prompt.tooltip = Loc("material-picker-item-fluid"), ""
+      prompt.style.maximal_width, prompt.style.single_line = 180, true
+      prompt.style.horizontally_squashable = false
+    end
+    prompt.visible = surface_scope == true or not show
+  end
+  if show then
+    name = name or add_heading_caption(heading, button.get_index_in_parent())
+    local identity = (cell_name and cell_name ~= "" and cell_name .. " " or "") .. "#" .. cell_id
+    local caption = Loc("cells-node-name", identity)
+    name.caption, name.visible = caption, true
+    name.tooltip = Loc.join(caption, "\n", Loc("material-picker-item-fluid"), " ", material)
+    name.style.maximal_width = math.max(24, math.min(440, width - reserved))
+    name.style.horizontally_squashable = true
+    heading.style.horizontally_squashable = true
+    button.tooltip = Loc.join(Loc("balance-jump-to-cell"), "\n", caption)
+  elseif name then
+    if width >= 680 then
+      local caption = heading_material(key or heading.ssk_material_slot.tags.current)
+      name.caption, name.tooltip = caption, caption
+      name.visible = not surface_scope
+      name.style.maximal_width = back and 124 or 160
+      name.style.horizontally_squashable = false
+    else
+      name.destroy()
+    end
+  end
+  if not show then heading.style.horizontally_squashable = surface_scope == true end
 end
 
 -- Per-player serialized state: locale identifies the translation cache, names maps

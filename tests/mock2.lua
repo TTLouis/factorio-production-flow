@@ -26,6 +26,7 @@ local function new_elem(spec, parent)
   end
   e.destroy = function() Elem.destroy(e) end
   e.add_tab = function() end
+  e.remove_tab = function() end
   e.focus = function() e.focused = true end
   e.bring_to_front = function() end
   return e
@@ -145,10 +146,10 @@ helpers = { is_valid_sprite_path = function() return true end, table_to_json = t
             write_file = function(n, d, append, pi) WRITES[n] = (append and (WRITES[n] or "") or "") .. d end }
 storage = {}
 package.loaded["mod-gui"] = { button_style = "mod_gui_button", get_button_flow = function(p) return p.gui.top end }
-local handlers, nth = {}, {}
+local handlers, nth, event_filters = {}, {}, {}
 defines = { inventory={chest=1}, events = setmetatable({}, { __index = function(_, k) return k end }) }
 script = { active_mods = { ["production-flow"] = "0.0.6", base = "2.0.77", ["space-age"] = "2.0.77" }, on_init = function(f) handlers.init = f end, on_configuration_changed = function(f) handlers.cc = f end,
-           on_event = function(id, f) handlers[id] = f end, on_nth_tick = function(n, f) nth[n] = f end }
+           on_event = function(id, f, filters) handlers[id], event_filters[id] = f, filters end, on_nth_tick = function(n, f) nth[n] = f end }
 commands = { add_command = function(n, h, f) handlers["cmd_" .. n] = f end }
 
 dofile(TESTDIR .. "/render_mock.lua")
@@ -293,11 +294,12 @@ dofile(TESTDIR .. "/full_readability_test.lua")
 dofile(TESTDIR .. "/recipe_api_test.lua")
 dofile(TESTDIR .. "/productivity_test.lua")
 dofile(TESTDIR .. "/selection_refresh_test.lua")
+dofile(TESTDIR .. "/balance_capacity_ui_test.lua")
 dofile(TESTDIR .. "/chart_budget_test.lua")
 dofile(TESTDIR .. "/history_ui_test.lua")
 dofile(TESTDIR .. "/plain_names_test.lua")
 dofile(TESTDIR .. "/usability_test.lua")
-dofile(TESTDIR .. "/chest_stock_test.lua")
+assert(loadfile(TESTDIR .. "/chest_stock_test.lua"))(handlers, event_filters)
 dofile(TESTDIR .. "/material_picker_test.lua")
 dofile(TESTDIR .. "/watch_test.lua")
 dofile(TESTDIR .. "/tab_visibility_test.lua")(handlers)
@@ -307,6 +309,7 @@ dofile(TESTDIR .. "/cells_clone_test.lua")
 dofile(TESTDIR .. "/cells_ports_test.lua")
 dofile(TESTDIR .. "/cells_split_test.lua")
 dofile(TESTDIR .. "/cells_ratio_test.lua")
+dofile(TESTDIR .. "/cell_favourites_test.lua")
 dofile(TESTDIR .. "/transfers_ui_test.lua")
 dofile(TESTDIR .. "/se_logistics_ui_test.lua")
 dofile(TESTDIR .. "/gui_state_lifecycle_test.lua")(handlers)

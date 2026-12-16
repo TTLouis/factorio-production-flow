@@ -6,6 +6,29 @@ for _, r in ipairs(rows) do
     r.status, r.key, r.prod, r.cons, r.netp * 100, r.pu and string.format("%.2f", r.pu) or "-", r.cu and string.format("%.2f", r.cu) or "-",
     tostring(r.stock), r.trend and string.format("%.0f", r.trend) or "-", r.eta and string.format("%.0f", r.eta) or "-"))
 end
+
+do
+  local saved_stock = storage.stock
+  local active, stored_only = "fluid/petroleum-gas", "fluid/tank-only"
+  storage.stock = {{tick=0, s={[1]={}}}}
+  local function find_row(key)
+    local current = B.rows(1, 600)
+    for _, row in ipairs(current) do if row.key == key then return row end end
+  end
+  assert(find_row(active).stock == nil, "An item-only scan must not imply empty tanks")
+  storage.stock[2] = {tick=3600, s={[1]={}}, tanks={[1]={[stored_only]=12.5}}}
+  local only = find_row(stored_only)
+  assert(only.status == "stored" and only.stock == 12.5 and only.prod == 0 and only.cons == 0 and only.trend == nil)
+  assert(find_row(active).stock == 0, "A covered tank scan may report a known zero for active fluids")
+  storage.stock[2].tanks[1][active] = 60
+  storage.stock[3] = {tick=7200, s={[1]={}}, tanks={[1]={[active]=60}}}
+  storage.stock[4] = {tick=10800, s={[1]={}}, tanks={[1]={[active]=30}}}
+  local row = find_row(active)
+  assert(row.stock == 30 and row.trend == -15 and row.eta == 120, "Tank stock feeds the standard Balance rate and ETA logic")
+  local _, _, item_stock = B.rows(1, 600)
+  assert(not item_stock[active], "Balance watches must still receive the item-only snapshot")
+  storage.stock = saved_stock
+end
 local UI = TREQ("scripts.ui")
 storage.ui[1].tab_id = "balance"; storage.ui[1].bal_filter = "all"; UI.refresh(game.players[1])
 UI.on_selection({ element = { valid = true, tags = { ssk_ui = "bal_filter" }, selected_index = 1 }, player_index = 1 })

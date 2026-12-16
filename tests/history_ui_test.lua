@@ -48,6 +48,19 @@ History.build = function(surface, period, key)
       points = { { start_tick = 3000, end_tick = 3900, seconds = 15, made = 40, used = 40, net = 0, uses = {} } },
       usage_keys = {}, stock = {}, stock_supported = not fluid }
   end
+  if data_state == "stock-window-edges" then
+    return { start_tick = 0, end_tick = 6000, seconds = 0, points = {}, usage_keys = {}, stock_supported = true,
+      import_receipts = {{tick = 0, count = 7}, {tick = 6000, count = 8}},
+      stock = {
+        {tick = -6000, count = 900, measured = true},
+        {tick = -250, count = 10, joined = true},
+        {tick = 500, count = 20, joined = true},
+        {tick = 2600, count = 5},
+        {tick = 3400, count = 11, measured = true},
+        {tick = 6000, count = 15, measured = true},
+        {tick = 6500, count = 33, measured = true},
+      } }
+  end
   if data_state then
     return { start_tick = 0, end_tick = 6000, seconds = data_state == "idle" and 100 or 0,
       bucket_seconds = 15, points = {}, usage_keys = {}, stock = {}, stock_supported = not fluid,
@@ -298,7 +311,9 @@ assert(rate_state.visible and LOC(rate_state.caption):find("No recorded", 1, tru
 data_state = nil
 
 assert(UI.on_click(event({ tags = { ssk_ui = "focus_item", key = "fluid/water" } })))
-assert(not stock_camera.parent.visible and LOC(named(root, "ssk_history_stock_state").caption):find("Fluid tanks", 1, true))
+local fluid_stock_state = named(root, "ssk_history_stock_state")
+assert(not stock_camera.parent.visible and fluid_stock_state.visible
+  and fluid_stock_state.caption[1] == "production-flow.history-chest-stock-history-is-available-for-items")
 select_inspector(1)
 assert(us.bal_mode == "flow" and named(inspector_tabs, "ssk_balance_flow_panel").ssk_sp)
 assert(fx.focus == "fluid/water" and named(root, "ssk_bal_items") == items)
@@ -327,6 +342,33 @@ assert(UI.on_hover(event(target), true) and hover.bands[1].sprite.visible)
 UI.refresh(player, true)
 assert(not gui_plot.valid and target.valid and storage.history_hover[player.index].bands[1].sprite.visible,
   "A GUI plot refresh must preserve the active tooltip target and redraw its highlight")
+local rate_host, net_host = target.parent.parent, named(root, "ssk_history_net_plot")
+local saved_scale = player.display_scale
+for _, scale in ipairs({1, 1.25, 1.5}) do
+  player.display_scale = scale
+  UI.refresh(player, true)
+  local function px(x) return math.floor(x * scale) end
+  local function check_stroke(host, colors)
+    local plot = host.ssk_history_gui_plot
+    local targets = host.ssk_history_tooltips.children
+    local covered = {}
+    for _, wrapper in ipairs(plot.children) do
+      local sprite = wrapper.children[1]
+      if sprite and colors[sprite.sprite] then
+        local left = px(wrapper.style.left_margin)
+        for x = left, left + px(sprite.style.width) - 1 do covered[x] = true end
+      end
+    end
+    local first, second, after_gap = targets[1].tags, targets[2].tags, targets[3].tags
+    for x = px(first.left), px(second.right) - 2 do
+      assert(covered[x], "Recorded buckets have a device-pixel break at scale " .. scale)
+    end
+    assert(not covered[px((second.right + after_gap.left) / 2)], "The partial bucket must remain a real gap")
+  end
+  check_stroke(rate_host, {["ssk-plot-history_made"] = true})
+  check_stroke(net_host, {["ssk-plot-history_surplus"] = true, ["ssk-plot-history_used"] = true})
+end
+player.display_scale = saved_scale
 local active_mods=script.active_mods
 script.active_mods={["space-exploration"]="0.7.64"}
 us.renderer="poly"
@@ -336,9 +378,350 @@ assert(camera.parent.children[1] == camera and target.valid,
   "The selected renderer must install a camera beneath retained targets even in Space Exploration")
 script.active_mods=active_mods
 assert(UI.on_hover(event(target), false) and not storage.history_hover[player.index].bands[1].rect.visible)
+
+local function check_stock_window_edges()
+  local host = named(root, "ssk_history_stock_plot")
+  local function check(width, bars)
+    local left, right = 52, width - 24
+    local estimates, measurements, receipts, leading, at_now = 0, 0, 0, false, false
+    local gap = left + (right - left) * 0.75
+    for _, bar in ipairs(bars) do
+      assert(bar.first >= left and bar.last <= right, "Stock paint must stay inside the time axis")
+      if bar.kind == "estimated" then
+        estimates = estimates + 1
+        leading = leading or bar.first == left
+        assert(bar.last <= gap or bar.first > gap, "Clipping must preserve the gap between unjoined samples")
+      elseif bar.kind == "measured" then
+        measurements = measurements + 1
+        at_now = at_now or bar.last == right
+      else
+        receipts = receipts + 1
+      end
+    end
+    assert(estimates == 3 and leading and measurements == 2 and at_now and receipts == 2,
+      "Keep the visible portion of a joined estimate and skip out-of-window measurements")
+    local hovered_measurements = 0
+    for _, target in ipairs(host.ssk_history_tooltips.children) do
+      if target.visible and target.tags.measured then hovered_measurements = hovered_measurements + 1 end
+    end
+    assert(hovered_measurements == 1, "Invisible stock measurements must have no tooltip")
+  end
+
+  data_state = "stock-window-edges"
+  us.renderer = "sprites"
+  UI.refresh(player, true)
+  local plot, bars = host.ssk_history_gui_plot, {}
+  local kinds = { ["ssk-plot-estimated"] = "estimated", ["ssk-plot-measured"] = "measured", ["ssk-plot-receipt"] = "receipt" }
+  for _, wrapper in ipairs(plot.children) do
+    local sprite = wrapper.children[1]
+    local kind = sprite and kinds[sprite.sprite]
+    if kind and (kind ~= "receipt" or sprite.style.height == 4) then
+      local first = wrapper.style.left_margin
+      bars[#bars + 1] = {kind = kind, first = first, last = first + sprite.style.width}
+    end
+  end
+  check(plot.style.width, bars)
+
+  us.renderer = "poly"
+  UI.refresh(player, true)
+  local view = host.ssk_history_stock_camera
+  local origin = view.position[1] - view.style.width / 64
+  bars = {}
+  for _, object in ipairs(objects()) do
+    local rgb = object.a.color
+    local kind = rgb and ({[67/255] = "estimated", [181/255] = "measured", [139/255] = "receipt"})[rgb[1]]
+    if object.k == "rect" and kind then
+      bars[#bars + 1] = {kind = kind, first = (object.a.left_top[1] - origin) * 32,
+        last = (object.a.right_bottom[1] - origin) * 32}
+    end
+  end
+  check(view.style.width, bars)
+  data_state = nil
+  UI.refresh(player, true)
+end
+
+check_stock_window_edges()
 old = objects()
 UI.close(player)
 assert(not old[1].valid and #objects() == 0, "closing History clears its render objects")
+
+local function check_cell_entry_jump()
+  local Balance = TREQ("scripts.balance")
+  local CellsUI = TREQ("scripts.cells_ui")
+  local key, first, second = "item/iron-plate", 901, 902
+  local saved_plate = rawget(prototypes.item, "iron-plate")
+  local material_name = "Iron plate"
+  prototypes.item["iron-plate"] = setmetatable({localised_name = {"", material_name}},
+    {__index = prototypes.item["iron-plate"]})
+  local surface = player.surface
+  local saved_entries, saved_cells, saved_favourites = Balance.cell_entries, storage.production_cells, storage.cell_favourites
+  local saved_cell_history, saved_fill = History.cell_history, SK.fill
+  local state = {tab_id = "balance", bal_mode = "history", bal_filter = "all", surface = surface.name, period = 600}
+  storage.ui[player.index], storage.cell_favourites = state, nil
+  local function record(id, name)
+    return {id = id, name = name, surface_index = surface.index, display_item = key, members = {}, positions = {},
+      ports = {inputs = {}, outputs = {[key] = true}}}
+  end
+  local records = {[first] = record(first, "First smelter"), [second] = record(second, "Second smelter")}
+  local second_stock = 55
+  storage.production_cells = {records = records, drafts = {}, next_id = second + 1}
+  Balance.cell_entries = function(sidx, period, measured)
+    assert(sidx == surface.index and period == 600 and measured == (not state.bal_cell_full_speed))
+    return {
+      {key = key, cell_id = first, cell_name = "First smelter", prod = 2, input_count = 1, activity_status = "limited",
+        stock = 0, stock_max = 120},
+      {key = key, cell_id = second, cell_name = "Second smelter", prod = 3, input_count = 1, stock = second_stock},
+    }
+  end
+  local cell_calls, cell_request, flow_request = 0
+  History.cell_history = function(period, material, record)
+    assert(period == 600 and material == key and records[record.id] == record and record.surface_index == surface.index)
+    cell_calls, cell_request = cell_calls + 1, record
+    local made = record.id == first and 17 or 29
+    return { start_tick = 0, end_tick = 6000, seconds = 15, bucket_seconds = 15, usage_keys = {}, usage_totals = {},
+      points = {{start_tick = 3000, end_tick = 3900, seconds = 15, made = made, used = 1, net = made - 1, uses = {}}},
+      stock = {}, stock_supported = false }
+  end
+  SK.fill = function(p, panel, chart, width, height, full, auto, source, ...)
+    if panel.name == "ssk_balance_flow_panel" then flow_request = {chart.sidx, chart.period, chart.focus, source} end
+    return saved_fill(p, panel, chart, width, height, full, auto, source, ...)
+  end
+
+  UI.open(player, {width = 1800, height = 1000})
+  local window = player.gui.screen.ssk_main
+  local function action(name, id)
+    return find(window, function(e) return e.tags.ssk_ui == name and (not id or e.tags.cell_id == id) end)
+  end
+  local function set_option(name, value)
+    local option = assert(action(name))
+    option.state = value
+    assert(UI.on_checked(event(option)))
+  end
+  local function inspector_tabs()
+    return named(window, "ssk_balance_inspector_tabs")
+  end
+  local function inspector_panel()
+    local tabs = inspector_tabs()
+    if state.bal_mode == "cell_history" then return tabs.ssk_balance_cell_history_panel end
+    return state.bal_mode == "history" and tabs.ssk_history_panel or tabs.ssk_balance_flow_panel
+  end
+  local function heading()
+    return named(inspector_panel(), "ssk_material_heading")
+  end
+  local function jump_button()
+    local jump = heading().ssk_jump_to_cells
+    return jump and jump.visible and jump
+  end
+  local function expect_entry_jump(id)
+    local material = heading()
+    local slot, jump = material.ssk_material_slot, assert(jump_button())
+    assert(slot.sprite == key and jump.tags.cell_id == id and jump.tags.key == key)
+    assert(LOC(jump.tooltip):find(records[id].name .. " #" .. id, 1, true))
+    local title = assert(material.ssk_material_name)
+    local expected = records[id].name .. " #" .. id
+    assert(LOC(title.caption) == "Cell: " .. expected, "The inspector must identify the selected cell")
+    local tooltip = LOC(title.tooltip)
+    assert(tooltip:find(expected, 1, true) and tooltip:find(material_name, 1, true))
+    local i = title.get_index_in_parent()
+    assert(material.children[i - 1] == slot and material.children[i + 1] == jump,
+      "The cell name and ID belong between the output icon and the Jump to Cells button")
+    return material, jump
+  end
+  local function expect_surface_heading(id)
+    local material, jump = expect_entry_jump(id)
+    local tabs = inspector_tabs()
+    assert(LOC(tabs.ssk_balance_flow_tab.caption) == "Surface flow" and LOC(tabs.ssk_balance_history_tab.caption) == "Surface history")
+    assert(LOC(tabs.ssk_balance_flow_tab.tooltip):find("entire selected surface", 1, true))
+    assert(LOC(tabs.ssk_balance_history_tab.tooltip):find("entire selected surface", 1, true))
+    assert(jump.type == "sprite-button" and jump.spec.style == "tool_button" and jump.style.width == 28 and jump.style.height == 28)
+    if state.bal_mode == "flow" then
+      local prompt = material.ssk_material_prompt
+      assert(prompt.visible and LOC(prompt.caption) == "Surface · " .. material_name)
+      assert(flow_request[1] == surface.index and flow_request[2] == 600 and flow_request[3] == key and not flow_request[4])
+    else
+      local panel = inspector_panel()
+      local rates, stock = named(panel, "ssk_history_rate_caption"), named(panel, "ssk_history_stock_caption")
+      assert(LOC(rates.caption):find("Surface", 1, true) and LOC(rates.caption):find(material_name, 1, true))
+      assert(LOC(stock.caption):find("Surface", 1, true) and named(panel, "ssk_history_stock_legend").visible)
+      assert(request[1] == surface.index and request[2] == 600 and request[3] == key)
+    end
+  end
+  local function expect_cell_history(id)
+    assert(state.bal_mode == "cell_history" and inspector_tabs().selected_tab_index == 3)
+    assert(LOC(inspector_tabs().ssk_balance_cell_history_tab.caption) == "Cell history")
+    assert(cell_request == records[id] and not request and not flow_request, "Cell history must query only the selected cell")
+    expect_entry_jump(id)
+    local panel = inspector_panel()
+    local caption = named(panel, "ssk_history_rate_caption")
+    local expected = "Cell #" .. id .. " · [item=iron-plate] " .. material_name
+    assert(LOC(caption.caption) == expected and LOC(caption.tooltip):find(expected, 1, true) == 1,
+      "The Cell history chart must identify the selected cell and output")
+    local made = id == first and 17 or 29
+    assert(LOC(named(panel, "ssk_history_summary").caption) == LOC({"production-flow.history-made-s-used-s-net-s",
+      tostring(made), "1", "+", tostring(made - 1)}))
+    assert(not named(panel, "ssk_history_stock_legend").visible and not named(panel, "ssk_history_import_legend").visible,
+      "Cell history must omit the surface stock graph and receipts")
+    assert(LOC(named(panel, "ssk_history_stock_caption").caption) == "Linked stock")
+    local stock = named(panel, "ssk_history_stock_state")
+    local amount = id == first and "0 / 120" or tostring(second_stock or "—")
+    assert(stock.visible and LOC(stock.caption) == "Current linked stock  " .. amount)
+    local note = named(panel, "ssk_history_stock_note")
+    assert(note.visible and LOC(note.caption) == "Linked stock history is unavailable.")
+    assert(note.parent == stock.parent and note.get_index_in_parent() == stock.get_index_in_parent() + 1,
+      "The linked stock history note must appear on the line below the current quantity")
+  end
+  local function expect_no_cell_history()
+    local tabs = inspector_tabs()
+    assert(not tabs.ssk_balance_cell_history_tab and not tabs.ssk_balance_cell_history_panel and state.bal_mode ~= "cell_history",
+      "Cell history must be unavailable without a valid visible cell entry")
+  end
+  local function change_inspector(index)
+    local tabs = inspector_tabs()
+    tabs.selected_tab_index = index
+    assert(UI.on_tab_changed(event(tabs)))
+  end
+  local function expect_flow_controls(split)
+    local panel = inspector_tabs().ssk_balance_flow_panel
+    local main = heading().parent
+    local actions = named(panel.ssk_bar, "ssk_toolbar_actions")
+    local action_row = actions.parent
+    if split then
+      assert(action_row.parent == main.parent and action_row.get_index_in_parent() > main.get_index_in_parent(),
+        "Narrow Flow Entries must put the actions below the cell name")
+      assert(heading().ssk_material_name.style.maximal_width >= 180, "The cell name and ID must have room in narrow Flow")
+      assert(panel.ssk_bar.style.height >= main.style.height + action_row.style.height,
+        "The chart must reserve space for both toolbar rows")
+    else
+      assert(action_row == main, "Wide or ordinary Flow must keep the actions alongside the heading")
+    end
+    if state.bal_cell_entries then assert(actions.ssk_machine_action.enabled and actions.ssk_rate_card_action.enabled) end
+    return assert(actions.ssk_chart_settings)
+  end
+
+  assert(not jump_button(), "Regular Balance has no cell identity to jump to")
+  expect_no_cell_history()
+  assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
+  set_option("bal_cell_capacity", true)
+  assert(not jump_button(), "Aggregate Cells Balance has no cell identity to jump to")
+  expect_no_cell_history()
+  set_option("bal_cell_entries", true)
+  assert(state.bal_cell_entries and not state.bal_cell_capacity and not action("bal_cell_ports").enabled)
+  assert(action("bal_cell_full_speed").enabled and not action("bal_cell_full_speed").state)
+  assert(jump_button().tags.cell_id == first and state.bal_entry_cell_id == first)
+  expect_surface_heading(first)
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  assert(state.bal_entry_cell_id == second)
+  expect_surface_heading(second)
+  change_inspector(1)
+  expect_surface_heading(second)
+  expect_flow_controls(false)
+  assert(UI.on_click(event(action("bal_cell_entry", first))))
+  expect_surface_heading(first)
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  change_inspector(2)
+  expect_surface_heading(second)
+  assert(cell_calls == 0, "Surface Flow and History must not query the cell's recorded rates")
+
+  assert(UI.on_click(event(action("bal_cell_entry_fav", first))))
+  assert(CellsUI.favourites(player)[first] and state.bal_entry_cell_id == second and jump_button().tags.cell_id == second,
+    "Starring one smelter must preserve selection of another smelter with the same output")
+  request, flow_request = nil, nil
+  change_inspector(3)
+  expect_cell_history(second)
+  assert(UI.on_click(event(action("bal_cell_entry", first))))
+  expect_cell_history(first)
+  assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
+  set_option("bal_cell_full_speed", true)
+  expect_cell_history(first)
+  set_option("bal_cell_full_speed", false)
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  expect_cell_history(second)
+  second_stock = nil
+  UI.refresh(player, true)
+  expect_cell_history(second)
+  second_stock = 55
+  local filter = action("bal_filter")
+  filter.selected_index = 4
+  local calls_before = cell_calls
+  assert(UI.on_selection(event(filter)) and not jump_button() and state.bal_entry_cell_id == second)
+  expect_no_cell_history()
+  assert(state.bal_mode == "history" and inspector_tabs().selected_tab_index == 2 and cell_calls == calls_before)
+  filter = action("bal_filter")
+  filter.selected_index = 1
+  assert(UI.on_selection(event(filter)) and jump_button().tags.cell_id == second)
+  UI.refresh(player, true)
+  assert(jump_button().tags.cell_id == second, "An automatic refresh must retain the selected cell ID")
+
+  records[second].surface_index = surface.index + 1
+  assert(UI.on_click(event(jump_button())))
+  assert(state.tab_id == "balance" and not state.bal_entry_cell_id and not jump_button(), "A stale row must not jump to another cell")
+  records[second].surface_index = surface.index
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  request, flow_request = nil, nil
+  change_inspector(3)
+  expect_cell_history(second)
+  assert(UI.on_click(event(jump_button())))
+  local tabs = window.ssk_inner.ssk_tabs
+  assert(state.tab_id == "cells" and tabs.tags.ssk_tab_ids[tabs.selected_tab_index] == "cells")
+  assert(state.cells.selected == second and state.cells.view == nil and not player.gui.screen.ssk_cells)
+  assert(state.surface == surface.name and state.sidx == surface.index)
+  local scroll = named(tabs.content_cells, "ssk_cell_list_scroll")
+  local selected = scroll.ssk_cell_list_line.ssk_cell_list.selected_index
+  assert(state.cells.nav_rows[selected].id == second and scroll.last_scroll_target == scroll.ssk_cell_list_line.ssk_cell_list_actions.children[selected])
+  tabs.selected_tab_index = 1
+  assert(UI.on_tab_changed(event(tabs)) and jump_button().tags.cell_id == second)
+  expect_cell_history(second)
+
+  calls_before = cell_calls
+  player.gui.screen.add {type = "frame", name = "ssk_material_picker", tags = {target = "balance"}}
+  assert(UI.on_selection(event({tags = {ssk_picker = "pick", key = key}})))
+  assert(SK.balance_state(state).focus == key and not state.bal_entry_cell_id and not jump_button(),
+    "Free material selection must clear cell identity even when the material did not change")
+  expect_no_cell_history()
+  assert(state.bal_mode == "history" and inspector_tabs().selected_tab_index == 2 and cell_calls == calls_before)
+  assert(LOC(heading().ssk_material_name.caption) == material_name)
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  state.bal_mode = "flow"
+  UI.open(player, {width = 1100, height = 620})
+  window = player.gui.screen.ssk_main
+  expect_surface_heading(second)
+  local settings = expect_flow_controls(true)
+  assert(UI.on_click(event(settings)) and inspector_tabs().ssk_balance_flow_panel.ssk_settings,
+    "The Chart settings button must work from the lower row")
+  assert(UI.on_click(event(expect_flow_controls(true))) and not inspector_tabs().ssk_balance_flow_panel.ssk_settings)
+  request, flow_request = nil, nil
+  change_inspector(3)
+  expect_cell_history(second)
+  records[second].ports.outputs[key] = nil
+  calls_before = cell_calls
+  UI.refresh(player, true)
+  expect_no_cell_history()
+  assert(state.bal_mode == "history" and cell_calls == calls_before, "Removing the configured output must invalidate Cell history")
+  records[second].ports.outputs[key] = true
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  request, flow_request = nil, nil
+  change_inspector(3)
+  expect_cell_history(second)
+  assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
+  set_option("bal_cell_capacity", true)
+  expect_no_cell_history()
+  assert(not jump_button(), "The cell identity must clear when switching to aggregate Cells Balance")
+  set_option("bal_cell_capacity", false)
+  change_inspector(1)
+  expect_flow_controls(false)
+  UI.open(player, {width = 1800, height = 1000})
+  window = player.gui.screen.ssk_main
+  local title = heading().ssk_material_name
+  assert(not jump_button() and title and not LOC(title.caption):find("smelter #", 1, true),
+    "The cell identity must not carry over to the regular Balance heading")
+  UI.close(player)
+  prototypes.item["iron-plate"] = saved_plate
+  storage.ui[player.index], storage.production_cells, storage.cell_favourites = us, saved_cells, saved_favourites
+  Balance.cell_entries = saved_entries
+  History.cell_history, SK.fill = saved_cell_history, saved_fill
+end
+
+check_cell_entry_jump()
 History.build = previous_build
 us.bal_mode, us.bal_usage_breakdown, us.period, us.bal_filter, fx.focus =
   saved_mode, saved_breakdown, saved_period, saved_filter, saved_focus

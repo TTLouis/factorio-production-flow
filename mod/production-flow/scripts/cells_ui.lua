@@ -15,6 +15,8 @@ UI.SHOW_RATE_CALCULATOR = false
 local TAB_HEADER = 48
 local VIEW_PADDING = 8
 local MAP_BAR = 40
+local SIDEBAR_WIDTH, ACTION_SIZE, SPLIT_GAP = 260, 28, 8
+local WIDE_SIDEBAR_MIN_CONTENT = 820
 UI.ZOOM_MIN, UI.ZOOM_MAX = 0.05, 2
 
 -- Centre and size (tiles) of the area the cells' machines cover.
@@ -359,8 +361,28 @@ function UI.navigate(state, id)
   state.rail = { axis = state.rail and state.rail.axis }
 end
 
+-- Label duplicate names on each surface. Prefix the ID so it remains visible
+-- when Factorio truncates a long name in the sidebar.
+local function cell_names(records, sidx)
+  local counts = {}
+  for _, record in pairs(records) do
+    local surface, name = record.surface_index, record.name
+    if name and (not sidx or surface == sidx) then
+      local names = counts[surface] or {}
+      counts[surface] = names
+      names[name] = (names[name] or 0) + 1
+    end
+  end
+  return function(id)
+    local record = records[id]
+    local names, name = counts[record.surface_index], record.name or ""
+    if names and (names[name] or 0) > 1 then return "#" .. id .. " " .. name end
+    return name
+  end
+end
+
 -- The heading's trail: All cells, then each enclosing cell, all clickable.
-local function fill_trail(trail, state, records)
+local function fill_trail(trail, state, cell_name)
   local ids = {}
   if state.selected then
     ids[1] = 0
@@ -369,12 +391,12 @@ local function fill_trail(trail, state, records)
     end
   end
   local signature = table.concat(ids, ",")
-  for _, id in ipairs(ids) do signature = signature .. ":" .. (id > 0 and records[id].name or "") end
+  for _, id in ipairs(ids) do signature = signature .. ":" .. (id > 0 and cell_name(id) or "") end
   if trail.tags.signature == signature then return end
   trail.clear()
   trail.tags = { signature = signature }
   for _, id in ipairs(ids) do
-    local name = id > 0 and records[id].name or Loc("cells-all-cells")
+    local name = id > 0 and cell_name(id) or Loc("cells-all-cells")
     trail.add { type = "label", style = "clickable_label", caption = name,
       tooltip = Loc("cells-trail-tip", name), tags = { ssk_ui = "cell_trail", cell_id = id } }
     local separator = trail.add { type = "label", style = "subheader_caption_label", caption = "›", ignored_by_interaction = true }
@@ -411,10 +433,54 @@ function UI.view_ids(has_rail)
   return ids
 end
 
+local function favourite_scope(force)
+  return force == game.forces.player and "player" or force.index
+end
+
+local function favourites(player, force)
+  local by_force = storage.cell_favourites and storage.cell_favourites[player.index]
+  local entry = by_force and by_force[favourite_scope(force)]
+  return entry and entry.force == force and entry.ids or nil
+end
+
+function UI.favourite_scope()
+  return favourite_scope(ForceScope.force())
+end
+
+function UI.favourites(player)
+  return favourites(player, ForceScope.force()) or {}
+end
+
+function UI.toggle_favourite(player, state, id, scope)
+  local force = ForceScope.force()
+  if not state or force ~= ForceScope.view(player) or scope ~= favourite_scope(force) then return end
+  local record = Flow.records()[id]
+  if not record or record.parent_id ~= state.scope or (state.sidx and record.surface_index ~= state.sidx) then return end
+  local saved = favourites(player, force)
+  if not saved then
+    storage.cell_favourites = storage.cell_favourites or {}
+    local by_force = storage.cell_favourites[player.index] or {}
+    storage.cell_favourites[player.index] = by_force
+    saved = {}
+    by_force[scope] = {force = force, ids = saved}
+  end
+  saved[id] = not saved[id] or nil
+  return true
+end
+
+local function favourite_order(ids, saved)
+  if not saved or not next(saved) then return ids end
+  local ordered = {}
+  for _, id in ipairs(ids) do if saved[id] then ordered[#ordered + 1] = id end end
+  for _, id in ipairs(ids) do if not saved[id] then ordered[#ordered + 1] = id end end
+  return ordered
+end
+
 function UI.fill(player, container, state, width, height, full, only_auto)
   local force_data = ForceScope.data()
   -- Like the other tabs, Cells shows the surface chosen in the window header.
   local records = Flow.records()
+  local cell_name = cell_names(records, state.sidx)
   -- A path may become stale when another player edits or deletes a cell.
   local path, parent = {}, nil
   for _, id in ipairs(state.path or {}) do
@@ -433,17 +499,22 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   local has_rail = next(stops) ~= nil
   UI.sanitize_view(state)
   if not has_rail and UI.rail_view(state) then state.view = nil end
-  local side = math.min(236, math.floor(width * 0.32))
-  local view_width, view_height = width - side - 8, height - TAB_HEADER
+  -- Give the list the extra action width only when the Flow toolbar has room.
+  local available = width - SPLIT_GAP - 2 * VIEW_PADDING - WIDE_SIDEBAR_MIN_CONTENT
+  local sidebar_width = math.max(SIDEBAR_WIDTH, math.min(SIDEBAR_WIDTH + ACTION_SIZE, available))
+  local side = math.min(sidebar_width, math.floor(width * 0.32))
+  local view_width, view_height = width - side - SPLIT_GAP, height - TAB_HEADER
   local content_width, content_height = view_width - 2 * VIEW_PADDING, view_height - 2 * VIEW_PADDING
   local split = container.ssk_cell_split
   if full or not split or UI.stale_views(container) or split.tags.ssk_cells_view_padding ~= VIEW_PADDING
+    or split.tags.ssk_cells_sidebar_width ~= side
     or not split.ssk_cell_views.tags.view_ids or state.had_rail ~= has_rail then
     state.had_rail, state.listed = has_rail, nil
     container.clear()
     split = container.add { type = "flow", name = "ssk_cell_split", direction = "horizontal",
-      tags = { ssk_cells_view_padding = VIEW_PADDING, ssk_cell_rate_enabled = UI.SHOW_RATE_CALCULATOR } }
-    split.style.horizontal_spacing = 8
+      tags = { ssk_cells_view_padding = VIEW_PADDING, ssk_cells_sidebar_width = side,
+        ssk_cell_rate_enabled = UI.SHOW_RATE_CALCULATOR } }
+    split.style.horizontal_spacing = SPLIT_GAP
     local list = split.add { type = "frame", name = "ssk_cell_sidebar", style = "inside_shallow_frame", direction = "vertical" }
     list.style.width = side
     list.style.height = height
@@ -526,14 +597,16 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   actions.ssk_cell_edit_button_subdivide.enabled = editable and state.selected ~= nil
   actions.ssk_cell_delete_button.enabled = state.selected ~= nil
   local children = (force_data.production_cells and force_data.production_cells.children) or {}
+  local force = ForceScope.force()
+  local favs = favourites(player, force) or {}
   local items, nav, signature, expanded = { (#path > 0 and Loc("cells-return-all") or Loc("cells-all")) }, { { depth = 0, ancestor = #path > 0 } }, {}, false
-  local function add_cell_name(id, missing, has_children)
+  local function add_cell_name(id, missing, has_children, favourite)
     local record = records[id]
     local icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
     local name = (missing and "[img=utility/warning_icon] " or "")
-      .. (icon and "[img=" .. icon .. "] " or "") .. (record.name or "")
+      .. (icon and "[img=" .. icon .. "] " or "") .. cell_name(id)
     items[#items + 1] = name
-    signature[#signature + 1] = id .. (has_children and "+" or "") .. name
+    signature[#signature + 1] = id .. (has_children and "+" or "") .. (favourite and "*" or "-") .. name
   end
   for i = 1, #path - 1 do
     add_cell_name(path[i])
@@ -541,61 +614,73 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   end
   -- Under the returns, the cell being shown stays selectable as a whole.
   if state.scope then
-    items[#items + 1] = Loc("cells-whole-named", records[state.scope].name)
+    local name = cell_name(state.scope)
+    items[#items + 1] = Loc("cells-whole-named", name)
     nav[#nav + 1] = { id = state.scope, whole = true }
-    signature[#signature + 1] = "whole" .. records[state.scope].name
+    signature[#signature + 1] = "whole" .. name
   end
-  for _, id in ipairs(ids) do
+  for _, id in ipairs(favourite_order(ids, favs)) do
     local has_children = children[id] and #children[id] > 0
-    add_cell_name(id, Cells.missing(records[id]) > 0, has_children)
+    add_cell_name(id, Cells.missing(records[id]) > 0, has_children, favs[id])
     nav[#nav + 1] = { id = id, expandable = has_children }
     expanded = expanded or has_children
   end
-  local listed = table.concat(signature, ",") .. ":" .. table.concat(path, ",")
-  local rows = sidebar.ssk_cell_list
-  if full or state.listed ~= listed or not (rows or sidebar.ssk_cell_list_scroll) then
-    if rows then rows.destroy() end
-    if sidebar.ssk_cell_list_scroll then sidebar.ssk_cell_list_scroll.destroy() end
-    local scroll = sidebar.add { type = "scroll-pane", name = "ssk_cell_list_scroll", style = "naked_scroll_pane",
-      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
+  local scope = table.concat(path, ",") .. ":" .. tostring(state.sidx)
+  local listed = table.concat(signature, ",") .. ":" .. scope
+  local overlay_w = (expanded and 3 or 2) * ACTION_SIZE
+  local scroll = sidebar.ssk_cell_list_scroll
+  if not scroll or scroll.tags.scope ~= scope or scroll.tags.actions_width ~= overlay_w then
+    if scroll then scroll.destroy() end
+    scroll = sidebar.add { type = "scroll-pane", name = "ssk_cell_list_scroll", style = "naked_scroll_pane",
+      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto", tags = {scope = scope, actions_width = overlay_w} }
     scroll.style.horizontally_stretchable, scroll.style.height = true, height - 40
     local line = scroll.add { type = "flow", name = "ssk_cell_list_line", direction = "horizontal" }
     line.style.horizontal_spacing = 0
     line.style.horizontally_stretchable = true
-    rows = line.add { type = "list-box", name = "ssk_cell_list", style = "ssk_layered_cell_list", items = items, tags = { ssk_ui = "cell_list" } }
+    local rows = line.add { type = "list-box", name = "ssk_cell_list",
+      style = expanded and "ssk_layered_cell_list_expanded" or "ssk_layered_cell_list", items = items, tags = { ssk_ui = "cell_list" } }
     rows.style.horizontally_stretchable = true
-    rows.style.height = math.max(height - 40, #items * 28 + 4)
-    local overlay_w = expanded and 56 or 28
     local badges = line.add { type = "flow", name = "ssk_cell_list_actions", direction = "vertical" }
     badges.style.vertical_spacing = 0
     badges.style.left_margin = -overlay_w
+    state.listed = nil
+  end
+  local line = scroll.ssk_cell_list_line
+  local rows, badges = line.ssk_cell_list, line.ssk_cell_list_actions
+  if state.listed ~= listed then
+    rows.items = items
+    rows.style.height = math.max(height - 40, #items * ACTION_SIZE + 4)
+    badges.clear()
     for _, entry in ipairs(nav) do
       if entry.id and not entry.ancestor and not entry.whole then
         local row_flow = badges.add { type = "flow", direction = "horizontal" }
         row_flow.style.horizontal_spacing, row_flow.style.vertical_align = 0, "center"
-        row_flow.style.width, row_flow.style.height = overlay_w, 28
+        row_flow.style.width, row_flow.style.height = overlay_w, ACTION_SIZE
         if expanded then
           if entry.expandable then
             local badge = row_flow.add { type = "sprite-button", style = "tool_button", sprite = "utility/right_arrow",
               tooltip = Loc("cells-drill"), tags = { ssk_ui = "cell_drill", cell_id = entry.id } }
-            badge.style.width, badge.style.height = 28, 28
+            badge.style.width, badge.style.height = ACTION_SIZE, ACTION_SIZE
           else
             local spacer = row_flow.add { type = "empty-widget", ignored_by_interaction = true }
-            spacer.style.width, spacer.style.height = 28, 28
+            spacer.style.width, spacer.style.height = ACTION_SIZE, ACTION_SIZE
           end
         end
         local edit_btn = row_flow.add { type = "sprite-button", style = "tool_button", sprite = "utility/rename_icon",
           tooltip = Loc("cells-edit"), tags = { ssk_ui = "cell_edit", cell_id = entry.id } }
         edit_btn.enabled = editable
-        edit_btn.style.width, edit_btn.style.height = 28, 28
+        edit_btn.style.width, edit_btn.style.height = ACTION_SIZE, ACTION_SIZE
+        local set, name = favs[entry.id], cell_name(entry.id)
+        local star = row_flow.add { type = "sprite-button", style = "tool_button", sprite = set and "ssk-star" or "ssk-star-off",
+          tooltip = Loc(set and "balance-remove-from-favourites" or "balance-add-to-favourites-always-listed-at-the", name),
+          tags = { ssk_ui = "cell_fav", cell_id = entry.id, force_scope = favourite_scope(force) } }
+        star.style.width, star.style.height = ACTION_SIZE, ACTION_SIZE
       else
         local spacer = badges.add { type = "empty-widget", ignored_by_interaction = true }
-        spacer.style.width, spacer.style.height = overlay_w, 28
+        spacer.style.width, spacer.style.height = overlay_w, ACTION_SIZE
       end
     end
     state.listed = listed
-  elseif not rows then
-    rows = sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
   end
   local selected_index = 0
   for i, entry in ipairs(nav) do
@@ -624,7 +709,7 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   if view then
     local map = views.ssk_cell_map
     local bar = map.ssk_cell_map_bar
-    bar.ssk_cell_map_heading.caption = state.selected and records[state.selected].name or Loc("cells-all")
+    bar.ssk_cell_map_heading.caption = state.selected and cell_name(state.selected) or Loc("cells-all")
     bar.ssk_cell_map_zoom.slider_value = view.zoom
     bar.ssk_cell_map_edit_subdivide.enabled = editable and state.selected ~= nil
     bar.ssk_cell_map_delete.enabled = editable and state.selected ~= nil
@@ -652,10 +737,10 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   graph.chart_zoom = true
   local right = views.ssk_cell_chart
   local bar = right.ssk_cell_toolbar
-  bar.ssk_cell_title.ssk_cell_heading.caption = state.selected and records[state.selected].name or Loc("cells-all")
+  bar.ssk_cell_title.ssk_cell_heading.caption = state.selected and cell_name(state.selected) or Loc("cells-all")
   local trail = bar.ssk_cell_title.ssk_cell_trail
   if trail then
-    if state.tutorial_preview then trail.visible = false else fill_trail(trail, state, records) end
+    if state.tutorial_preview then trail.visible = false else fill_trail(trail, state, cell_name) end
     -- After the trail's last separator the heading keeps the trail's spacing.
     bar.ssk_cell_title.ssk_cell_heading.style.left_padding = trail.visible and 0 or 8
   end

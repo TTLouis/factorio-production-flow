@@ -593,5 +593,198 @@ near(h.points[2].made, 7)
 near(h.points[2].used, 6)
 near(h.points[4].net, 0)
 
+-- Two cells sharing an output and some machines retain separate craft histories.
+local cell_graph = {nodes = {[material] = {producers = {"smelt"}, consumers = {"gear", "multi"}}},
+  recipes = {
+    smelt = recipe({}, {key = material, amount = 1, prod = 1}, {key = material, amount = 2, prod = 0}),
+    gear = recipe({input(material, 3)}, input(a, 1)),
+    multi = recipe({input(material, 1)}, input(a, 1), input(b, 1)),
+  }}
+reset(10 * 60)
+storage.graph = cell_graph
+fine(5, stats(100, 200), stats(800, 700))
+fine(6, stats(100, 200), stats(800, 700))
+fine(7, nil, stats(800, 700))
+fine(8, {}, stats(800, 700))
+fine(9, {}, stats(800, 700))
+storage.bins[5].cell = {[2] = {smelt = {c = 100, n = 100}}}
+storage.bins[6].cell = {
+  [2] = {smelt = {c = 6, n = 4}, gear = {c = 3, n = 3}, multi = {c = 1, n = 1}},
+  [3] = {smelt = {c = 50, n = 50}},
+}
+storage.bins[6].cell_shared = {
+  [2] = {smelt = {c = 2, n = 2}, gear = {c = 1, n = 1}},
+  [3] = {smelt = {c = 2, n = 2}},
+}
+scan(5 * 60, 1000)
+Transport.events = function() error("Cell History must not request surface transport events") end
+local cell = {id = 2, surface_index = 1, since = 6 * 60 + 30}
+h = H.cell_history(5, material, cell)
+assert(h.start_tick == 5 * 60 and h.end_tick == 10 * 60 and #h.stock == 0 and not h.stock_supported)
+assert(not h.import_receipts and not h.stock_events and not h.rolling_points)
+assert(h.points[1].made == nil and h.points[2].start_tick == cell.since and h.points[3].made == nil)
+near(h.points[2].made, 16); near(h.points[2].used, 14); near(h.points[2].net, 2)
+near(h.points[4].made, 0); near(h.points[4].used, 0); near(h.seconds, 2.5)
+assert(h.usage_keys[1] == a and h.usage_keys[2] == H.OTHER and #h.usage_keys == 2)
+near(h.usage_totals[a], 6); near(h.usage_totals[H.OTHER], 1)
+local same_output = H.cell_history(5, material, {id = 3, surface_index = 1, since = 6 * 60})
+near(totals(same_output), 144)
+assert(#same_output.usage_keys == 0 and storage.bins[6].cell[2].smelt.c == 6
+  and storage.bins[6].cell_shared[2].smelt.c == 2, "History must leave all shared sources unchanged")
+local warmup = H.cell_history(5, material, {id = 4, surface_index = 1, since = game.tick})
+assert(warmup.seconds == 0 and warmup.points[#warmup.points].made == nil)
+
+-- A split coarse bucket uses all covered post-creation runs as its denominator,
+-- even when the requested window only shows some of those runs.
+reset(7500 * 60)
+storage.graph = cell_graph
+storage.rings = {{secs = 60, bins = {
+  {id = 65, secs = 60, stat = {stats(1e6, 1e6)}, rec = {}, coverage = {[1] = {3900, 3910, 3920, 3935, 3945, 3960}},
+    cell = {[2] = {smelt = {c = 45, n = 30}, gear = {c = 12, n = 12}}}},
+  {id = 66, secs = 60, stat = {stats(1e6, 1e6)}, rec = {}, coverage = {[1] = {3960, 4020}},
+    cell = {[2] = {smelt = {c = 20, n = 20}}}},
+  {id = 67, secs = 60, stat = {stats(1e6, 1e6)}, rec = {}, coverage = {[1] = {4020, 4080}},
+    cell = {[2] = {smelt = {c = 40, n = 40}}}},
+}}}
+cell.since = 3920 * 60 + 30
+h = H.cell_history(3600, material, cell)
+near(h.rolling_seconds, 180)
+assert(#h.points == #h.rolling_points and h.points[1].start_tick == cell.since and h.rolling_points[1].partial)
+near(h.points[1].seconds, 29.5)
+near(h.points[1].made, 105 / 29.5)
+near(h.points[1].used, 36 / 29.5)
+near(h.rolling_points[2].made, 1)
+near(h.rolling_points[3].made, 1.5)
+assert(h.rolling_points[2].average_start_tick == 3960 * 60 and h.rolling_points[4].made == nil,
+  "Rolling averages must restart after a gap")
+game.tick = 3960 * 60
+local cropped = H.cell_history(25, material, cell)
+near(cropped.seconds, 15)
+near(totals(cropped), 105 * 15 / 29.5)
+
+-- A steady factory's eight-second poll reports one or two deltas in each
+-- ten-second display bucket. Keep the recorded totals and de-alias the plot.
+reset(720 * 60)
+storage.graph, storage.cycle = cell_graph, {last = 480}
+cell.since = 0
+for sec = 100, 719 do
+  fine(sec, stats(120, 30))
+  if sec % 8 == 7 then storage.bins[sec].cell = {[2] = {smelt = {c = 320, n = 320}, gear = {c = 80, n = 80}}} end
+end
+h = H.cell_history(600, material, cell)
+assert(h.bucket_seconds == 10 and #h.rolling_points == #h.points and h.rolling_seconds == nil)
+assert(h.points[1].made ~= 120, "Fixture must show aliasing in recorded, unsmoothed buckets")
+local made, used = totals(h)
+near(made, 120 * 600); near(used, 30 * 600)
+near(h.usage_totals[a], 30 * 600)
+for _, point in ipairs(h.rolling_points) do
+  near(point.made, 120); near(point.used, 30); near(point.net, 90); near(point.uses[a], 30)
+end
+
+for sec = 360, 379 do storage.bins[sec] = nil end
+for sec = 520, 559 do storage.bins[sec].cell = nil end
+for sec = 720, 726 do fine(sec, {}) end
+game.tick = 727 * 60
+h = H.cell_history(600, material, cell)
+local gaps, idle
+for _, point in ipairs(h.rolling_points) do
+  if point.start_tick == 360 * 60 then gaps = point end
+  if point.start_tick == 530 * 60 then idle = point end
+end
+assert(gaps and gaps.made == nil and idle and idle.made == 0 and idle.used == 0)
+assert(h.points[#h.points].made == 0 and h.rolling_points[#h.rolling_points].made == nil,
+  "Only the plotted latest incomplete pass should be hidden")
+
+-- Factorio records a fractional-second polling cadence in one-second bins, so
+-- preserve slight timing uncertainty without the original 100/200 spikes.
+reset(720 * 60)
+storage.graph, storage.cycle = cell_graph, {last = 500}
+for sec = 100, 719 do fine(sec, stats(120, 0)) end
+for tick = 100 * 60, game.tick - 1, 500 do
+  storage.bins[math.floor(tick / 60)].cell = {[2] = {smelt = {c = 1000 / 3, n = 1000 / 3}}}
+end
+local function check_fractional_poll()
+  h = H.cell_history(600, material, cell)
+  assert(h.rolling_points, "Saved samples should be de-aliased while the first poll is pending")
+  local full_points = 0
+  for _, point in ipairs(h.rolling_points) do
+    if point.seconds == 10 then
+      full_points = full_points + 1
+      assert(math.abs(point.made - 120) <= 9, "Fractional polling still spikes in the plot")
+    end
+  end
+  assert(full_points > 1)
+  return totals(h)
+end
+local recorded_made, recorded_used = check_fractional_poll()
+
+-- Same scale as a loaded K2SE registry before the first complete pass.
+settings.global["ssk-entities-per-tick"] = {value = 50}
+storage.mlist = {}
+for i = 1, 25018 do storage.mlist[i] = i end
+storage.cycle.last = 0
+made, used = check_fractional_poll()
+near(made, recorded_made); near(used, recorded_used)
+storage.cycle = nil
+check_fractional_poll()
+storage.cycle = {last = 1}
+assert(H.cell_history(600, material, cell).rolling_points == nil, "Use an available measured poll interval")
+
+-- A late bucket must not fall to the 25% already polled for the next pass.
+reset(724 * 60)
+storage.graph, storage.cycle = cell_graph, {last = 480}
+for sec = 100, 723 do
+  fine(sec, stats(120, 30))
+  local share = sec % 8 == 3 and 0.25 or sec % 8 == 7 and 0.75
+  if share then
+    storage.bins[sec].cell = {[2] = {smelt = {c = 320 * share, n = 320 * share},
+      gear = {c = 80 * share, n = 80 * share}}}
+  end
+end
+local function check_staggered_tail(history, end_tick)
+  local latest
+  for _, point in ipairs(history.rolling_points) do
+    if point.made then latest = point end
+  end
+  assert(latest and latest.end_tick == end_tick)
+  near(latest.made, 120); near(latest.used, 30); near(latest.uses[a], 30)
+end
+h = H.cell_history(600, material, cell)
+check_staggered_tail(h, 716 * 60)
+near(totals(h), 120 * 600)
+
+-- Rebuilding partway through a bin makes it impossible to use that bin's
+-- visits for the plot; the recorded totals still include those observations.
+storage.bins[721].cell = {[2] = {smelt = {c = 4, n = 4}}}
+local before_rebuild = H.cell_history(600, material, cell)
+storage.cycle = {start = 721 * 60 + 15, last = 0}
+settings.global["ssk-entities-per-tick"] = {value = 50}
+storage.mlist = {}
+for i = 1, 24000 do storage.mlist[i] = i end
+h = H.cell_history(600, material, cell)
+check_staggered_tail(h, 713 * 60)
+recorded_made, recorded_used = totals(before_rebuild)
+made, used = totals(h)
+near(made, recorded_made); near(used, recorded_used)
+
+-- A real shutdown still reaches zero once a complete idle pass is recorded.
+storage.cycle.last = 480
+for sec = 724, 731 do fine(sec, {}) end
+game.tick = 732 * 60
+h = H.cell_history(600, material, cell)
+assert(h.rolling_points[#h.rolling_points].end_tick == game.tick)
+near(h.rolling_points[#h.rolling_points].made, 0); near(h.rolling_points[#h.rolling_points].used, 0)
+
+-- Four-second reads also alias with ten-second display buckets.
+reset(720 * 60)
+storage.graph, storage.cycle = cell_graph, {last = 240}
+for sec = 100, 719 do
+  fine(sec, stats(120, 0))
+  if sec % 4 == 3 then storage.bins[sec].cell = {[2] = {smelt = {c = 160, n = 160}}} end
+end
+h = H.cell_history(600, material, cell)
+assert(h.points[1].made ~= 120 and h.rolling_points)
+for _, point in ipairs(h.rolling_points) do near(point.made, 120) end
+
 Transport.events=original_events
-print("MATERIAL HISTORY OK: bounded aligned rates, gaps, ranked usage, measured and estimated stock, surface scopes")
+print("MATERIAL HISTORY OK: aligned rates, gaps, ranked usage, stock, surface scopes and de-aliased cell histories")

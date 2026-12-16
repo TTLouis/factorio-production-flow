@@ -5,6 +5,15 @@ local resolution, scale = player.display_resolution, player.display_scale
 local group = us.bal_group
 us.tab_id, us.bal_filter, us.bal_details = "balance", "all", false
 us.bal_group = "plates"
+local function controls_in_row(row)
+  local pickers, width = {}, (#row.children - 1) * row.style.horizontal_spacing
+  for _, child in ipairs(row.children) do
+    if child.type == "drop-down" then pickers[#pickers + 1] = child.tags.ssk_ui end
+    width = width + (child.style.width or child.style.minimal_width or child.style.maximal_width or 0)
+  end
+  assert(width <= row.style.width and row.style.width <= us.bal_width, "Each Balance controls row must fit with a group selected")
+  return table.concat(pickers, ",")
+end
 for _, size in ipairs({ { 1920, 1080, { 1, 1.25, 1.5 } }, { 1366, 768, { 1, 1.25 } }, { 1280, 720, { 1, 1.25 } } }) do
   for _, gui_scale in ipairs(size[3]) do
     player.display_resolution, player.display_scale = { width = size[1], height = size[2] }, gui_scale
@@ -16,16 +25,19 @@ for _, size in ipairs({ { 1920, 1080, { 1, 1.25, 1.5 } }, { 1366, 768, { 1, 1.25
     assert(split.ssk_balance_table.ssk_bal_root.ssk_bal_list.ssk_bal_items.type == "scroll-pane", "items need independent scrolling")
     assert(split.ssk_balance_table.style.width + split.ssk_balance_focus.style.width + 12 == us.canvas_w, "panes exceed content width")
     local table_root = split.ssk_balance_table.ssk_bal_root
-    local controls = table_root.ssk_bal_strip.ssk_bal_controls
-    local pickers, width = {}, (#controls.children - 1) * controls.style.horizontal_spacing
-    for _, child in ipairs(controls.children) do
-      local action = child.tags.ssk_ui
-      if child.type == "drop-down" then pickers[#pickers + 1] = action end
-      width = width + (child.style.width or child.style.minimal_width
-        or (action == "bal_update" and 28) or (action == "bal_details" and 76) or 0)
+    local strip = table_root.ssk_bal_strip
+    local controls, pickers = strip.ssk_bal_controls, strip.ssk_bal_pickers
+    local order = controls_in_row(controls)
+    assert((pickers ~= nil) == (us.bal_width < 540), "Compact Balance must use a separate dropdown row")
+    if pickers then
+      assert(order == "" and pickers.get_index_in_parent() == controls.get_index_in_parent() + 1,
+        "Compact dropdowns belong directly below the primary controls")
+      order = controls_in_row(pickers)
     end
-    assert(table.concat(pickers, ",") == "bal_filter,bal_group,bal_sort", "Show, Group and Order must share one row")
-    assert(width <= controls.style.width, "Balance controls must fit with a group selected")
+    assert(order == "bal_filter,bal_group,bal_sort", "Show, Group and Order must share one row")
+    local refresh, settings = controls.ssk_bal_refresh, controls.ssk_bal_settings
+    assert(controls.children[#controls.children - 1] == refresh and controls.children[#controls.children] == settings,
+      "Refresh and Settings must stay together at the right of the primary row")
     assert(table_root.ssk_bal_list.ssk_bal_items.horizontal_scroll_policy=="never", "item list must not scroll sideways")
     local lane=table_root.tags.lane
     assert(lane==0 or lane==12, "the scrollbar lane is kept whole or given to the rows")

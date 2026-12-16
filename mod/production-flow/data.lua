@@ -127,11 +127,13 @@ protos[#protos + 1] = { type = "sprite", name = "ssk-gear", filename = "__core__
 data:extend(protos)
 
 -- Native table grids separate items while retaining the paired Details lines.
--- Leave room for the independent drill label without changing the list row's background.
-data.raw["gui-style"].default.ssk_layered_cell_list = {
-  type = "list_box_style", parent = "list_box",
-  item_style = { type = "button_style", parent = "list_box_item", right_padding = 32 },
-}
+-- Reserve the right edge for independent row actions without changing the list background.
+for name, padding in pairs({ssk_layered_cell_list = 60, ssk_layered_cell_list_expanded = 88}) do
+  data.raw["gui-style"].default[name] = {
+    type = "list_box_style", parent = "list_box",
+    item_style = { type = "button_style", parent = "list_box_item", right_padding = padding },
+  }
+end
 
 data.raw["gui-style"].default.ssk_balance_grid = {
   type = "table_style", parent = "table",

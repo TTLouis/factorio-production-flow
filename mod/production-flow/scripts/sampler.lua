@@ -1167,34 +1167,61 @@ function Sm.capacity(sidx)
 end
 
 ---------------------------------------------------------------------------
--- physical chest stock (bounded across ticks; all qualities)
+-- physical stock (bounded across ticks; all item qualities)
 ---------------------------------------------------------------------------
 function Sm.on_stock(tick) ChestStock.request(tick) end
-function Sm.stock_known(sidx) return ChestStock.known(sidx) end
+function Sm.stock_known(sidx, kind) return ChestStock.known(sidx, kind) end
 function Sm.stock_status() return ChestStock.status() end
 function Sm.on_stock_interval_changed() ChestStock.reschedule() end
 function Sm.stock_surfaces()
   local force_data = ForceScope.data()
   local h=force_data.stock or {};local last=h[#h];local out={}
-  if last then for index,totals in pairs(last.s) do if next(totals) then out[index]=true end end end
+  if last then
+    for _, snapshots in ipairs({last.s, last.tanks}) do
+      for index, totals in pairs(snapshots) do if next(totals) then out[index] = true end end
+    end
+  end
   return out
+end
+
+local function tank_baseline(scans, latest, sidx)
+  for _, scan in ipairs(scans) do
+    if scan.tanks then
+      if sidx then
+        if scan.tanks[sidx] then return scan end
+      else
+        local covered = true
+        for index in pairs(latest.tanks) do
+          if not scan.tanks[index] then covered = false; break end
+        end
+        if covered then return scan end
+      end
+    end
+  end
+  return latest
 end
 
 -- { [key] = { count = now, per_min = trend } }
 ---@param sidx integer? Surface index; nil combines all scanned surfaces.
+---@param kind string? Pass "fluid" for tanks. The default is item stock.
 ---@return table<string, ProductionFlowStockEntry> stock Indexed by material key.
-function Sm.stock(sidx)
+function Sm.stock(sidx, kind)
   local force_data = ForceScope.data()
   local h = force_data.stock or {}
   local out = {}
   local last, first = h[#h], h[1]
   if not last then return out end
+  local field = "s"
+  if kind == "fluid" then
+    field = "tanks"
+    if not last.tanks or (sidx and not last.tanks[sidx]) then return out end
+    first = tank_baseline(h, last, sidx)
+  end
   local function sum(snap)
+    if sidx then return snap[field][sidx] or {} end
     local t = {}
-    for s, tot in pairs(snap.s) do
-      if not sidx or s == sidx then
-        for k, c in pairs(tot) do t[k] = (t[k] or 0) + c end
-      end
+    for _, tot in pairs(snap[field]) do
+      for k, c in pairs(tot) do t[k] = (t[k] or 0) + c end
     end
     return t
   end

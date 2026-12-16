@@ -18,6 +18,9 @@ local compact_number = require("scripts.compact_number")
 local Model = require("scripts.model")
 local View = require("scripts.view")
 local Sankey = require("scripts.sankey_ui")
+local Balance = require("scripts.balance")
+local BalanceUI = require("scripts.balance_ui")
+local History = require("scripts.history")
 local NativeLocale = require("scripts.test_locale_native")
 local expected_names, name_requests = {}, {}
 -- The construction checks assert full-speed rates; measured rates are checked
@@ -33,10 +36,11 @@ function T.on_translated(event)
   end
 end
 
-local function find(parent, key, value, part)
-  if parent.tags[key] == value and (not part or parent.tags.part == part) then return parent end
+local function find(parent, key, value, part, material)
+  if parent.tags[key] == value and (not part or parent.tags.part == part)
+    and (not material or parent.tags.key == material) then return parent end
   for _, element in ipairs(parent.children) do
-    local found = find(element, key, value, part)
+    local found = find(element, key, value, part, material)
     if found then return found end
   end
 end
@@ -558,6 +562,7 @@ local function dock_buffers(player, witness, exporting)
   local tank = spawn("storage-tank", 5.5, fy + 1, defines.direction.north)
   local buffers = storage.production_cells.records[witness.id].stops[stop.unit_number].buffers
   buffers[chest.unit_number], buffers[tank.unit_number] = chest, tank
+  if not exporting then witness.input_chest = chest end
   witness.tank, witness.pump, witness.pipe = tank, pump, pipe
   pump.energy = pump.electric_buffer_size
 end
@@ -697,6 +702,538 @@ local function show_train_rates(player, side, key, full_rate, other)
     click(player, panel, "ssk_ui", "cell_interval_refresh")
     field = assert(find(panel, "ssk_interval_other", key))
     assert(field.visible and tonumber(field.text) == other and not find(panel, "ssk_interval_edit", key).toggled)
+  end
+end
+
+local function balance_review(player)
+  local tabs = player.gui.screen.ssk_main.ssk_inner.ssk_tabs
+  local split = tabs.content_balance.ssk_balance_split
+  return split.ssk_balance_table.ssk_bal_root, split.ssk_balance_focus.ssk_balance_inspector_tabs
+end
+
+local function balance_review_rows(root, expected)
+  local keys = root.tags.visible_keys
+  assert(#keys == #expected, serpent.line(keys))
+  local actual = {}
+  for _, key in ipairs(keys) do actual[key] = true end
+  for _, key in ipairs(expected) do assert(actual["item/" .. key], key) end
+end
+
+local function balance_review_toggle(player, box, enabled)
+  assert(box and box.enabled)
+  box.state = enabled
+  script.get_event_handler(defines.events.on_gui_checked_state_changed){player_index = player.index, element = box}
+end
+
+local function balance_review_check(player, name, enabled)
+  local root = balance_review(player)
+  local box = assert(find(root.ssk_bal_settings_flyout, "ssk_ui", name), name)
+  balance_review_toggle(player, box, enabled)
+end
+
+local function balance_review_select(player, name, index)
+  local picker = assert(find(balance_review(player), "ssk_ui", name), name)
+  assert(picker.type == "drop-down" and picker.items[index], name)
+  picker.selected_index = index
+  script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = picker}
+end
+
+local function balance_review_caption(root, key, column)
+  local headings = root.ssk_bal_list.ssk_bal_header.ssk_bal_columns.children
+  local button = assert(find(root, "ssk_ui", "focus_item", nil, key))
+  for index, heading in ipairs(headings) do
+    if type(heading.caption) == "table" and heading.caption[1] == "production-flow." .. column then
+      return button.parent.parent.children[button.parent.get_index_in_parent() + index - 1].caption
+    end
+  end
+  error("Missing Balance heading " .. column)
+end
+
+local function balance_review_data(us, ports_only, measured)
+  local rows = {}
+  for _, row in ipairs(Balance.cell_rows(us.sidx, ports_only, us.period, measured)) do rows[row.key] = row end
+  return rows
+end
+
+local function check_balance_review_recorded(root, us, ports_only)
+  local fixture = storage.balance_review_fixture
+  local record = storage.production_cells.records[fixture.cell]
+  local net, seconds = Flow.boundary_rates(record, "measured", us.period, record.ports)
+  local circuit, cable = "item/electronic-circuit", "item/copper-cable"
+  assert(seconds > 0 and net[circuit] > 0 and net[cable] < 0)
+  local rows = balance_review_data(us, ports_only, true)
+  assert(math.abs(rows[circuit].prod - net[circuit]) < 1e-7, "Cells default must match recorded production")
+  assert(balance_review_caption(root, circuit, "balance-made-s") == BalanceUI.format_rate(net[circuit]))
+  if ports_only then
+    assert(not rows[cable] and not find(root, "ssk_ui", "bal_material", nil, cable), "Ports must hide the internal cable")
+  else
+    assert(rows[cable].prod == 0 and math.abs(rows[cable].cons + net[cable]) < 1e-7)
+    assert(tonumber(balance_review_caption(root, cable, "balance-made-s")) == 0, "Idle cable producer must show zero recorded output")
+  end
+end
+
+local HISTORY_REVIEW = {
+  {renderer = "sprites", breakdown = true, capture = "review-balance-history-usage"},
+  {renderer = "sprites", breakdown = false, capture = "review-balance-history-totals"},
+  {renderer = "poly", breakdown = true, capture = "review-balance-history-poly-usage"},
+  {renderer = "poly", breakdown = false, capture = "review-balance-history-poly-totals"},
+}
+
+local function balance_review_details(root)
+  local inline = find(root.ssk_bal_strip.ssk_bal_controls, "ssk_ui", "bal_details")
+  return inline or root.ssk_bal_settings_flyout and find(root.ssk_bal_settings_flyout, "ssk_ui", "bal_details")
+end
+
+local function check_history_review(inspector, view)
+  local history = inspector.ssk_history_panel
+  local usage = assert(find(history, "ssk_ui", "history_usage"))
+  local body = history.ssk_history_scroll.ssk_history_body
+  assert(usage.state == view.breakdown and body.ssk_history_uses.visible == view.breakdown)
+  assert(not body.ssk_history_rate_state.visible and body.ssk_history_readout.ssk_history_summary.visible)
+  local rate = body.ssk_history_rate_plot
+  local net = body.ssk_history_net_section.ssk_history_net_plot
+  if view.renderer == "poly" then
+    assert(rate.ssk_history_camera.visible and net.ssk_history_net_camera.visible)
+  else
+    assert(rate.ssk_history_gui_plot.visible and net.ssk_history_gui_plot.visible)
+  end
+end
+
+local function balance_review_fullness()
+  local input = storage.train_rate_witness.input_chest.get_inventory(defines.inventory.chest)
+  local output = storage.rich_train_fixture.gear_buffer.get_inventory(defines.inventory.chest)
+  local circuit = storage.production_cells.records[storage.balance_review_fixture.cell]
+  local saved = {buffers = {}, iron_input = assert(circuit.ports.inputs["item/iron-plate"])}
+  -- Isolate the gear cell's iron input. The circuit cell has no linked buffer for it.
+  circuit.ports.inputs["item/iron-plate"] = nil
+  for _, inventory in ipairs({input, output}) do
+    saved.buffers[#saved.buffers + 1] = {inventory = inventory, bar = inventory.get_bar(), contents = inventory.get_contents()}
+    inventory.clear()
+    inventory.set_bar(2)
+  end
+  local limit = prototypes.item["iron-gear-wheel"].stack_size
+  assert(output.insert {name = "iron-gear-wheel", count = limit} == limit)
+  storage.balance_review_buffer_contents = saved
+end
+
+local function balance_review_restore_buffers()
+  local snapshot = storage.balance_review_buffer_contents
+  local circuit = storage.production_cells.records[storage.balance_review_fixture.cell]
+  circuit.ports.inputs["item/iron-plate"] = snapshot.iron_input
+  for _, saved in ipairs(snapshot.buffers) do
+    local inventory = saved.inventory
+    inventory.clear()
+    inventory.set_bar(saved.bar <= #inventory and saved.bar or nil)
+    for _, stack in ipairs(saved.contents) do assert(inventory.insert(stack) == stack.count) end
+  end
+  storage.balance_review_buffer_contents = nil
+end
+
+local function check_balance_review_tank(player, us)
+  local record = storage.production_cells.records[storage.balance_review_fixture.cell]
+  local surface = game.surfaces[record.surface_index]
+  local function spawn(name, position)
+    return assert(surface.create_entity {name = name, position = position, direction = defines.direction.north, force = player.force})
+  end
+  local stop = spawn("train-stop", {2, 36})
+  local tank = spawn("storage-tank", {8, 36})
+  local machine = spawn("assembling-machine-2", {-8, 36})
+  -- Other cells in this fixture already have linked water tanks.
+  local fluid = "sulfuric-acid"
+  local recipe = assert(player.force.recipes[fluid .. "-barrel"])
+  local enabled = recipe.enabled
+  recipe.enabled = true
+  assert(machine.set_recipe(recipe.name))
+  stop.backer_name = "Balance tank [fluid=" .. fluid .. "]"
+  assert(tank.insert_fluid {name = fluid, amount = 1234} == 1234)
+  local key = "fluid/" .. fluid
+  local member, station = machine.unit_number, stop.unit_number
+  record.members[member], record.ports.inputs[key] = machine, true
+  record.stops = {[station] = {entity = stop, role = "import", buffers = {[tank.unit_number] = tank}}}
+  local row = assert(balance_review_data(us, true)[key], "Fluid port must be represented in full-speed Cells")
+  assert(row.stock == 1234 and row.stock_max == tank.get_fluid_capacity(1), serpent.line(row))
+  record.members[member], record.ports.inputs[key], record.stops = nil, nil, nil
+  machine.destroy(); tank.destroy(); stop.destroy()
+  recipe.enabled = enabled
+  log("BALANCE LINKED TANK NATIVE PASS")
+end
+
+local function start_balance_review_tank_stock()
+  local force = game.create_force("balance-tank-stock-test")
+  local surface = game.create_surface("balance-tank-stock-test")
+  surface.generate_with_lab_tiles = true
+  surface.request_to_generate_chunks({0, 0}, 1)
+  surface.force_generate_chunk_requests()
+  local function spawn(name, x, y)
+    return assert(surface.create_entity {name = name, position = {x, y}, direction = defines.direction.north, force = force})
+  end
+  for y = -8, 8, 2 do spawn("straight-rail", 0, y) end
+  local tank, pipe, wagon = spawn("storage-tank", 10, 0), spawn("pipe", 16, 0), spawn("fluid-wagon", 0, 1)
+  local fluid = "sulfuric-acid"
+  assert(tank.insert_fluid {name = fluid, amount = 1234} == 1234)
+  assert(pipe.insert_fluid {name = fluid, amount = 32} == 32)
+  assert(wagon.insert_fluid {name = fluid, amount = 3456} == 3456)
+  assert(Scope.register(force))
+  Scope.run(force, function()
+    Sampler.init()
+    Sampler.rescan()
+    Sampler.on_stock(game.tick)
+  end)
+  storage.balance_tank_stock = {force = force, surface = surface, tank = tank, pipe = pipe, wagon = wagon, started = game.tick}
+end
+
+local function finish_balance_review_tank_stock()
+  local probe = storage.balance_tank_stock
+  local sidx = probe.surface.index
+  assert(game.tick - probe.started <= 180, "Tank stock scan did not finish in the isolated force")
+  if not Scope.run(probe.force, Sampler.stock_known, sidx, "fluid") then return false end
+  local key = "fluid/sulfuric-acid"
+  local stock = Scope.run(probe.force, Sampler.stock, sidx, "fluid")
+  assert(stock[key] and stock[key].count == 1234, serpent.line(stock))
+  assert(probe.tank.get_fluid_count("sulfuric-acid") == 1234 and probe.pipe.get_fluid_count("sulfuric-acid") == 32
+    and probe.wagon.get_fluid_count("sulfuric-acid") == 3456)
+  local row
+  for _, value in ipairs(Scope.run(probe.force, Balance.rows, sidx, Sampler.PERIODS[1])) do
+    if value.key == key then row = value; break end
+  end
+  assert(row and row.stock == 1234 and row.status == "stored", serpent.line(row))
+  storage.force_production[probe.force.index] = nil
+  game.delete_surface(probe.surface)
+  game.merge_forces(probe.force, game.forces.neutral)
+  storage.balance_tank_stock = nil
+  log("BALANCE STORAGE TANK STOCK NATIVE PASS")
+  return true
+end
+
+local function add_balance_review_cell(player)
+  local witness = storage.train_rate_witness
+  local surface = witness.stop.surface
+  local cells = storage.production_cells
+  local record = {id = cells.next_id, name = "Circuit production", display_item = "item/electronic-circuit",
+    surface_index = surface.index, members = {}, positions = {},
+    ports = {inputs = {["item/copper-plate"] = true, ["item/iron-plate"] = true},
+      outputs = {["item/electronic-circuit"] = true}}}
+  local machines = {}
+  for i, recipe in ipairs({"copper-cable", "electronic-circuit", "transport-belt"}) do
+    local machine = assert(surface.create_entity {name = "assembling-machine-2", position = {-8, 62 + i * 5},
+      force = player.force, raise_built = true})
+    assert(machine.set_recipe(recipe))
+    if i <= 2 then record.members[machine.unit_number], record.positions[machine.unit_number] = machine, machine.position end
+    machines[i] = machine
+  end
+  local pole = assert(surface.create_entity {name = "substation", position = {-4, 70}, force = player.force})
+  local power = assert(surface.create_entity {name = "electric-energy-interface", position = {-4, 74}, force = player.force})
+  power.electric_buffer_size, power.power_production = 1e9, 1e7
+  assert(machines[2].insert {name = "copper-cable", count = 150} == 150)
+  assert(machines[2].insert {name = "iron-plate", count = 50} == 50)
+  local chest = assert(witness.input_chest).get_inventory(defines.inventory.chest)
+  assert(chest.insert {name = "iron-plate", count = 120} == 120)
+  local linked_iron_plates = 0
+  for _, stop in pairs(cells.records[witness.id].stops) do
+    for _, buffer in pairs(stop.buffers) do
+      if buffer.valid and (buffer.type == "container" or buffer.type == "logistic-container") then
+        linked_iron_plates = linked_iron_plates + buffer.get_inventory(defines.inventory.chest).get_item_count("iron-plate")
+      end
+    end
+  end
+  cells.records[record.id], cells.next_id = record, record.id + 1
+  Cells.reindex()
+  storage.balance_review_fixture = {cell = record.id, machines = machines, pole = pole, power = power,
+    start_tick = game.tick, stock = linked_iron_plates}
+end
+
+local function tick_balance_review(player, UI, phase)
+  local root, inspector = balance_review(player)
+  local controls = root.ssk_bal_strip.ssk_bal_controls
+  local us = storage.ui[player.index]
+  if phase == "balance-review-open" then
+    local gear = assert(controls.ssk_bal_settings)
+    assert(gear.get_index_in_parent() == controls.ssk_bal_refresh.get_index_in_parent() + 1)
+    click(player, gear, "ssk_ui", "bal_settings")
+    root = balance_review(player)
+    local options = assert(root.ssk_bal_settings_flyout)
+    assert(not find(options, "ssk_ui", "bal_cell_capacity").state and not find(options, "ssk_ui", "bal_cell_ports").enabled)
+    storage.cell_interval_phase = "balance-review-settings"
+  elseif phase == "balance-review-settings" then
+    screenshot(player, "review-balance-settings")
+    storage.cell_interval_phase = "balance-review-enable"
+  elseif phase == "balance-review-enable" then
+    add_balance_review_cell(player)
+    storage.cell_interval_phase = "balance-review-warm"
+  elseif phase == "balance-review-warm" then
+    local fixture = storage.balance_review_fixture
+    local elapsed = game.tick - fixture.start_tick
+    assert(elapsed <= 900, "Circuit cell produced no measurable activity within 15 seconds")
+    if elapsed % 60 ~= 0 then return end
+    local measured = balance_review_data(us, false)["item/electronic-circuit"]
+    if not measured or not measured.pu or measured.pu <= 0 then return end
+    assert(fixture.machines[2].products_finished > 0, "The circuit assembler must complete real crafts")
+    local measured_view = Sankey.balance_state(us)
+    Sankey.select_focus(measured_view, measured.key)
+    storage.balance_review_measured_focus = assert(measured_view.focus)
+    balance_review_check(player, "bal_cell_capacity", true)
+    root = balance_review(player)
+    local speed = assert(find(root.ssk_bal_settings_flyout, "ssk_ui", "bal_cell_full_speed"))
+    assert(speed.enabled and not speed.state and not us.bal_cell_full_speed, "Cell machines must default to recorded rates")
+    check_balance_review_recorded(root, us, false)
+    storage.cell_interval_phase = "balance-review-recorded-settings"
+  elseif phase == "balance-review-recorded-settings" then
+    screenshot(player, "review-balance-cell-recorded-settings")
+    storage.cell_interval_phase = "balance-review-recorded-close"
+  elseif phase == "balance-review-recorded-close" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    storage.cell_interval_phase = "balance-review-recorded"
+  elseif phase == "balance-review-recorded" then
+    screenshot(player, "review-balance-cell-recorded")
+    storage.cell_interval_phase = "balance-review-recorded-ports-open"
+  elseif phase == "balance-review-recorded-ports-open" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    balance_review_check(player, "bal_cell_ports", true)
+    root = balance_review(player)
+    check_balance_review_recorded(root, us, true)
+    click(player, root.ssk_bal_strip.ssk_bal_controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    storage.cell_interval_phase = "balance-review-recorded-ports"
+  elseif phase == "balance-review-recorded-ports" then
+    screenshot(player, "review-balance-cell-recorded-ports")
+    storage.cell_interval_phase = "balance-review-full-speed"
+  elseif phase == "balance-review-full-speed" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    balance_review_check(player, "bal_cell_full_speed", true)
+    root = balance_review(player)
+    balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "electronic-circuit"})
+    assert(us.bal_cell_full_speed and us.bal_cell_ports, "Changing rate source must retain the ports setting")
+    balance_review_check(player, "bal_cell_ports", false)
+    root = balance_review(player)
+    local maximum = balance_review_data(us, false)
+    local recorded = balance_review_data(us, false, true)
+    local measured = recorded["item/electronic-circuit"]
+    local cable = "item/copper-cable"
+    assert(maximum[cable].prod > recorded[cable].prod)
+    assert(balance_review_caption(root, cable, "balance-made-s") == BalanceUI.format_rate(maximum[cable].prod))
+    balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "copper-cable", "electronic-circuit"})
+    assert(balance_review_caption(root, "item/electronic-circuit", "balance-cell-producer-activity")
+      == string.format("%.0f%%", measured.pu * 100))
+    assert(balance_review_caption(root, "item/electronic-circuit", "balance-cell-consumer-activity") == "—")
+    assert(balance_review_caption(root, "item/copper-cable", "balance-cell-producer-activity") == "0%")
+    local fixture = storage.balance_review_fixture
+    local stock = balance_review_caption(root, "item/iron-plate", "balance-cell-linked-stock")
+    if type(stock) == "table" then
+      assert(stock[1] == "production-flow.balance-cell-stock-with-max" and tonumber(stock[2]) == fixture.stock)
+    else
+      assert(stock == tostring(fixture.stock))
+    end
+    check_balance_review_tank(player, us)
+    storage.cell_interval_phase = "balance-review-capacity-settings"
+  elseif phase == "balance-review-capacity-settings" then
+    assert(root.ssk_bal_settings_flyout)
+    screenshot(player, "review-balance-capacity-settings")
+    storage.cell_interval_phase = "balance-review-capacity-settings-close"
+  elseif phase == "balance-review-capacity-settings-close" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    storage.cell_interval_phase = "balance-review-capacity"
+  elseif phase == "balance-review-capacity" then
+    screenshot(player, "review-balance-capacity")
+    storage.cell_interval_phase = "balance-review-ports-enable"
+  elseif phase == "balance-review-ports-enable" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    balance_review_check(player, "bal_cell_ports", true)
+    root = balance_review(player)
+    balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "electronic-circuit"})
+    storage.cell_interval_phase = "balance-review-ports-settings"
+  elseif phase == "balance-review-ports-settings" then
+    assert(root.ssk_bal_settings_flyout)
+    screenshot(player, "review-balance-ports-settings")
+    storage.cell_interval_phase = "balance-review-ports-settings-close"
+  elseif phase == "balance-review-ports-settings-close" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    root = balance_review(player)
+    local button = assert(find(root, "ssk_ui", "focus_item", nil, "item/iron-gear-wheel"))
+    click(player, button, "ssk_ui", "focus_item")
+    storage.cell_interval_phase = "balance-review-ports"
+  elseif phase == "balance-review-ports" then
+    screenshot(player, "review-balance-ports")
+    storage.cell_interval_phase = "balance-review-filter"
+  elseif phase == "balance-review-filter" then
+    assert(find(root, "ssk_ui", "bal_group"), "The Group dropdown must be available for Cells ports")
+    balance_review_select(player, "bal_filter", 2)
+    balance_review_select(player, "bal_sort", 3)
+    assert(us.bal_cell_filter == "deficit" and us.bal_cell_sort == "deficit")
+    balance_review_rows(balance_review(player), {"iron-plate", "copper-plate"})
+    storage.cell_interval_phase = "balance-review-filter-capture"
+  elseif phase == "balance-review-filter-capture" then
+    screenshot(player, "review-balance-ports-deficits")
+    storage.cell_interval_phase = "balance-review-filter-clear"
+  elseif phase == "balance-review-filter-clear" then
+    balance_review_select(player, "bal_filter", 1)
+    balance_review_select(player, "bal_sort", 1)
+    balance_review_rows(balance_review(player), {"iron-plate", "iron-gear-wheel", "copper-plate", "electronic-circuit"})
+    storage.cell_interval_phase = "balance-review-buffer-status-open"
+  elseif phase == "balance-review-buffer-status-open" then
+    balance_review_fullness()
+    click(player, controls.ssk_bal_refresh, "ssk_ui", "bal_update")
+    root = balance_review(player)
+    local rows = balance_review_data(us, true)
+    local cases = {
+      {key = "item/iron-plate", stock = 0, status = "limited", label = "balance-possible-supply-limit"},
+      {key = "item/iron-gear-wheel", stock = prototypes.item["iron-gear-wheel"].stack_size,
+        status = "overbuilt", label = "balance-spare-capacity"},
+    }
+    for _, case in ipairs(cases) do
+      local row = assert(rows[case.key])
+      local max = prototypes.item[case.key:sub(6)].stack_size
+      assert(row.stock == case.stock and row.stock_max == max and row.activity_status == case.status, serpent.line(row))
+      local stock_caption = balance_review_caption(root, case.key, "balance-cell-linked-stock")
+      assert(type(stock_caption) == "table" and stock_caption[1] == "production-flow.balance-cell-stock-with-max"
+        and tonumber(stock_caption[2]) == case.stock and tonumber(stock_caption[3]) == max)
+      local item = assert(find(root, "ssk_ui", "bal_material", nil, case.key))
+      assert(serpent.line(item.caption):find("production-flow." .. case.label, 1, true), case.label)
+    end
+    storage.cell_interval_phase = "balance-review-buffer-status-capture"
+  elseif phase == "balance-review-buffer-status-capture" then
+    screenshot(player, "review-balance-buffer-status")
+    storage.cell_interval_phase = "balance-review-both-buffer-open"
+  elseif phase == "balance-review-both-buffer-open" then
+    local witness = storage.train_rate_witness
+    local stop = storage.production_cells.records[witness.id].stops[witness.stop.unit_number]
+    assert(stop.role == "import")
+    stop.role = "both"
+    click(player, controls.ssk_bal_refresh, "ssk_ui", "bal_update")
+    root = balance_review(player)
+    local key = "item/iron-plate"
+    local row = assert(balance_review_data(us, true)[key])
+    assert(row.stock == 0 and row.stock_max == prototypes.item["iron-plate"].stack_size, serpent.line(row))
+    local labels = {limited = "balance-possible-supply-limit", starved = "balance-low-activity"}
+    local item = assert(find(root, "ssk_ui", "bal_material", nil, key))
+    local label = assert(labels[row.activity_status], serpent.line(row))
+    assert(serpent.line(item.caption):find("production-flow." .. label, 1, true), label)
+    assert(player.display_scale == 1)
+    log("BALANCE BOTH INPUT BUFFER NATIVE PASS status=" .. row.activity_status)
+    storage.cell_interval_phase = "balance-review-both-buffer-capture"
+  elseif phase == "balance-review-both-buffer-capture" then
+    screenshot(player, "review-balance-both-input-buffer")
+    storage.cell_interval_phase = "balance-review-buffer-status-restore"
+  elseif phase == "balance-review-buffer-status-restore" then
+    local witness = storage.train_rate_witness
+    storage.production_cells.records[witness.id].stops[witness.stop.unit_number].role = "import"
+    balance_review_restore_buffers()
+    click(player, controls.ssk_bal_refresh, "ssk_ui", "bal_update")
+    storage.cell_interval_phase = "balance-review-history-open"
+  elseif phase == "balance-review-history-open" then
+    inspector.selected_tab_index = 2
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = inspector}
+    root, inspector = balance_review(player)
+    assert(us.bal_mode == "history" and inspector.ssk_history_panel.ssk_history_toolbar)
+    balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "electronic-circuit"})
+    storage.cell_interval_phase = "balance-review-history"
+  elseif phase == "balance-review-history" then
+    screenshot(player, "review-balance-capacity-history")
+    storage.cell_interval_phase = "balance-review-narrow-capacity-open"
+  elseif phase == "balance-review-narrow-capacity-open" then
+    us.bal_mode = nil
+    UI.open(player, {width = 1100, height = 620})
+    root = balance_review(player)
+    balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "electronic-circuit"})
+    local item = assert(find(root, "ssk_ui", "bal_material", nil, "item/iron-plate"))
+    assert(serpent.line(item.caption):find("balance-cell-linked-stock", 1, true), "Narrow capacity should stack stock with the material")
+    local stacked_rates = 0
+    for _, heading in ipairs(root.ssk_bal_list.ssk_bal_header.ssk_bal_columns.children) do
+      if serpent.line(heading.caption):find("production-flow.balance-util", 1, true) then stacked_rates = stacked_rates + 1 end
+    end
+    assert(stacked_rates == 2, "Narrow capacity should stack activity below both rates")
+    storage.cell_interval_phase = "balance-review-narrow-capacity"
+  elseif phase == "balance-review-narrow-capacity" then
+    screenshot(player, "review-balance-narrow-capacity")
+    storage.cell_interval_phase = "balance-review-finish"
+  elseif phase == "balance-review-finish" then
+    click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    balance_review_check(player, "bal_cell_capacity", false)
+    assert(Sankey.balance_state(us).focus == storage.balance_review_measured_focus)
+    storage.balance_review_layout = {started = game.tick, renderer = us.renderer, details = us.bal_details,
+      filter = us.bal_filter, period = us.period, breakdown = us.bal_usage_breakdown, view = 1}
+    us.bal_details, us.bal_filter, us.period = false, "all", Sampler.PERIODS[1]
+    assert(storage.balance_review_fixture.machines[1].insert {name = "copper-plate", count = 100} == 100)
+    UI.open(player)
+    storage.cell_interval_phase = "balance-review-layout-warm"
+  elseif phase == "balance-review-layout-warm" then
+    local elapsed = game.tick - storage.balance_review_layout.started
+    if elapsed < 600 or elapsed % 60 ~= 0 then return end
+    local history = History.build(us.sidx, us.period, "item/copper-cable")
+    local populated = 0
+    for _, point in ipairs(history.points) do
+      if (point.made or 0) > 0 and (point.used or 0) > 0 then populated = populated + 1 end
+    end
+    if populated < 3 or not (history.usage_totals and (history.usage_totals["item/electronic-circuit"] or 0) > 0) then
+      assert(elapsed < 900, "Expected populated copper cable rate and usage history from the native circuit fixture")
+      return
+    end
+    if not balance_review_details(root) then click(player, controls.ssk_bal_settings, "ssk_ui", "bal_settings") end
+    balance_review_toggle(player, balance_review_details(balance_review(player)), true)
+    root = balance_review(player)
+    click(player, root.ssk_bal_strip.ssk_bal_controls.ssk_bal_refresh, "ssk_ui", "bal_update")
+    root = balance_review(player)
+    local details = assert(balance_review_details(root))
+    assert(details.state and us.bal_details, "Details must remain checked after refreshing Balance")
+    local headings = root.ssk_bal_list.ssk_bal_header.ssk_bal_columns.children
+    local utilisation = 0
+    for _, heading in ipairs(headings) do
+      if serpent.line(heading.caption):find("production-flow.balance-util", 1, true) then utilisation = utilisation + 1 end
+    end
+    assert(utilisation == 2, "Measured Details must add producer and consumer utilisation to the rate columns")
+    storage.cell_interval_phase = "balance-review-layout-details"
+  elseif phase == "balance-review-layout-details" then
+    screenshot(player, "review-balance-measured-details")
+    storage.cell_interval_phase = "balance-review-layout-history-open"
+  elseif phase == "balance-review-layout-history-open" then
+    local button = assert(find(root, "ssk_ui", "focus_item", nil, "item/copper-cable"))
+    click(player, button, "ssk_ui", "focus_item")
+    inspector.selected_tab_index = 2
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = inspector}
+    assert(us.bal_mode == "history")
+    storage.cell_interval_phase = "balance-review-layout-history-render"
+  elseif phase == "balance-review-layout-history-render" then
+    local view = HISTORY_REVIEW[storage.balance_review_layout.view]
+    us.renderer = view.renderer
+    balance_review_toggle(player, assert(find(inspector.ssk_history_panel, "ssk_ui", "history_usage")), view.breakdown)
+    local _, current = balance_review(player)
+    check_history_review(current, view)
+    storage.cell_interval_phase = "balance-review-layout-history-capture"
+  elseif phase == "balance-review-layout-history-capture" then
+    local layout = storage.balance_review_layout
+    screenshot(player, HISTORY_REVIEW[layout.view].capture)
+    layout.view = layout.view + 1
+    storage.cell_interval_phase = HISTORY_REVIEW[layout.view] and "balance-review-layout-history-render" or "balance-review-layout-finish"
+  elseif phase == "balance-review-layout-finish" then
+    local layout = storage.balance_review_layout
+    us.renderer, us.bal_details, us.bal_filter = layout.renderer, layout.details, layout.filter
+    us.bal_usage_breakdown, us.period = layout.breakdown, layout.period
+    Sankey.select_focus(Sankey.balance_state(us), storage.balance_review_measured_focus)
+    storage.balance_review_layout = nil
+    local fixture = storage.balance_review_fixture
+    storage.production_cells.records[fixture.cell] = nil
+    for _, machine in ipairs(fixture.machines) do machine.destroy{raise_destroy = true} end
+    fixture.pole.destroy()
+    fixture.power.destroy()
+    local chest = storage.train_rate_witness.input_chest.get_inventory(defines.inventory.chest)
+    assert(chest.remove {name = "iron-plate", count = 120} == 120)
+    Cells.reindex()
+    us.bal_cell_full_speed, us.bal_cell_ports, us.bal_mode = nil, nil, nil
+    storage.balance_review_fixture, storage.balance_review_measured_focus = nil, nil
+    UI.open(player, {width = 1100, height = 620})
+    root = balance_review(player)
+    click(player, root.ssk_bal_strip.ssk_bal_controls.ssk_bal_settings, "ssk_ui", "bal_settings")
+    root = balance_review(player)
+    assert(find(assert(root.ssk_bal_settings_flyout), "ssk_ui", "bal_details"), "Details must stay accessible in narrow Balance")
+    storage.cell_interval_phase = "balance-review-narrow-settings"
+  elseif phase == "balance-review-narrow-settings" then
+    screenshot(player, "review-balance-narrow-settings")
+    storage.cell_interval_phase = "balance-review-tank-stock-start"
+  elseif phase == "balance-review-tank-stock-start" then
+    start_balance_review_tank_stock()
+    storage.cell_interval_phase = "balance-review-tank-stock-finish"
+  elseif phase == "balance-review-tank-stock-finish" then
+    if not finish_balance_review_tank_stock() then return end
+    storage.review_index, storage.cell_interval_phase = storage.review_index + 1, "review-open"
+    log("BALANCE CELLS CAPACITY NATIVE PASS")
   end
 end
 
@@ -1274,7 +1811,13 @@ local function tick_train_rates(player, UI)
       storage.cell_interval_phase = "review-tooltip-open"
       return
     end
+    if storage.review_name == "balance" then
+      storage.cell_interval_phase = "balance-review-open"
+      return
+    end
     storage.review_index, storage.cell_interval_phase = storage.review_index + 1, "review-open"
+  elseif storage.cell_interval_phase:find("^balance%-review%-") then
+    tick_balance_review(player, UI, storage.cell_interval_phase)
   elseif storage.cell_interval_phase == "review-tooltip-open" then
     local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
     local metrics = detail.ssk_rail_detail_sections.ssk_rail_rate_section.ssk_rail_section_body.ssk_rail_rates.metrics

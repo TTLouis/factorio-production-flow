@@ -1,4 +1,6 @@
+local handlers, event_filters = ...
 local Sm, C, B = TREQ("scripts.sampler"), TREQ("scripts.chest_stock"), TREQ("scripts.balance")
+local Scope = TREQ("scripts.force_scope")
 local saved_storage, saved_tick = storage, game.tick
 local saved_interval=settings.global["ssk-stock-scan-minutes"].value
 local saved_data,declared=data,nil
@@ -139,5 +141,127 @@ assert(storage.stock[5].s[1]["item/iron-plate"]==100 and storage.chest_stock.ent
 script.active_mods,prototypes.entity=active,entity_prototypes
 surface.find_entities_filtered=find_entities;ids.cargo_unit=old_cargo
 ids.cargo_landing_pad_main,ids.hub_main,ids.rocket_silo_attached_cargo_unit=old_pad,old_hub,old_silo
+
+local saved_surfaces = game.surfaces
+local key = "fluid/steam"
+local function tank(unit, index, amount, force, kind)
+  local entity = {unit_number=unit, valid=true, type=kind or "storage-tank", name="modded-tank",
+    surface_index=index, force=force or game.forces.player, amount=amount, visits=0}
+  entity.get_fluid_contents = function()
+    assert(entity.type == "storage-tank", "Read the fluid contents of an unsupported entity")
+    reads, entity.visits = reads + 1, entity.visits + 1
+    return entity.amount > 0 and {[entity.fluid or "steam"]=entity.amount} or {}
+  end
+  return entity
+end
+
+local searches, unscoped_searches = 0, 0
+local function tank_surface(index, entities)
+  return {index=index, find_entities_filtered=function(filter)
+    local found = {}
+    if filter.type == "storage-tank" then
+      searches = searches + 1
+      if filter.force ~= Scope.force() then unscoped_searches = unscoped_searches + 1 end
+    end
+    for _, entity in ipairs(entities) do
+      local wanted = filter.type == entity.type
+      if type(filter.type) == "table" then
+        for _, kind in ipairs(filter.type) do wanted = wanted or kind == entity.type end
+      end
+      if entity.valid and wanted and (not filter.force or entity.force == filter.force) then found[#found + 1] = entity end
+    end
+    return found
+  end}
+end
+
+local team = {index=42, name="tank-test", valid=true}
+local primary, remote_tank, foreign_tank = tank(1101, 1, 1234.5), tank(1102, 2, 40), tank(1103, 1, 33, team)
+local pipe, wagon, machine = tank(1104, 1, 77, nil, "pipe"), tank(1105, 1, 77, nil, "fluid-wagon"),
+  tank(1106, 1, 77, nil, "assembling-machine")
+local surface_one_entities = {primary, foreign_tank, pipe, wagon, machine}
+game.surfaces = {[1]=tank_surface(1, surface_one_entities), [2]=tank_surface(2, {remote_tank})}
+local legacy = {tick=0, s={[1]={["item/steel-plate"]=110}}}
+storage = {stock_basis="physical-storage-v2", stock={legacy}, chest_stock={list={}, entities={}, next_tick=18000}}
+Sm.init()
+Scope.register(team)
+Scope.run(team, C.init)
+assert(Sm.stock_known(1) and not Sm.stock_known(1, "fluid") and not next(Sm.stock(1, "fluid")))
+
+local function has_tank_filter(event)
+  for _, filter in ipairs(event_filters[event]) do
+    if filter.filter == "type" and filter.type == "storage-tank" then return true end
+  end
+end
+assert(has_tank_filter("on_built_entity") and has_tank_filter("on_entity_cloned"))
+local built, clone = tank(1107, 1, 1), tank(1108, 1, 2)
+handlers.on_built_entity{entity=built}
+handlers.on_entity_cloned{source=built, destination=clone}
+for i = 1, 32 do handlers.on_built_entity{entity=tank(1200+i, 1, 0)} end
+C.add(pipe); C.add(wagon); C.add(machine)
+assert(storage.chest_stock.entities[built.unit_number] == built and storage.chest_stock.entities[clone.unit_number] == clone)
+assert(not storage.chest_stock.entities[pipe.unit_number] and not storage.chest_stock.entities[wagon.unit_number]
+  and not storage.chest_stock.entities[machine.unit_number])
+
+local function scan(tick, should_publish)
+  local history, initial = Scope.data().stock, #Scope.data().stock
+  for current = tick, tick + 10 do
+    local before, before_searches = reads, searches
+    C.tick(current)
+    assert(reads - before <= C.PER_TICK, "Tanks must share the existing per-tick budget")
+    assert(searches - before_searches <= 1, "Tank discovery may query at most one surface per tick")
+    if #history > initial then return current end
+  end
+  assert(not should_publish, "Expected a finished, atomic tank scan")
+end
+
+local first = scan(10, true)
+assert(first >= 13 and storage.stock[1] == legacy and storage.stock_basis == "physical-storage-v2")
+assert(not storage.stock[2].s[1][key] and not Sm.stock(1)[key], "Physical-storage-v2 item consumers must not receive fluids")
+local fluid = Sm.stock(1, "fluid")[key]
+assert(fluid.count == 1237.5 and fluid.per_min == nil and Sm.stock_known(1, "fluid"))
+assert(Sm.stock(2, "fluid")[key].count == 40 and Sm.stock(nil, "fluid")[key].count == 1277.5)
+assert(Sm.stock_surfaces()[2] and primary.visits == 1 and built.visits == 1 and clone.visits == 1 and foreign_tank.visits == 0)
+assert(searches == 2, "First scan must query each surface once")
+
+Scope.run(team, function()
+  C.rescan()
+  scan(20, true)
+  assert(Sm.stock(1, "fluid")[key].count == 33, "Custom force counts only its own tanks")
+end)
+local script_tank = tank(1110, 1, 2000)
+script_tank.fluid = "water"
+surface_one_entities[#surface_one_entities + 1] = script_tank
+assert(not storage.chest_stock.entities[script_tank.unit_number], "No build event registered the scripted tank")
+local added = tank(1109, 3, 100)
+game.surfaces[3] = tank_surface(3, {added})
+handlers.on_built_entity{entity=added}
+assert(not Sm.stock_known(3, "fluid"), "A new surface has no inherited tank coverage")
+primary.amount = 0
+local before_reconciliation = searches
+local second = scan(first + C.interval(), true)
+local water = Sm.stock(1, "fluid")["fluid/water"]
+assert(water and water.count == 2000 and script_tank.visits == 1 and primary.visits == 2,
+  "Next completed scan must include tanks created without a build event exactly once")
+assert(searches - before_reconciliation == 3, "A later scan must reconcile each surface once")
+assert(unscoped_searches == 0, "Tank discovery must query only the scanning force")
+local surface_one = Sm.stock(1, "fluid")[key]
+assert(surface_one.count == 3 and math.abs(surface_one.per_min + 1234.5 / ((second-first)/3600)) < 0.001)
+assert(Sm.stock(3, "fluid")[key].per_min == nil and Sm.stock(nil, "fluid")[key].per_min == nil,
+  "Newly covered surfaces must not create a trend, including in aggregate")
+C.on_surface_deleted(2)
+assert(not Sm.stock_known(2, "fluid") and not Sm.stock(2, "fluid")[key] and not storage.chest_stock.entities[remote_tank.unit_number])
+assert(Sm.stock(nil, "fluid")[key].count == 103, "Deleted-surface quantities must leave aggregate stock")
+
+storage = {stock_basis="physical-storage-v2", stock={}, chest_stock={list={}, entities={}, next_tick=18000,
+  batch={start=100, cursor=1, limit=0, s={[1]={["item/steel-plate"]=12}}, reads=1}}}
+C.init()
+C.tick(101)
+assert(not Sm.stock_known(1, "fluid") and Sm.stock(1)["item/steel-plate"].count == 12,
+  "A legacy in-flight item scan must finish with its saved totals")
+scan(102, true)
+assert(Sm.stock(1, "fluid")["fluid/water"].count == 2000,
+  "The first tank scan after a legacy batch must bypass its cooldown")
+game.surfaces = saved_surfaces
 storage,game.tick=saved_storage,saved_tick
-print("CHEST STOCK OK: budget, atomic scans, registry changes, qualities, forces, surfaces, trends, stored-only, resume and runtime intervals")
+print("CHEST AND TANK STOCK OK: shared budget, complete scans, stock migration, registry events, force/surface scope and trends")
+print("SCRIPT-CREATED TANK RECONCILIATION PASS")

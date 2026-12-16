@@ -23,15 +23,18 @@ def is_complete_png(path):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--exe", default="D:/SteamLibrary/steamapps/common/Factorio/bin/x64/Factorio.exe")
+    parser.add_argument("--source", type=Path, default=ROOT / "mod/production-flow",
+                        help="Path to the mod source to copy into the isolated stage")
     parser.add_argument("--space-age", action="store_true", help="Include a native Bioflux burner loop")
+    parser.add_argument("--expect-legacy-both-status", action="store_true",
+                        help="Expect Low activity for an empty input buffer at a Both stop")
     languages = sorted(path.name for path in (ROOT / "mod/production-flow/locale").iterdir() if path.is_dir())
     parser.add_argument("--language", choices=languages, default="en", help="Client language for native rendering")
     args = parser.parse_args()
     exe = Path(args.exe).resolve()
     stage = TESTS / "out" / datetime.now().strftime("cells-native-%Y%m%d-%H%M%S-%f")
     target = stage / "mods/production-flow"
-    source = ROOT / "mod/production-flow"
-    shutil.copytree(source, target, ignore=shutil.ignore_patterns("tools"))
+    shutil.copytree(args.source, target, ignore=shutil.ignore_patterns("tools"))
     print(stage, flush=True)
     protected = [PROFILE / name for name in
                  ("config/config.ini", "mods/mod-list.json", "mods/mod-settings.dat", "player-data.json")]
@@ -132,6 +135,21 @@ data:extend {loader}
                               "history-shared-tooltips.png", "history-unknown-tooltips.png", "history-shared-dwell.png"))
                 names.extend(f"review-{view}.png" for view in
                              ("train_stops", "train_history", "train-tooltips", "cells_flow", "balance", "focus", "sankey"))
+                names.extend(("review-balance-settings.png", "review-balance-cell-recorded-settings.png",
+                              "review-balance-cell-recorded.png", "review-balance-cell-recorded-ports.png", "review-balance-capacity.png",
+                              "review-balance-capacity-settings.png", "review-balance-ports.png",
+                              "review-balance-ports-settings.png", "review-balance-ports-deficits.png",
+                              "review-balance-buffer-status.png",
+                              "review-balance-both-input-buffer.png",
+                              "review-balance-capacity-history.png", "review-balance-narrow-capacity.png",
+                              "review-balance-narrow-settings.png", "review-balance-measured-details.png",
+                              "review-balance-history-usage.png", "review-balance-history-totals.png",
+                              "review-balance-history-poly-usage.png", "review-balance-history-poly-totals.png"))
+                markers.append("BALANCE CELLS CAPACITY NATIVE PASS")
+                both_status = "starved" if args.expect_legacy_both_status else "limited"
+                markers.append(f"BALANCE BOTH INPUT BUFFER NATIVE PASS status={both_status}")
+                markers.append("BALANCE LINKED TANK NATIVE PASS")
+                markers.append("BALANCE STORAGE TANK STOCK NATIVE PASS")
                 if args.space_age:
                     names.append("review-transfers.png")
                     markers.append("STACKED TRANSFER NATIVE PASS")

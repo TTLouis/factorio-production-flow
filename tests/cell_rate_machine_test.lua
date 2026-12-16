@@ -319,3 +319,362 @@ _, reason = linear({{coeffs = {0}, limit = 1e-10, eq = true}})
 assert(reason == "infeasible")
 assert(linear({{coeffs = {0}, limit = -1e-13, eq = true}, {coeffs = {1}, limit = 1}}) == 1)
 print("CELL RATE MACHINE PASS")
+
+do
+  local Balance = require("scripts.balance")
+  local ForceScope = require("scripts.force_scope")
+  local finished, outside = "item/finished", "item/outside"
+  recipe("finish", {[gear] = 1}, {[finished] = 1})
+  recipe("outside", {}, {[outside] = 1})
+  assert(#Balance.cell_rows(1) == 0 and #Balance.cell_rows(1, true) == 0)
+
+  local shared = machine(101, "smelt", 5, 0.2)
+  local internal = machine(102, "gears", 1)
+  local receiver = machine(103, "gears", 2)
+  local finisher = machine(104, "finish", 1.75)
+  local away = machine(105, "outside", 10)
+  away.surface_index = 2
+  local other_force = {index = 2, name = "other"}
+  local other_team = machine(106, "outside", 3)
+  other_team.force = other_force
+  local removed = {unit_number = 107, valid = false}
+  local draft_only = machine(108, "outside", 25)
+  local no_recipe = machine(109, nil, 1)
+  local records = {
+    [20] = {surface_index = 1, members = {[101] = shared, [103] = receiver, [104] = finisher},
+      ports = {inputs = {[plate] = true, [gear] = true}, outputs = {[finished] = true}}},
+    [10] = {surface_index = 1, members = {[101] = shared, [102] = internal, [105] = away,
+        [106] = other_team, [107] = removed, [109] = no_recipe},
+      ports = {inputs = {[ore] = true}, outputs = {[plate] = true, [ore] = true}}},
+    [11] = {surface_index = 1, parent_id = 10, members = {[102] = internal},
+      ports = {inputs = {[plate] = true}, outputs = {[gear] = true}}},
+    [30] = {surface_index = 2, members = {[105] = away}},
+  }
+  storage.production_cells = {records = records, drafts = {{members = {[108] = draft_only}}}}
+  storage.force_production = {[2] = {force = other_force,
+    production_cells = {records = {{surface_index = 1, members = {[106] = other_team}}}}}}
+
+  local function by_key(rows, details)
+    local result = {}
+    for _, row in ipairs(rows) do
+      assert(not result[row.key])
+      assert(row.trend == nil and row.eta == nil)
+      if not details then assert(row.stock == nil and row.pu == nil and row.cu == nil) end
+      result[row.key] = row
+    end
+    return result
+  end
+
+  local all = Balance.cell_rows(1)
+  local rows = by_key(all)
+  assert(#all == 4 and all[1].key == ore and all[1].status == "deficit")
+  near(rows[ore].cons, 5)
+  near(rows[ore].netp, -1)
+  near(rows[plate].prod, 6)
+  near(rows[plate].cons, 6)
+  assert(rows[plate].status == "ok")
+  near(rows[gear].prod, 3)
+  near(rows[gear].cons, 1.75)
+  near(rows[gear].net, 1.25)
+  assert(rows[gear].status == "surplus" and not rows[outside])
+
+  local ports = by_key(Balance.cell_rows(1, true))
+  near(ports[ore].cons, 5)
+  near(ports[ore].prod, 0)
+  near(ports[plate].prod, 4)
+  near(ports[plate].cons, 4)
+  assert(ports[plate].status == "ok" and not ports[gear] and not ports[outside])
+  near(ports[finished].prod, 1.75)
+  near(by_key(Balance.cell_rows(2, true))[outside].prod, 10)
+  assert(#Balance.cell_rows(3) == 0 and #Balance.cell_rows(3, true) == 0)
+  for _, ports_only in ipairs({false, true}) do
+    local scoped = ForceScope.run(other_force, Balance.cell_rows, 1, ports_only)
+    assert(#scoped == 1 and scoped[1].key == outside and scoped[1].prod == 3)
+  end
+
+  local Sampler = require("scripts.sampler")
+  local saved_sources, saved_rates = Sampler.rate_sources, Sampler.cell_rates
+  local bins, sources, covered = {}, 0, true
+  local recorded_only = "item/recorded-only"
+  local old_process = recipe("old-process", {[ore] = 2}, {[recorded_only] = 3})
+  records[20].ports.outputs[recorded_only] = true
+  records[10].since, records[20].since = 25, 50
+  Sampler.rate_sources = function(sidx, period)
+    assert(sidx == 1 and period == 60)
+    sources = sources + 1
+    return bins, 3
+  end
+  Sampler.cell_rates = function(id, sidx, period, since, exclusive, input_bins, start)
+    assert((id == 10 or id == 20) and sidx == 1 and period == 60 and since == records[id].since)
+    assert(exclusive and input_bins == bins and start == 3)
+    if id == 10 then return {gears = {normal_cps = 0.25, cps = 3}}, 60 end
+    return {gears = {normal_cps = 1, cps = 2}, ["old-process"] = {normal_cps = 0.25, cps = 0.75}}, covered and 30 or 0
+  end
+
+  defines = {inventory = {chest = 1}}
+  prototypes.item.gear, prototypes.item.finished, prototypes.item.plate = {name = "gear"}, {name = "finished"}, {name = "plate"}
+  prototypes.fluid = {["heavy-oil"] = {name = "heavy-oil"}}
+  local surface = {index = 1}
+  local function chest(unit, contents, free, item_name, quality)
+    return {unit_number = unit, type = "container", valid = true, force = force, surface = surface,
+      get_inventory = function(which)
+        assert(which == defines.inventory.chest)
+        return {get_contents = function() return contents end, get_insertable_count = free and function(item)
+          assert(item.name == item_name and item.quality == quality)
+          return free
+        end}
+      end}
+  end
+  local function stop(unit, name, buffers)
+    return {entity = {unit_number = unit, type = "train-stop", valid = true, force = force, surface = surface,
+      backer_name = name}, role = "export", buffers = buffers}
+  end
+  local mixed = chest(301, {{name = "plate", quality = "normal", count = 5}, {name = "plate", quality = "rare", count = 7}})
+  local finish_products = storage.graph.recipes.finish.products
+  finish_products[#finish_products + 1] = {key = heavy, amount = 1, prod = 1}
+  local tank = setmetatable({unit_number = 302, type = "storage-tank", valid = true, force = force, surface = surface,
+    prototype = {fluidbox_prototypes = {{}}}, get_fluid_contents = function() return {["heavy-oil"] = 13.5} end,
+    get_fluid_capacity = function(index) assert(index == 1); return 13.5 end},
+    {__index = function(_, key) error("Unsupported LuaEntity member: " .. key) end})
+  local foreign = chest(303, {{name = "plate", count = 17}})
+  foreign.force = other_force
+  records[11].stops = {
+    [201] = stop(201, "[item=gear]", {[301] = mixed, [303] = foreign}),
+    [202] = stop(202, "[item=gear]", {[304] = chest(304, {})}),
+    [203] = stop(203, "[item=finished]", {[302] = tank}),
+  }
+  records[20].stops = {[205] = stop(205, "Unrelated", {[301] = mixed, [305] = chest(305, {{name = "outside", count = 1}})})}
+  local measured = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(sources == 1 and measured[ore].cu == nil and measured[plate].pu == nil)
+  near(measured[plate].cu, 1.25 / 3)
+  near(measured[gear].pu, 1.25 / 3)
+  near(measured[finished].pu, 0)
+  near(measured[plate].stock, 12)
+  near(measured[gear].stock, 0)
+  near(measured[heavy].stock, 13.5)
+  assert(measured[finished].stock == nil and measured[ore].stock == nil)
+  local measured_ports = by_key(Balance.cell_rows(1, true, 60), true)
+  assert(sources == 2 and measured_ports[plate].pu == nil and not measured_ports[gear])
+  near(measured_ports[plate].cu, 0.5)
+  near(measured_ports[plate].stock, 12)
+
+  local observed = by_key(Balance.cell_rows(1, false, 60, true), true)
+  assert(sources == 3 and not observed[plate].pu and observed[plate].prod == 0)
+  near(observed[plate].cons, 2.5)
+  near(observed[gear].prod, 5)
+  near(observed[recorded_only].prod, 2.25)
+  near(observed[ore].cons, 0.5)
+  assert(observed[recorded_only].pu == nil, "A recorded recipe can outlast its current capacity")
+  assert(observed[finished].prod == 0 and observed[finished].netp == 0 and observed[finished].pu == 0
+    and observed[finished].activity_status == "starved", "Recorded idle capacity must keep its row and activity")
+  near(observed[plate].stock, 12)
+  local observed_ports = by_key(Balance.cell_rows(1, true, 60, true), true)
+  near(observed_ports[plate].cons, 2)
+  near(observed_ports[recorded_only].prod, 2.25)
+  assert(not observed_ports[gear] and not observed_ports[ore] and observed_ports[finished].prod == 0)
+  old_process.products[2] = {key = plate, amount = 1, prod = 1}
+  observed_ports = by_key(Balance.cell_rows(1, true, 60, true), true)
+  near(observed_ports[plate].cons, 1.25)
+  assert(observed_ports[plate].prod == 0, "Net each cell before summing its configured input and output rates")
+  old_process.products[2] = nil
+  local members = records[20].members
+  records[20].members = {}
+  observed = by_key(Balance.cell_rows(1, false, 60, true), true)
+  near(observed[recorded_only].prod, 2.25)
+  records[20].members = members
+
+  covered = false
+  measured = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(measured[finished].pu == nil and measured[gear].pu == nil and measured[plate].cu == nil)
+  assert(not measured[finished].activity_status and not measured[gear].activity_status)
+  near(measured[plate].stock, 12)
+  observed = by_key(Balance.cell_rows(1, false, 60, true), true)
+  assert(not observed[finished] and not observed[recorded_only], "Unrecorded contributions must not look idle")
+  near(observed[gear].prod, 3)
+  near(observed[plate].cons, 0.5)
+
+  covered = true
+  local plate_input = stop(206, "[item=plate]", {[306] = chest(306, {}, 80, "plate", "normal")})
+  plate_input.role = "import"
+  local finished_output = stop(207, "[item=finished]", {
+    [307] = chest(307, {{name = "finished", quality = "rare", count = 17}}, 0, "finished", "rare"),
+  })
+  records[11].stops = {[207] = finished_output}
+  records[20].stops = {[206] = plate_input}
+  local signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].status == "ok" and signals[plate].activity_status == "limited")
+  assert(signals[plate].stock == 0 and signals[plate].stock_max == 80)
+  assert(signals[finished].stock == 17 and signals[finished].stock_max == 17)
+  assert(signals[finished].activity_status == "starved", "A full buffer in another cell cannot explain measured activity")
+  records[11].stops, records[20].stops[207] = {}, finished_output
+  local tank_output = stop(208, "[fluid=heavy-oil]", {[302] = tank})
+  records[20].stops[208] = tank_output
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[finished].activity_status == "overbuilt" and signals[heavy].activity_status == "overbuilt")
+  near(signals[heavy].stock_max, 13.5)
+
+  plate_input.role, finished_output.role = "both", "both"
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].activity_status == "limited" and signals[plate].stock == 0 and signals[plate].stock_max == 80,
+    "Both with a clear input must match Import")
+  assert(signals[finished].activity_status == "overbuilt" and signals[finished].stock == 17 and signals[finished].stock_max == 17,
+    "Both with a clear output must match Export")
+  records[20].ports.outputs[plate] = true
+  local cargo = {{kind = "item", name = "plate", quality = "normal", count = 10}}
+  local history, saved_rail = {{unloaded = cargo, loaded = {}}}, storage.cell_rail
+  storage.cell_rail = {history = {[206] = {rows = history}}}
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].activity_status == "starved" and signals[plate].stock == 0 and signals[plate].stock_max == 80,
+    "Both with an input and output port for the same material must keep its direction unknown")
+  records[20].ports.outputs[plate], records[20].ports.inputs[plate] = nil, nil
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].activity_status == "limited", "Recorded unloading supplies direction when no port is configured")
+  history[2] = {unloaded = {}, loaded = cargo}
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].activity_status == "starved", "Recorded cargo moving both ways leaves direction unknown")
+  storage.cell_rail, records[20].ports.inputs[plate] = saved_rail, true
+  plate_input.role, finished_output.role = "import", "export"
+  print("BALANCE BOTH STOP BUFFER DIRECTION PASS")
+
+  tank.prototype.fluidbox_prototypes = {{}, {}}
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[heavy].stock == 13.5 and signals[heavy].stock_max == nil and signals[heavy].activity_status == "starved")
+
+  records[20].stops[209] = stop(209, "[item=plate]", {[301] = mixed})
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].stock == 12 and not signals[plate].stock_max, "Mixed qualities provide stock without a maximum")
+  plate_input.entity.backer_name = "[item=plate] [item=gear]"
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[plate].activity_status == "starved", "An ambiguous buffer cannot identify an input shortage")
+  plate_input.entity.backer_name = "[item=plate]"
+  finished_output.buffers[309] = {valid = false}
+  signals = by_key(Balance.cell_rows(1, true, 60), true)
+  assert(signals[finished].stock == 17 and not signals[finished].stock_max and signals[finished].activity_status == "starved")
+
+  local full_gear = stop(210, "[item=gear]", {
+    [310] = chest(310, {{name = "gear", count = 10}}, 0, "gear", "normal"),
+  })
+  local empty_gear = stop(211, "[item=gear]", {[311] = chest(311, {}, 10, "gear", "normal")})
+  empty_gear.role = "import"
+  records[11].stops, records[20].stops = {[210] = full_gear}, {[211] = empty_gear}
+  signals = by_key(Balance.cell_rows(1, false, 60), true)
+  assert(signals[gear].stock == 10 and signals[gear].stock_max == 20)
+  assert(signals[gear].activity_status == "starved", "Conflicting low-activity evidence must remain generic")
+  Sampler.rate_sources, Sampler.cell_rates = saved_sources, saved_rates
+
+  shared.crafting_speed = 5.004
+  assert(by_key(Balance.cell_rows(1))[plate].status == "ok")
+  shared.crafting_speed = 5.01
+  assert(by_key(Balance.cell_rows(1))[plate].status == "surplus")
+  records[20].ports.inputs[plate] = nil
+  local edited = by_key(Balance.cell_rows(1, true))
+  assert(edited[plate].cons == 0 and edited[plate].status == "surplus")
+  records[30].ports = {inputs = {}, outputs = {}}
+  assert(#Balance.cell_rows(2, true) == 0 and #Balance.cell_rows(2) == 1)
+
+  burner.surface_index = 3
+  records[40] = {surface_index = 3, members = {[burner.unit_number] = burner},
+    ports = {inputs = {[ore] = true, [fuel] = true}, outputs = {[plate] = true}}}
+  storage.cell_burner_prototypes.burner.effectivity = 0.5
+  for _, ports_only in ipairs({false, true}) do
+    local fueled = by_key(Balance.cell_rows(3, ports_only))
+    near(fueled[fuel].cons, 2)
+  end
+  burner.burner = {currently_burning = {name = prototypes.item.fuel2, quality = "normal"}}
+  near(by_key(Balance.cell_rows(3))[fuel2].cons, 4)
+  assert(not by_key(Balance.cell_rows(3, true))[fuel2])
+  burner.burner = nil
+  local second_burner = machine(110, "smelt", 2)
+  second_burner.surface_index, second_burner.name, second_burner.quality = 3, burner.name, burner.quality
+  second_burner.prototype, second_burner.consumption_bonus = burner.prototype, burner.consumption_bonus
+  records[41] = {surface_index = 3, members = {[110] = second_burner},
+    ports = {inputs = {[ore] = true, [fuel2] = true}, outputs = {[plate] = true}}}
+  for _, ports_only in ipairs({false, true}) do
+    local fueled = by_key(Balance.cell_rows(3, ports_only))
+    near(fueled[fuel].cons, 2)
+    near(fueled[fuel2].cons, 4)
+  end
+  Sampler.rate_sources = function() return {}, 0 end
+  Sampler.cell_rates = function() return {smelt = {normal_cps = 1, cps = 1}}, 60 end
+  for _, ports_only in ipairs({false, true}) do
+    local sampled_burner = by_key(Balance.cell_rows(3, ports_only, 60, true), true)
+    near(sampled_burner[plate].prod, 2)
+    assert(not sampled_burner[fuel] and not sampled_burner[fuel2], "Measured crafts do not estimate fuel consumption")
+  end
+  Sampler.rate_sources, Sampler.cell_rates = saved_sources, saved_rates
+
+  recipe("tiny-residual", {[heavy] = 1}, {[heavy] = 1 + 1e-7})
+  local tiny = machine(111, "tiny-residual", 1)
+  tiny.surface_index = 4
+  records[42] = {surface_index = 4, members = {[111] = tiny}, ports = {inputs = {}, outputs = {[heavy] = true}}}
+  assert(#Balance.cell_rows(4) == 1 and #Balance.cell_rows(4, true) == 0)
+  print("BALANCE CELL CAPACITY PASS")
+end
+
+do
+  local Balance, Sampler = require("scripts.balance"), require("scripts.sampler")
+  recipe("ore-line", {[ore]=100}, {[plate]=1, [scrap]=0.5})
+  recipe("coal-line", {[fuel]=1}, {[plate]=1})
+  local records = {}
+  for id = 1, 5 do
+    local ore_machine, coal_machine = machine(200 + id * 2, "ore-line", 1), machine(201 + id * 2, "coal-line", 1)
+    local surface = id == 5 and 2 or 1
+    ore_machine.surface_index, coal_machine.surface_index = surface, surface
+    records[id] = {id=id, surface_index=surface, name="Smelter", since=id * 10,
+      members={[ore_machine.unit_number]=ore_machine, [coal_machine.unit_number]=coal_machine},
+      ports={inputs={[ore]=true, [fuel]=true}, outputs={[plate]=true}}}
+  end
+  records[1].ports.outputs[scrap] = true
+  records[1].ports.inputs[missing] = true
+  records[6] = {id=6, parent_id=1, surface_index=1, name="Child smelter", members={},
+    ports={inputs={}, outputs={[plate]=true}}}
+  storage.production_cells = {records=records}
+
+  local function linked_plate(id, count)
+    local surface = {index=1}
+    local stop = {valid=true, unit_number=300 + id, force=force, type="train-stop", surface=surface, backer_name="[item=plate]"}
+    local chest = {valid=true, unit_number=400 + id, force=force, type="container", surface=surface,
+      get_inventory=function()
+        return {get_contents=function() return {{name="plate", quality="normal", count=count}} end,
+          get_insertable_count=function() return 50 - count end}
+      end}
+    records[id].stops = {[stop.unit_number]={entity=stop, role="export", buffers={[chest.unit_number]=chest}}}
+  end
+  linked_plate(1, 18)
+  linked_plate(4, 33)
+  linked_plate(6, 5)
+  local saved_sources, saved_rates = Sampler.rate_sources, Sampler.cell_rates
+  local calls = 0
+  Sampler.rate_sources = function(sidx, period)
+    assert(sidx == 1 and period == 60)
+    calls = calls + 1
+    return {}, 0
+  end
+  Sampler.cell_rates = function(id, sidx, period, since, exclusive)
+    assert(id <= 4 and sidx == 1 and period == 60 and since == records[id].since and exclusive)
+    if id == 2 then return {}, 60 end
+    if id == 3 then return {}, 0 end
+    return {["ore-line"]={normal_cps=0.8, cps=0.8}, ["coal-line"]={normal_cps=0.6, cps=0.6}}, 60
+  end
+
+  local measured = Balance.cell_entries(1, 60, true)
+  local full = Balance.cell_entries(1, 60, false)
+  assert(calls == 2 and #measured == 5 and #full == 5, "Each repeated smelter and each configured output has its own entry")
+  assert(measured[1].cell_id == 1 and measured[1].key == plate and measured[2].cell_id == 1 and measured[2].key == scrap)
+  assert(measured[3].cell_id == 2 and measured[4].cell_id == 3 and measured[5].cell_id == 4)
+  near(measured[1].prod, 1.4)
+  near(measured[2].prod, 0.4)
+  near(full[1].prod, 2)
+  near(full[2].prod, 0.5)
+  near(measured[1].cu, 0.7)
+  near(measured[2].cu, 0.7)
+  near(full[1].cu, 0.7)
+  assert(measured[1].input_count == 3 and measured[1].input_avg == nil and measured[1].net == nil,
+    "Average normalized utilization only, excluding the unavailable input")
+  assert(measured[3].prod == 0 and measured[3].pu == 0 and measured[3].cu == 0)
+  assert(measured[4].prod == nil and measured[4].pu == nil and measured[4].cu == nil and full[4].prod == 2)
+  assert(measured[1].stock == 23 and measured[1].stock_max == 100 and measured[5].stock == 33
+    and measured[5].stock_max == 50 and measured[2].stock == nil, "Buffers belong to their cell and output only")
+  Sampler.rate_sources, Sampler.cell_rates = saved_sources, saved_rates
+  print("BALANCE CELL ENTRIES PASS: repeated cells, separate outputs, normalized inputs, scope, idle and linked stock")
+end
