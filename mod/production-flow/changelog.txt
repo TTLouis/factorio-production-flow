@@ -1,4 +1,16 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.20
+Date: 2026-12-16
+  Features:
+    - Use the gear beside Refresh in Balance to show only machines in saved cells, combine each top-level cell's inputs and outputs, or list one row per cell output. Switch to full-speed rates to compare cell capacity with use.
+    - Balance shows stock in linked station buffers and flags a possible supply limit or spare capacity when cell activity drops. Select a material to see its Cell history, or open the cell in Cells.
+    - Stock in Balance includes fluids in storage tanks.
+    - Star cells in Cells to keep them at the top of their level. Cells with the same name show their number.
+  Gui:
+    - Sort Balance by largest surplus, most made or balanced rates. In narrow windows, the filters move to a second row so their names fit.
+  Bugfixes:
+    - History charts no longer show gaps between bars at fractional UI scales.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.19
 Date: 2026-12-12
   Optimizations:
