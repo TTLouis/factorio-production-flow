@@ -6,6 +6,13 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.4.21 — 2026-12-17
+
+### Bugfixes
+
+- Fixed a crash when opening the Groups view in Full Sankey or collapsing a group containing mined materials. Thanks to HorizonBeta for reporting issue #5 and sharing a save. (https://github.com/TTLouis/factorio-production-flow/issues/5)
+- Mining bars and ribbons now keep the group name when the chart moves them into an Inputs lane.
+
 ## 0.4.20 — 2026-12-16
 
 ### Features

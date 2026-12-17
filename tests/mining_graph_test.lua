@@ -489,6 +489,56 @@ local function find(element, predicate)
     if found then return found end
   end
 end
+do
+  local original_prototypes = prototypes
+  local original_info, original_groups = Groups.info, Groups.of
+  local group_key = "group/"..copper_group
+  Groups.of = function(pi, key)
+    if key == ore or key == iron then return copper_group end
+    return original_groups(pi, key)
+  end
+  prototypes = setmetatable({}, {
+    __index = function(_, key)
+      assert(key ~= "group", "LuaPrototypes does not contain key group")
+      return original_prototypes[key]
+    end,
+  })
+  local ok, failure = pcall(function()
+    local function check_tooltips(options, key, name)
+      SK.fill(player,canvas,chart(options),1400,900,true)
+      local node = "mining/"..key
+      local bar = assert(find(canvas,function(tags) return tags.mining_node == node and tags.part == "bar" end))
+      local ribbon = assert(find(canvas,function(tags) return tags.mining_node == node and tags.ssk_sk == "ribbon" end))
+      for _, element in ipairs({bar, ribbon}) do
+        local tip = LOC(element.tooltip)
+        assert(tip:find(name,1,true), "Missing mining group name: "..tip)
+      end
+    end
+    local localised_name = {"", "Localised mining group"}
+    Groups.info = function(pi, id)
+      local info = original_info(pi, id)
+      if id == copper_group then
+        info.name = "Plain mining group"
+        info.localised_name = localised_name
+      end
+      return info
+    end
+    check_tooltips({collapsed={[copper_group]=true}}, group_key, "Localised mining group")
+    localised_name = nil
+    check_tooltips({collapsed={[copper_group]=true}}, group_key, "Plain mining group")
+    local ore_group = original_groups(player.index, ore)
+    Groups.of = original_groups
+    Groups.info = original_info
+    local split = {collapsed={[ore_group]=true}, split_raw=true}
+    local ore_group_key = "group/"..ore_group
+    local split_target = assert(build(split).nodes[ore_group_key])
+    assert(split_target.group:match("^inputs@"), "Raw mining group must move to an Inputs lane")
+    local ore_info = original_info(player.index, ore_group)
+    check_tooltips(split, ore_group_key, LOC(ore_info.localised_name or ore_info.name))
+  end)
+  prototypes, Groups.info, Groups.of = original_prototypes, original_info, original_groups
+  assert(ok, failure)
+end
 for _, renderer in ipairs({"poly","sprites"}) do
   for _, layout in ipairs({"lanes", "clean"}) do
     SK.fill(player,canvas,chart({layout=layout,renderer=renderer}),1400,900,true)

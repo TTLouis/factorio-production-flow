@@ -135,11 +135,12 @@ local function external_supply(n)
 end
 
 local function mining_caption(n)
-  local key = n.mining_material
-  local kind, name = key:match("^(%a+)/(.+)$")
-  local proto = prototypes[kind] and prototypes[kind][name]
-  local material = kind == "group" and (n.ginfo.localised_name or n.ginfo.name) or proto and proto.localised_name or name
-  return Loc("mining-flow-caption", material)
+  local kind, name = n.mining_material:match("^(%a+)/(.+)$")
+  if kind == "group" and n.ginfo then
+    return Loc("mining-flow-caption", n.mining_group_name or n.ginfo.localised_name or n.ginfo.name or name)
+  end
+  local proto = (kind == "item" or kind == "fluid") and prototypes[kind][name]
+  return Loc("mining-flow-caption", proto and proto.localised_name or name)
 end
 
 local function display_name(n)

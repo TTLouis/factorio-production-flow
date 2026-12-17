@@ -1455,6 +1455,9 @@ function V.build(player, us, W, viewH, source, automatic, defer)
           end
           if best then
             local sup = Default.supers[best.lane]
+            if n.kind == "group" and n.mining_rate then
+              n.mining_group_name = n.ginfo.localised_name or n.ginfo.name
+            end
             n.lane = best.lane
             n.ginfo = { id = "inputs@" .. best.lane, name = Loc("group-inputs"), super = best.lane,
                         super_name = sup and sup.name or best.ginfo.super_name, color = n.ginfo.color,
@@ -1505,6 +1508,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
         local bar = { key = id, kind = "mining", flow_kind = n.flow_kind or n.kind,
           mining = n.mining_source, mining_target = key,
           mining_material = n.base or n.group_key or key, mining_sprite = n.members and n.members[1],
+          mining_group_name = n.mining_group_name,
           prod = 0, cons = 0,
           ins = {}, outs = {}, loops = {}, sin = 0, sout = rate, stub_in = 0, stub_out = 0,
           w_stub_in = 0, w_stub_out = 0, wvalue = w, mining_rate = rate,
