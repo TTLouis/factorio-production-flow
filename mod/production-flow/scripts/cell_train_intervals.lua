@@ -129,7 +129,8 @@ function Intervals.observations(record, ports, side, from_tick, visits, truncate
   return rows
 end
 
-function Intervals.rows(record, ports, side, net, from_tick, visits, truncated)
+function Intervals.rows(record, ports, side, net, from_tick, visits, truncated, lookup)
+  lookup = lookup or Rail.scheduled_lookup()
   local incoming = side == "inputs"
   local direction = incoming and "import" or "export"
   local rows, by_key = {}, {}
@@ -168,7 +169,7 @@ function Intervals.rows(record, ports, side, net, from_tick, visits, truncated)
             or (station_materials.directional_unknown and station_materials.directional_unknown[key])) then
             row.directional_unknown, row.rate = true, nil
           end
-          trains = trains or (station and station.get_train_stop_trains()) or {}
+          trains = trains or (station and lookup(station)) or {}
           if #trains == 0 then row.unknown_load = true end
           local kind, name = key:match("^([^/]+)/(.+)$")
           row.stops = (row.stops or 0) + 1

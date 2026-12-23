@@ -4,6 +4,9 @@ local read_history = native_rail.read_history
 local rail = {
   reindex = native_rail.reindex,
   live_stop = function(stop) return stop.entity end,
+  scheduled_lookup = function()
+    return function(station) return station.get_train_stop_trains() end
+  end,
   name = function(stop) return stop.name end,
   stock = function(stop) return stop.stock or {} end,
   read_history = function(stops)
@@ -131,6 +134,24 @@ local removed_row = model.rows(removed_record, removed_ports, "inputs", {}, 0, r
 assert(removed_row.key == "item/removed-mod-item" and removed_row.moved == 42 and removed_row.payload == nil
   and removed_row.handoff.rate == nil and removed_row.handoff.seconds == nil,
   "Retained cargo stays readable with unknown payload and handling after its prototype is removed")
+
+do
+  local old_lookup = rail.scheduled_lookup
+  local old_candidates = stop_entity.get_train_stop_trains
+  rail.scheduled_lookup = native_rail.scheduled_lookup
+  surface.index = 1
+  freight.front_stock = {valid = true, surface = surface, force = force}
+  local remote_locomotive = {valid = true, carriages = {},
+    front_stock = {valid = true, surface = {index = 2}, force = force}}
+  stop_entity.get_train_stop_trains = function() return {freight, remote_locomotive} end
+  local key = "item/plate"
+  local ports = {inputs = {[key] = true}, by_stop = {[1] = {inputs = {[key] = true}, outputs = {}}}}
+  local rows = model.rows(removed_record, ports, "inputs", {[key] = -20}, 0, {}, false)
+  assert(rows[1].payload == 400 and model.required(rows[1].rate, rows[1].payload) == 1 / 3,
+    "A same-name locomotive on another surface must not invalidate a local freight interval")
+  freight.front_stock, surface.index = nil, nil
+  rail.scheduled_lookup, stop_entity.get_train_stop_trains = old_lookup, old_candidates
+end
 
 local function inspect(incoming)
   return Handoff.inspect(stop_entity, stop, "item", "plate", true, incoming, {freight})
@@ -451,6 +472,7 @@ do
       return child
     end
     e.clear = function() e.children = {} end
+    e.scroll_to_top = function() e.scrolled = true end
     e.focus = function() e.focused = true end
     e.select_all = function() e.selected_all = true end
     return e
@@ -467,6 +489,7 @@ do
   local _, busy = render_filter(1)
   assert(busy.comparison.observed.caption == "—", "The filtered stop's own truncation still suppresses cadence")
   local panel, filtered, view = render_filter(2)
+  local rate_scroll = panel.ssk_rail_rate_list
   local comparison, edit_field = filtered.comparison, filtered.metrics.other
   assert(comparison.observed.caption == "1" and edit_field.tags.partial,
     "An unrelated truncated stop must not hide cadence or shared material evidence")
@@ -542,8 +565,11 @@ do
   cards = panel.children[2].ssk_train_columns.children
   assert(#cards == 2 and cards[1].tags.ssk_interval_card == "item/ore" and cards[2] ~= filtered
     and panel.tags.cargo ~= previous_cargo, "Manual refresh rebuilds the cards even when an edit is open")
+  assert(panel.ssk_rail_rate_list == rate_scroll and not rate_scroll.scrolled,
+    "A manual Train History refresh must preserve the train-rate scroll pane")
   stops[2].stock = nil
   local saved_panel, adjusted, saved_view = render_filter(2, {[12] = {["outputs/item/plate"] = 30}})
+  local saved_scroll = saved_panel.ssk_rail_rate_list
   local saved_field = adjusted.metrics.other
   local saved_pencil = adjusted.heading.edit_other
   assert(not saved_pencil.toggled and saved_field.visible and not saved_field.focused
@@ -564,6 +590,8 @@ do
   assert(#saved_cards == 2 and saved_cards[1].tags.ssk_interval_card == "item/ore"
     and saved_cards[2] ~= adjusted and saved_panel.tags.cargo ~= saved_cargo,
     "Closing a positive adjustment must allow automatic card rebuilds when new cargo arrives")
+  assert(saved_panel.ssk_rail_rate_list == saved_scroll and not saved_scroll.scrolled,
+    "New cargo on an automatic refresh must preserve the train-rate scroll pane")
   assert(saved_cards[2].metrics.other.visible and saved_cards[2].metrics.other.text == "30",
     "The rebuilt card still displays the saved adjustment")
 

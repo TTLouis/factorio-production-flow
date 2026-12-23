@@ -69,13 +69,100 @@ Rail.on_state { train = train, tick = 10, old_state = 1 }
 Rail.on_tick(10)
 assert(Rail.read_history(draft.stops, 0)[1].pending, "Losing the stop and path leaves the visit pending")
 train.has_path, train.path_end_stop, train.state = true, b, 3
-local scheduled_elsewhere = { id = 7, valid = true }
+local scheduled_elsewhere = { id = 7, valid = true, front_stock = front }
 a.get_train_stop_trains = function() return {train, scheduled_elsewhere} end
 b.get_train_stop_trains = a.get_train_stop_trains
 local status = Rail.traffic(draft.stops, 1, force, 2)
 assert(status[1].scheduled == status[2].scheduled and #status[1].headed == 0 and status[2].headed[1] == train)
 assert(status[1].scheduled_trains == nil and #status[2].scheduled_trains == 2)
 assert(status[2].scheduled_trains[1] == scheduled_elsewhere and status[2].scheduled_trains[2] == train)
+do
+  local old_script, old_remote = script, remote
+  local old_candidates, old_find, old_get_trains = a.get_train_stop_trains, surface.find_entities_filtered, game.train_manager.get_trains
+  local orbit, unrelated, other_force = {index = 2}, {index = 3}, {name = "other"}
+  local function candidate(id, location, owner)
+    return {id = id, valid = true, front_stock = {valid = true, surface = location, force = owner}}
+  end
+  local orbital_train = candidate(4, orbit, force)
+  local candidates = {train, candidate(3, unrelated, force), orbital_train, candidate(2, surface, other_force),
+    candidate(5, orbit, other_force), scheduled_elsewhere, {id = 6, valid = true}, {id = 9, valid = false},
+    {id = 10, valid = true, front_stock = {valid = false}}}
+  a.get_train_stop_trains = function() return candidates end
+  b.get_train_stop_trains = a.get_train_stop_trains
+  game.train_manager.get_trains = function(filter)
+    assert(filter.force == force)
+    return filter.surface == surface.index and {train} or {orbital_train}
+  end
+  orbital_train.has_path, orbital_train.path_end_stop = true, b
+
+  local name = "se-space-elevator"
+  local old_entity_prototypes = prototypes.entity
+  local ground_elevator, orbit_elevator = entity(30, "simple-entity"), entity(31, "simple-entity")
+  ground_elevator.name, orbit_elevator.name, orbit_elevator.surface = name, name, orbit
+  local scans, calls = 0, 0
+  local function scan(filter, elevator)
+    assert(filter.name == name and filter.force == force)
+    scans = scans + 1
+    return elevator and {elevator} or {}
+  end
+  local ground_link, orbit_link = ground_elevator, orbit_elevator
+  surface.find_entities_filtered = function(filter) return scan(filter, ground_link) end
+  orbit.find_entities_filtered = function(filter) return scan(filter, orbit_link) end
+  local constructed, broken = true, false
+  remote = {
+    interfaces = {["space-exploration"] = {get_space_elevator_info = true}},
+    call = function(interface, method, args)
+      assert(interface == "space-exploration" and method == "get_space_elevator_info")
+      calls = calls + 1
+      if broken then error("unavailable space elevator") end
+      if args.unit_number == ground_elevator.unit_number then
+        return {main = ground_elevator, opposite = orbit_elevator, constructed = constructed, powered = false}
+      end
+      assert(args.unit_number == orbit_elevator.unit_number)
+      return {main = orbit_elevator, opposite = ground_elevator, constructed = constructed, powered = false}
+    end,
+  }
+  local function ground_traffic()
+    local rows = Rail.traffic(draft.stops, surface.index, force, b.unit_number)
+    assert(rows[1].scheduled == rows[2].scheduled and rows[1].scheduled_trains == nil)
+    assert(#rows[1].headed == 0 and #rows[2].headed == 1 and rows[2].headed[1] == train)
+    assert(rows[2].stopped == nil)
+    return rows[2]
+  end
+  script = {active_mods = {}}
+  assert(ground_traffic().scheduled == 2)
+  script.active_mods["space-age"] = "2.1"
+  assert(ground_traffic().scheduled == 2 and scans == 0 and calls == 0)
+  script.active_mods["space-exploration"] = "0.7.64"
+  assert(ground_traffic().scheduled == 2 and scans == 0 and calls == 0)
+  prototypes.entity = {[name] = {}}
+  local combined = ground_traffic()
+  assert(combined.scheduled == 3 and scans == 1 and calls == 1)
+  assert(combined.scheduled_trains[1] == orbital_train and combined.scheduled_trains[2] == scheduled_elsewhere
+    and combined.scheduled_trains[3] == train and candidates[1] == train)
+
+  local orbit_stop = entity(32, "train-stop")
+  orbit_stop.surface, orbit_stop.backer_name = orbit, b.backer_name
+  orbit_stop.get_train_stop_trains, orbit_stop.get_stopped_train = a.get_train_stop_trains, b.get_stopped_train
+  local reverse = Rail.traffic({[32] = {entity = orbit_stop}}, orbit.index, force, 32)[32]
+  assert(reverse.scheduled == 3 and reverse.scheduled_trains[1] == orbital_train and #reverse.headed == 0)
+  constructed = false
+  assert(ground_traffic().scheduled == 2)
+  constructed, broken = true, true
+  assert(ground_traffic().scheduled == 2)
+  broken, orbit_elevator.valid = false, false
+  assert(ground_traffic().scheduled == 2)
+  orbit_elevator.valid, orbit_elevator.force = true, other_force
+  assert(ground_traffic().scheduled == 2)
+  orbit_elevator.force, ground_link = force, nil
+  assert(ground_traffic().scheduled == 2)
+  ground_link, remote.interfaces = ground_elevator, {}
+  assert(ground_traffic().scheduled == 2)
+  script, remote = old_script, old_remote
+  prototypes.entity = old_entity_prototypes
+  a.get_train_stop_trains, b.get_train_stop_trains = old_candidates, old_candidates
+  surface.find_entities_filtered, game.train_manager.get_trains = old_find, old_get_trains
+end
 train.speed, train.front_stock, train.back_stock, back.position = 0.1, back, front, {x = 3, y = 7}
 back.bounding_box = {left_top = {x = 2, y = 4}, right_bottom = {x = 4, y = 10}}
 Rail.on_tick(20)
@@ -267,6 +354,124 @@ do
   expect(card.comparison.moved, "rail-moved-tip")
   expect(card.comparison.moved, "train-rate-moved-calc", "120", "1", "120")
   print("STATION RATE TOOLTIPS PASS: live parameters, shared stops, and unmeasured fallbacks")
+end
+
+do
+  local function element(spec)
+    local style, selected = {}, spec.selected_index or 0
+    local e = {children = {}, tags = {}}
+    for key, value in pairs(spec) do
+      if key ~= "style" and key ~= "selected_index" then e[key] = value end
+    end
+    setmetatable(e, {
+      __index = function(_, key)
+        if key == "style" then return style end
+        if key == "selected_index" then return selected end
+        for _, child in ipairs(e.children) do if child.name == key then return child end end
+      end,
+      __newindex = function(_, key, value)
+        if key == "style" then style = {}
+        elseif key == "selected_index" then
+          selected, e.selection_writes = value, (e.selection_writes or 0) + 1
+        else rawset(e, key, value) end
+      end,
+    })
+    e.add = function(child_spec)
+      local child = element(child_spec)
+      child.parent = e
+      table.insert(e.children, child_spec.index or #e.children + 1, child)
+      return child
+    end
+    e.clear = function() e.children = {} end
+    e.scroll_to_top = function() e.scrolled = true end
+    return e
+  end
+
+  local previous_rates, previous_traffic, previous_history = RailUI.station_rates, Rail.traffic, Rail.read_history
+  local record = {id = 12, name = "Intake cell", stops = Rail.copy(draft.stops)}
+  local gui = element {type = "flow"}
+  local view = {rail = {}, sidx = 1, period = 60}
+  local player = {force = force}
+  local first, second = {id = 7, carriages = {}}, {id = 18, carriages = {}}
+  local scheduled = {first}
+  local material = {key = "item/iron-plate", kind = "item", name = "iron-plate", count = 12, stacks = {}}
+  local choices = {material}
+  RailUI.station_rates = function() return choices, material end
+  Rail.traffic = function(stops)
+    local traffic = {}
+    for unit in pairs(stops) do
+      traffic[unit] = {headed = {}, scheduled = #scheduled, scheduled_trains = scheduled}
+    end
+    return traffic
+  end
+  local function refresh(automatic)
+    RailUI.render(player, gui, record.stops, {record}, view, 1200, 540, record, automatic)
+  end
+  local function find(root, name)
+    if root.name == name then return root end
+    for _, child in ipairs(root.children) do
+      local found = find(child, name)
+      if found then return found end
+    end
+  end
+  refresh(false)
+  local overview = gui.ssk_rail_all
+  local old_cards = overview.children[1]
+  scheduled = {first, second}
+  refresh(true)
+  assert(gui.ssk_rail_all == overview and overview.children[1] ~= old_cards,
+    "The All train-stop overview updates while keeping its scroll pane")
+  refresh(false)
+  assert(gui.ssk_rail_all == overview)
+
+  view.selected, view.rail.stop, view.rail.train = 12, 1, first.id
+  record.stops[1].role, record.stops[2].role = "import", "import"
+  for unit = 3, 4 do
+    local stop = entity(unit, "train-stop")
+    stop.backer_name = "Stop " .. unit
+    record.stops[unit] = {entity = stop, role = "import", buffers = {}}
+  end
+  refresh(false)
+  local imports = gui.ssk_rail_stop_view.ssk_rail_roles.ssk_rail_imports
+  local stop_rows = find(imports, "ssk_rail_stop_rows")
+  assert(stop_rows.vertical_scroll_policy == "auto")
+  local headings = find(imports, "ssk_rail_stop_headings").children[1].children
+  local overflow_width = headings[1].style.width + 3 * headings[2].style.width
+  local stock = find(gui, "ssk_rail_stock")
+  local trains = find(gui, "ssk_rail_scheduled_trains")
+  local local_trains = find(gui, "ssk_rail_local_trains")
+  local selection_writes = trains.selection_writes
+  scheduled = {first}
+  choices = {}
+  for unit = 2, 4 do record.stops[unit].role = "export" end
+  refresh(true)
+  assert(find(imports, "ssk_rail_stop_rows") == stop_rows and #stop_rows.ssk_rail_stop_entries.children == 1)
+  assert(stop_rows.vertical_scroll_policy == "dont-show-but-allow-scrolling"
+    and headings[1].style.width + 3 * headings[2].style.width > overflow_width,
+    "Dropping below the overflow threshold must reclaim the scrollbar width in place")
+  assert(find(gui, "ssk_rail_stock") == stock and #stock.ssk_stock_rows.children == 0)
+  assert(find(gui, "ssk_rail_scheduled_trains") == trains and #trains.items == 1
+    and trains.selection_writes == selection_writes and trains.selected_index == 1,
+    "A schedule change must keep an offscreen selected train without reselecting it")
+  assert(find(gui, "ssk_rail_local_trains") == local_trains)
+  refresh(false)
+  assert(find(gui, "ssk_rail_scheduled_trains") == trains and find(gui, "ssk_rail_stock") == stock)
+
+  local visits = {{id = 1, stop = 1, train = 7, tick = game.tick - 120, loaded = {}, unloaded = {}}}
+  Rail.read_history = function() return visits end
+  local history_gui = element {type = "flow"}
+  History.render(player, history_gui, record.stops, {1, 2}, view.rail, view.period, 680, 540)
+  local visit_scroll = history_gui.ssk_rail_visits
+  visits[2] = {id = 2, stop = 2, train = 18, tick = game.tick - 60, loaded = {}, unloaded = {}}
+  History.render(player, history_gui, record.stops, {1, 2}, view.rail, view.period, 680, 540)
+  assert(history_gui.ssk_rail_visits == visit_scroll and #visit_scroll.children == 2 and not visit_scroll.scrolled,
+    "New train visits must refresh the contents of the existing log without scrolling it")
+  view.rail.event = 2
+  History.render(player, history_gui, record.stops, {1, 2}, view.rail, view.period, 680, 540)
+  assert(history_gui.ssk_rail_visits == visit_scroll and #visit_scroll.children == 1 and visit_scroll.scrolled,
+    "Choosing a timeline event must show the new result")
+  RailUI.station_rates, Rail.traffic, Rail.read_history = previous_rates, previous_traffic, previous_history
+  print("CELL RAIL SCROLL PASS: refreshed overview, stop rows, buffers, train lists and visit log")
 end
 
 print("CELL RAIL PASS: scoped stops, exclusive buffers, quality and fluid net cargo, physical departure, and split/merge")

@@ -1,4 +1,12 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.22
+Date: 2026-12-23
+  Bugfixes:
+    - Scheduled trains in Cells are scoped to the station's surface. In Space Exploration, a built space elevator also includes trains from the directly linked surface.
+    - Full Sankey keeps your place in the selected node's details when it refreshes.
+    - Train Stops and Train History keep their scroll positions during refreshes.
+    - Refreshing Machine Status or the same Balance rows keeps your place in the list.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.21
 Date: 2026-12-17
   Bugfixes:

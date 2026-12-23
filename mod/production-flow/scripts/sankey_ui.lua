@@ -1770,13 +1770,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   return count, work.chain
 end
 
-local function render_overview(side, L, key, paths, chain, width, height, player, managed_scroll, overview_bands, returns, work)
+local function render_overview(side, L, key, paths, chain, width, height, player, managed_scroll, overview_bands, returns, work, staged)
   local sliced = work ~= nil
   work = work or {}
   local first = work.drawn == nil
-  local overview = side.ssk_overview
+  local name = staged and "ssk_next_overview" or "ssk_overview"
+  local overview = side[name]
   if not overview then
-    overview = side.add{type="frame", name="ssk_overview", style="inside_deep_frame", direction="vertical"}
+    overview = side.add{type="frame", name=name, index=1, style="inside_deep_frame", direction="vertical"}
     overview.style.padding = 8
     overview.add{type="label", style="caption_label", caption=Loc("sankey-chart-overview")}
     local map = overview.add{type="flow", name="ssk_overview_map", direction="vertical"}
@@ -1792,7 +1793,7 @@ local function render_overview(side, L, key, paths, chain, width, height, player
   if not selected or work.has_route == false then chain = nil end
   if first then
     overview.style.width = width
-    overview.visible = next(L.nodes) ~= nil
+    overview.visible = not staged and next(L.nodes) ~= nil
     map.style.width, map.style.height = map_w, map_h
     ribbons.style.width, ribbons.style.height, ribbons.style.bottom_margin = map_w, map_h, -map_h
     nodes.style.width, nodes.style.height = map_w, map_h
@@ -2043,6 +2044,31 @@ local function render_viewport(c, st)
   v.travel_y, v.thumb_y, v.thumb_h = update_track(chart.ssk_viewport_row.ssk_scroll_y, "y", v.h, y, v.max_y)
 end
 
+local function update_selection_menu(summary, selected, key, us, player, text_width)
+  local pane = summary.ssk_selected_scroll
+  local more = summary.ssk_selection_actions.ssk_selection_more
+  local menu_open = selected ~= nil and us.selection_actions == key
+  local newly_opened = more and menu_open and not more.toggled
+  if more then
+    more.enabled, more.toggled = selected ~= nil, menu_open
+    more.tooltip = Loc(selected and "sankey-selection-actions" or "sankey-selection-actions-unavailable")
+  end
+  local menu = pane.ssk_selection_menu
+  if menu and (not selected or menu.tags.group ~= selected.group or menu.tags.layout ~= us.layout) then
+    menu.destroy()
+    menu = nil
+  end
+  if menu_open and not menu then
+    menu = pane.add{type="frame", name="ssk_selection_menu", index=1, style="inside_shallow_frame", direction="vertical",
+      tags={group=selected.group, layout=us.layout}}
+    menu.style.padding, menu.style.width = 8, text_width
+    menu.style.bottom_margin = 4
+    selection_controls(menu, selected, us, player, text_width - 16)
+  end
+  if menu then menu.visible = menu_open end
+  if newly_opened then return menu end
+end
+
 local function render_selection(parent, L, us, width, height, player, options, drawer_x, inspector_h)
   local key, sidx = chart_selection(us), us.sidx or player.surface.index
   local focus = us.view == "focus"
@@ -2053,7 +2079,14 @@ local function render_selection(parent, L, us, width, height, player, options, d
     local kind, name = material:match("^(%a+)/(.+)$")
     if not prototypes[kind][name] then material = nil end
   end
-  local name = options.hidden_drawer and "ssk_next_material" or "ssk_selected_material"
+  local staged = options.selection_stage
+  local name = (options.hidden_drawer or staged == "build") and "ssk_next_material" or "ssk_selected_material"
+  local current = parent.ssk_selected_material
+  -- Keep the scroll pane and its current body available during a redraw.
+  -- Factorio owns the scroll offset and only exposes commands to change it.
+  local keep = staged == "build" and key and current and current.tags.key == key
+    and current.tags.width == width and current.tags.can_deselect == can_deselect
+  if keep then name = "ssk_selected_material" end
   local summary = parent[name]
   local has_bars = next(L.nodes) ~= nil
   if summary and (summary.tags.key ~= key or summary.tags.width ~= width or summary.tags.can_deselect ~= can_deselect
@@ -2061,7 +2094,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
     summary.destroy()
     summary = nil
   end
-  if not selected or us.selection_actions ~= key then us.selection_actions = nil end
+  if not keep and (not selected or us.selection_actions ~= key) then us.selection_actions = nil end
   if drawer_x and not key then return end
   local text_width = width - 36
   if not summary then
@@ -2069,6 +2102,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
       tags={key=key, width=width, has_bars=has_bars, can_deselect=can_deselect}}
     summary.style.width, summary.style.padding = width, 8
     summary.style.vertically_stretchable = key ~= nil and not drawer_x
+    if staged == "build" then summary.visible = false end
     if key then
       local node = selected or {key=key}
       local title = Loc.join(rt(sprite_for(node)), " ", display_name(node))
@@ -2106,37 +2140,29 @@ local function render_selection(parent, L, us, width, height, player, options, d
     pane.add{type="flow", name="ssk_rate_card_body", direction="vertical"}.style.vertical_spacing = 6
   end
   if not key then return end
-  if drawer_x then
+  if drawer_x and not keep then
     -- Cancel the drawer's height so opening a selection leaves the chart in place.
     local top, drawer_height = -height + 4, inspector_h - 8
     summary.style.height, summary.style.left_margin = drawer_height, drawer_x
     summary.style.top_margin, summary.style.bottom_margin = top, -(top + drawer_height)
-    summary.visible = not (options.hidden_drawer or us.settings_open)
+    summary.visible = not (options.hidden_drawer or staged == "build" or us.settings_open)
   end
 
   local pane = summary.ssk_selected_scroll
-  local more = summary.ssk_selection_actions.ssk_selection_more
-  local menu_open = selected ~= nil and us.selection_actions == key
-  local newly_opened = more and menu_open and not more.toggled
-  if more then
-    more.enabled, more.toggled = selected ~= nil, menu_open
-    more.tooltip = Loc(selected and "sankey-selection-actions" or "sankey-selection-actions-unavailable")
+  local reveal = not keep and update_selection_menu(summary, selected, key, us, player, text_width)
+  if staged == "publish" then
+    if reveal then pane.scroll_to_element(reveal, "in-view") end
+    return
   end
-  local menu = pane.ssk_selection_menu
-  if menu and (not selected or menu.tags.group ~= selected.group or menu.tags.layout ~= us.layout) then
-    menu.destroy()
-    menu = nil
-  end
-  if menu_open and not menu then
-    menu = pane.add{type="frame", name="ssk_selection_menu", index=1, style="inside_shallow_frame", direction="vertical",
-      tags={group=selected.group, layout=us.layout}}
-    menu.style.padding, menu.style.width = 8, text_width
-    menu.style.bottom_margin = 4
-    selection_controls(menu, selected, us, player, text_width - 16)
-  end
-  if menu then menu.visible = menu_open end
 
   local body = pane.ssk_rate_card_body
+  if keep then
+    body = pane.ssk_next_rate_card_body
+    if not body then
+      body = pane.add{type="flow", name="ssk_next_rate_card_body", direction="vertical"}
+      body.style.vertical_spacing, body.visible = 6, false
+    end
+  end
   body.tags = {tick=math.floor(game.tick / 300)}
   local function row(caption, style, index)
     local label = body.add{type="label", caption=caption, style=style, index=index}
@@ -2146,7 +2172,10 @@ local function render_selection(parent, L, us, width, height, player, options, d
   if material then
     local result = RateCard.render_body(body, sidx, material, us.period or Sampler.DEFAULT_PERIOD, text_width, options)
     if result == "pending" then return result end
-    if result == false then return end
+    if result == false then
+      if keep then body.destroy() end
+      return
+    end
     if selected then
       local masked = recipe_summary(selected, 3, options.recipe_icons, true)
       if #masked > 0 then
@@ -2171,7 +2200,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
       for _, line in ipairs(recipe_summary(selected, nil, options.recipe_icons)) do row(line) end
     end
   end
-  if newly_opened then pane.scroll_to_element(menu, "in-view") end
+  if reveal then pane.scroll_to_element(reveal, "in-view") end
 end
 
 -- st: runtime per-player render state (ribbon element refs for hover)
@@ -2336,11 +2365,35 @@ function SK.pan_to(player, c, us, x, y)
 end
 
 local function update_chart_inspector(inspector, layout, model, us, width, height, player,
-    read_balance, recipe_icons, fresh, drawer_x, inspector_h, work, hidden_drawer)
+    read_balance, recipe_icons, fresh, drawer_x, inspector_h, work, hidden_drawer, selection_stage)
   local options = {model=model, read_balance=read_balance, recipe_rates=layout.details and layout.details.rates,
     recipe_icons=recipe_icons, plot_height=100, recipe_tables=true, player=player, fresh=fresh}
   options.work, options.hidden_drawer = work, hidden_drawer
+  options.selection_stage = selection_stage
   return render_selection(inspector, layout, us, width, height, player, options, drawer_x, inspector_h)
+end
+
+local function staged_selection(inspector)
+  if not (inspector and inspector.valid) then return end
+  local summary = inspector.ssk_selected_material
+  local pane = summary and summary.ssk_selected_scroll
+  return inspector.ssk_next_material or (pane and pane.ssk_next_rate_card_body)
+end
+
+local function publish_selection(inspector, layout, us, width, height, player, drawer_x, inspector_h)
+  local replacement = staged_selection(inspector)
+  local previous
+  if replacement then
+    local is_summary = replacement.name == "ssk_next_material"
+    local name = is_summary and "ssk_selected_material" or "ssk_rate_card_body"
+    previous = replacement.parent[name]
+    if previous then previous.name = "ssk_previous_" .. name end
+    replacement.name = name
+    replacement.visible = not (is_summary and drawer_x and us.settings_open)
+    if previous then previous.visible = false end
+  end
+  render_selection(inspector, layout, us, width, height, player, {selection_stage="publish"}, drawer_x, inspector_h)
+  return previous
 end
 
 local DRAW_NODE_THRESHOLD, DRAW_LINK_THRESHOLD = 40, 60
@@ -2361,7 +2414,7 @@ end
 
 -- A replacement draws into hidden siblings. Keep the scroll pane itself so
 -- the native scroll offset and the player's current hit targets survive.
-local function retire_layers(index, canvas, side, drawer, camera)
+local function retire_layers(index, canvas, side, drawer, camera, card)
   if drawer and drawer.valid then drawer.destroy() end
   local queues = storage.sk_retired or {}
   local queue = queues[index] or {}
@@ -2374,12 +2427,13 @@ local function retire_layers(index, canvas, side, drawer, camera)
   end
   hide(canvas)
   hide(side)
-  local overview = side and side.valid and side.ssk_overview
+  local overview = side and side.valid and (side.ssk_overview or side)
   local map = overview and overview.ssk_overview_map
   if map then
     layers.containers[#layers.containers + 1] = map.ssk_overview_nodes
     layers.containers[#layers.containers + 1] = map.ssk_overview_paths
   end
+  hide(card)
   queue[#queue + 1] = layers
   queues[index], storage.sk_retired = queue, queues
 end
@@ -2439,7 +2493,12 @@ function SK.cancel_draw(index, replace)
   if not next(draws.jobs) then storage.sk_draws = nil end
   if job.progress.valid then job.progress.destroy() end
   if job.buffered then
-    retire_layers(index, job.canvas, job.side, job.c.valid and job.c.ssk_next_material, job.plot.camera)
+    if job.stage_details then
+      retire_layers(index, job.canvas, job.side and job.side.valid and job.side.ssk_next_overview, nil,
+        job.plot.camera, staged_selection(job.inspector))
+    else
+      retire_layers(index, job.canvas, job.side, job.c.valid and job.c.ssk_next_material, job.plot.camera)
+    end
     return
   end
   if job.body.valid then job.body.visible = true end
@@ -2627,7 +2686,8 @@ local function paint_chart(player, job)
     end
     if job.side then
       local scale, x, y = render_overview(job.side, L, chart_selection(us), st.paths or {}, job.chain,
-        job.sidebar_w, job.viewH, player, job.managed_scroll, job.overview_bands, job.overview_returns, job.map)
+        job.sidebar_w, job.viewH, player, job.managed_scroll, job.overview_bands, job.overview_returns, job.map,
+        job.buffered and job.stage_details)
       if job.progress and not scale then
         job.bar.value = 0.82 + 0.13 * (job.map.progress or 0)
         return false
@@ -2643,21 +2703,35 @@ local function paint_chart(player, job)
   end
   if job.inspector then
     local pending = update_chart_inspector(job.inspector, L, job.model, us, job.inspector_w, job.viewH, player,
-      read_balance, recipe_icons, not job.only_auto, job.drawer_x, job.inspector_h, job.card, job.progress and job.drawer)
+      read_balance, recipe_icons, not job.only_auto, job.drawer_x, job.inspector_h, job.card,
+      not job.stage_details and job.progress and job.drawer, job.stage_details and "build")
     if pending == "pending" then return false end
+  end
+  local previous_card
+  if job.stage_details and job.inspector then
+    previous_card = publish_selection(job.inspector, L, us, job.inspector_w, job.viewH, player, job.drawer_x, job.inspector_h)
   end
   if job.progress then
     if job.buffered then
       SK.clear_hover(player.index)
       local old = Canvas.exchange(player.index, job.plot.camera)
-      retire_layers(player.index, job.pane.ssk_canvas, job.body.ssk_sidebar, nil, old)
+      local side = job.body.ssk_sidebar
+      if job.stage_details then side = side and side.ssk_overview end
+      retire_layers(player.index, job.pane.ssk_canvas, side, nil, old, previous_card)
       job.canvas.name, job.canvas.visible = "ssk_canvas", true
-      if job.side then job.side.name, job.side.visible = "ssk_sidebar", true end
+      if job.side then
+        if job.stage_details then
+          local overview = job.side.ssk_next_overview
+          overview.name, overview.visible = "ssk_overview", job.nn > 0
+        else
+          job.side.name, job.side.visible = "ssk_sidebar", true
+        end
+      end
       storage.sk_render[player.index] = st
       job.publishing = true
       size_canvas(job, job.zoom)
     end
-    if job.drawer then
+    if job.drawer and not job.stage_details then
       local previous = job.c.ssk_selected_material
       if previous then previous.destroy() end
       local next_card = job.c.ssk_next_material
@@ -2666,6 +2740,7 @@ local function paint_chart(player, job)
     job.progress.destroy()
     job.body.visible = true
   end
+  if previous_card and not job.buffered then previous_card.destroy() end
   finish_chart(player, job, read_balance, recipe_icons)
   return true
 end
@@ -2716,7 +2791,7 @@ end
 
 local function retire_container(job, stage)
   if stage == 1 then return job.canvas end
-  local overview = job.side and job.side.ssk_overview
+  local overview = job.side and not (job.buffered and job.stage_details) and job.side.ssk_overview
   local map = overview and overview.ssk_overview_map
   if not map then return end
   if stage == 2 then return map.ssk_overview_paths end
@@ -3002,7 +3077,11 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
         inspector_h = v and v.h or pane.style.height - (pane.horizontal_scroll_policy == "always" and SCROLLBAR or 0)
       end
       update_chart_inspector(inspector, unchanged, model, us, inspector_w, viewH, player,
-        nil, observed_recipe_icons(player, us), false, drawer_x, inspector_h)
+        nil, observed_recipe_icons(player, us), false, drawer_x, inspector_h, nil, nil, full_chart and "build")
+      if full_chart then
+        local previous = publish_selection(inspector, unchanged, us, inspector_w, viewH, player, drawer_x, inspector_h)
+        if previous then previous.destroy() end
+      end
     end
     return
   end
@@ -3079,11 +3158,6 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     st = {ribbons={}}
     canvas = pane.add{type="flow", name="ssk_next_canvas", direction="vertical"}
     canvas.style.vertical_spacing, canvas.visible = 0, false
-    if side then
-      side = body.add{type="flow", name="ssk_next_sidebar", direction="vertical"}
-      side.visible = false
-      inspector = side
-    end
   else
     st.viewport, st.completed_canvas = nil, nil
     if sidebar_chart and not managed_scroll then us.chart_viewport = nil end
@@ -3094,6 +3168,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local job = {c=c, body=body, pane=pane, canvas=canvas, side=side, inspector=inspector, us=us, st=st,
     full_chart=full_chart, sidebar_chart=sidebar_chart, drawer=drawer, full=full, only_auto=only_auto,
     source=source, model=model, layout=L, nn=nn, layout_request=layout_request, buffered=buffered,
+    stage_details=full_chart and (buffered or not layout_request),
     chart_w=chart_w, viewH=viewH, inspector_w=inspector_w, sidebar_w=sidebar_w,
     detailed_ribbons=detailed_ribbons, managed_scroll=managed_scroll, reserve_horizontal=reserve_horizontal,
     overview_bands=overview_bands, overview_returns=overview_bands and {} or nil}

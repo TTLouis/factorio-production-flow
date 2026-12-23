@@ -1142,9 +1142,6 @@ function UI.on_click(e)
       end
     end
   elseif a == "bal_update" and us.tab_id == "balance" then
-    local left = balance_left(player)
-    local root = left and left.ssk_bal_root
-    if root then root.tags={} end
     UI.refresh(player)
   elseif a == "refresh" then
     if us.tab_id=="transfers" and us.se_logistics then us.se_logistics.rescan_endpoints=true end

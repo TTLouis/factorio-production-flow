@@ -358,15 +358,53 @@ function Rail.cargo_directions(unit)
   return directions
 end
 
+local function scheduled_surfaces(surface, force)
+  local allowed = {[surface.index] = true}
+  local se, name = "space-exploration", "se-space-elevator"
+  if not (script and script.active_mods and script.active_mods[se]
+    and prototypes.entity and prototypes.entity[name]) then return allowed end
+  local interfaces = remote and remote.interfaces
+  local api = interfaces and interfaces[se]
+  if not (api and api.get_space_elevator_info) then return allowed end
+  for _, elevator in ipairs(surface.find_entities_filtered { name = name, force = force }) do
+    local ok, info = pcall(remote.call, se, "get_space_elevator_info", { unit_number = elevator.unit_number })
+    if ok and type(info) == "table" and info.constructed and info.main == elevator then
+      local opposite = info.opposite
+      if opposite and opposite.valid and opposite.name == name and opposite.force == force then
+        allowed[opposite.surface.index] = true
+      end
+    end
+  end
+  return allowed
+end
+
+-- Each lookup is shared by the stops on one surface and force for this refresh.
+function Rail.scheduled_lookup()
+  local allowed
+  return function(station)
+    local force = station.force
+    allowed = allowed or scheduled_surfaces(station.surface, force)
+    local scheduled = {}
+    for _, train in ipairs(station.get_train_stop_trains()) do
+      local front = train.valid and train.front_stock
+      if front and front.valid and front.force == force and allowed[front.surface.index] then
+        scheduled[#scheduled + 1] = train
+      end
+    end
+    return scheduled
+  end
+end
+
 function Rail.traffic(stops, surface, force, selected_stop)
   local status, targets = {}, {}
+  local lookup = Rail.scheduled_lookup()
   for unit, stop in pairs(stops) do
     local entity = Rail.live_stop(stop, surface)
     local entry = { headed = {}, scheduled = 0 }
     status[unit] = entry
     if entity then
       targets[entity.unit_number] = entry
-      local scheduled = entity.get_train_stop_trains()
+      local scheduled = lookup(entity)
       entry.scheduled = #scheduled
       if unit == selected_stop then
         table.sort(scheduled, function(a, b) return a.id < b.id end)

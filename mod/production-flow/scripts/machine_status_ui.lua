@@ -135,11 +135,22 @@ function M.close(player)
   M.on_player_removed(player.index)
 end
 
+local function refresh_rows(panel, node, surface, force, widths)
+  local rows, warming = Sampler.machine_status(surface, force)
+  panel.ssk_machine_hint.caption = warming and Loc("machine-status-first-pass-in-progress-refresh-as-more")
+    or Loc("machine-status-latest-observations-across-machines-refresh-to-update")
+  panel.ssk_machine_notice.visible = false
+  local list = panel.ssk_machine_scroll.ssk_machine_rows
+  list.clear()
+  add_recipes(list, Loc("balance-producers"), node.producers, rows or {}, widths)
+  add_recipes(list, Loc("balance-consumers"), node.consumers, rows or {}, widths)
+end
+
 function M.open(player, surface, material)
   M.close(player)
   local width, height = dimensions(player, 610, 530)
   local f, header = frame(player, STATUS, width, Loc("help-machine-status"))
-  f.tags = { surface = surface, material = material or "", force = ForceScope.view_index(player) }
+  f.tags = { surface = surface, material = material or "", force = ForceScope.view_index(player), width = width, height = height }
   header_button(header, "refresh", Loc("machine-status-refresh-machine-status-counts"), "refresh")
   header_button(header, "close", Loc("machine-status-close-machine-status"), "close")
   local panel = f.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical",
@@ -156,24 +167,20 @@ function M.open(player, surface, material)
   local scope = panel.add { type = "label", style = "caption_label",
     caption = Loc("material-on-surface", caption(node.type, node.name), Surfaces.rich(game.surfaces[surface])) }
   scope.style.single_line, scope.style.maximal_width = false, width - 40
-  local rows, warming = Sampler.machine_status(surface, ForceScope.view_index(player))
-  local hint = panel.add { type = "label", style = "grey_label", caption = warming
-    and Loc("machine-status-first-pass-in-progress-refresh-as-more")
-    or Loc("machine-status-latest-observations-across-machines-refresh-to-update") }
+  local hint = panel.add { type = "label", name = "ssk_machine_hint", style = "grey_label" }
   hint.style.single_line, hint.style.maximal_width = false, width - 40
   local widths = columns(width)
   local strip = panel.add { type = "frame", style = "subheader_frame", direction = "horizontal" }
   strip.style.horizontally_stretchable = true
   strip.style.left_padding = 0
   add_headings(strip, widths, width < 500)
-  local scroller = panel.add { type = "scroll-pane", style = "naked_scroll_pane",
+  local scroller = panel.add { type = "scroll-pane", name = "ssk_machine_scroll", style = "naked_scroll_pane",
     horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
   scroller.style.horizontally_stretchable = true
   scroller.style.maximal_height = math.max(56, height - 180)
-  local list = scroller.add { type = "flow", direction = "vertical" }
+  local list = scroller.add { type = "flow", name = "ssk_machine_rows", direction = "vertical" }
   list.style.vertical_spacing = 8
-  add_recipes(list, Loc("balance-producers"), node.producers, rows or {}, widths)
-  add_recipes(list, Loc("balance-consumers"), node.consumers, rows or {}, widths)
+  refresh_rows(panel, node, surface, f.tags.force, widths)
   return f
 end
 
@@ -297,7 +304,17 @@ function M.on_click(player, element, close_all)
     M.close(player)
   elseif action == "refresh" and status then
     local scope = status.tags
-    M.open(player, scope.surface, scope.material)
+    local panel = status.ssk_machine_panel
+    local node = Graph.get().nodes[scope.material]
+    local width, height = dimensions(player, 610, 530)
+    local scroll = panel and panel.ssk_machine_scroll
+    if scroll and node and game.surfaces[scope.surface] and scope.force == ForceScope.view_index(player)
+      and width == scope.width and height == scope.height then
+      close_preview(player)
+      refresh_rows(panel, node, scope.surface, scope.force, columns(width))
+    else
+      M.open(player, scope.surface, scope.material)
+    end
   elseif action == "preview" and status then
     if not player.gui.screen[PREVIEW] then open_preview(player, status, tags) end
   elseif action == "back" then

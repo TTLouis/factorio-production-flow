@@ -80,8 +80,8 @@ local function wrapped_label(parent, caption, width, style)
   return label
 end
 
-local function scroll(parent, height)
-  local pane = parent.add { type = "scroll-pane", style = "naked_scroll_pane", direction = "vertical",
+local function scroll(parent, name, height)
+  local pane = parent.add { type = "scroll-pane", name = name, style = "naked_scroll_pane", direction = "vertical",
     horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
   pane.style.horizontally_stretchable, pane.style.height = true, height
   return pane
@@ -219,12 +219,10 @@ local function cell_stop_list(parent, role, stops, units, live, stocks, state, w
   local signature = table.concat(listed, ",")
   local body = parent.ssk_rail_section_body
   local list = body and body.ssk_rail_stop_rows
-  local rows = list and list.ssk_rail_stop_entries
   local tags = parent.tags
-  if not body or tags.units ~= signature or tags.row_height ~= STOP_ROW_HEIGHT or tags.height ~= height
-    or (#listed > 0 and not rows) then
+  if not list or tags.row_height ~= STOP_ROW_HEIGHT or tags.height ~= height then
     parent.clear()
-    parent.tags = { units = signature, row_height = STOP_ROW_HEIGHT, height = height }
+    tags = {}
     body = section_body(parent, width, role_names[role])
     body.style.height = height
     local headings = Layout.columns(body, "ssk_rail_stop_headings", width - 4)
@@ -239,6 +237,10 @@ local function cell_stop_list(parent, role, stops, units, live, stocks, state, w
     list.style.horizontally_stretchable = true
     list.style.vertically_stretchable, list.style.vertically_squashable = true, true
     list.style.minimal_height = 0
+  end
+  local rows = list.ssk_rail_stop_entries
+  if tags.units ~= signature or (#listed > 0 and not rows) then
+    list.clear()
     if #listed == 0 then
       local empty = wrapped_label(list, Loc("rail-no-stops"), width - 24, "grey_label")
       empty.style.padding = { 4, 8 }
@@ -247,6 +249,13 @@ local function cell_stop_list(parent, role, stops, units, live, stocks, state, w
       rows.style.vertical_spacing = 0
       for _, unit in ipairs(listed) do add_stop_entry(rows, unit, table_width, station_width, count_width) end
     end
+    list.vertical_scroll_policy = overflow and "auto" or "dont-show-but-allow-scrolling"
+    local headings = body.ssk_rail_stop_headings.children[1].children
+    for i, heading in ipairs(headings) do
+      heading.style.width = i == 1 and station_width or count_width
+    end
+    tags.units, tags.row_height, tags.height = signature, STOP_ROW_HEIGHT, height
+    parent.tags = tags
   end
   if #listed == 0 then return end
   local children = rows.children
@@ -282,7 +291,14 @@ local function overview_column(parent, role, record, units, live, stocks, state,
 end
 
 local function all_view(parent, groups, live, stocks, state, width, height)
-  local pane = scroll(parent, height)
+  local pane = parent.ssk_rail_all
+  if not pane or pane.tags.scope ~= state.scope then
+    parent.clear()
+    pane = scroll(parent, "ssk_rail_all", height)
+    pane.tags = {scope = state.scope}
+  end
+  pane.style.height = height
+  pane.clear()
   local cards = pane.add { type = "flow", direction = "vertical" }
   cards.style.vertical_spacing = 12
   local group_width = width - Layout.SCROLL_GUTTER
@@ -384,7 +400,7 @@ local function update_train_list(list, trains, stopped, selected, empty)
   if list.selected_index ~= index then list.selected_index = index end
 end
 
-function UI.station_rates(record, stops, stocks, unit, state)
+function UI.station_rates(record, stops, stocks, unit, state, scheduled)
   local period = state.period or Sampler.DEFAULT_PERIOD
   local from = math.max(record.since or 0, game.tick - 60 * period, 0)
   local visits = Rail.read_history(stops, from)
@@ -443,7 +459,8 @@ function UI.station_rates(record, stops, stocks, unit, state)
   -- payload and handoff only for the material being displayed.
   local selected_ports = {by_stop = ports.by_stop, boundary = boundary, bidirectional = ports.bidirectional,
     [side] = {[choice.key] = true}}
-  local row = Intervals.rows(scoped, selected_ports, side, capacity, from, visits, truncated)[1]
+  local lookup = scheduled and function() return scheduled end
+  local row = Intervals.rows(scoped, selected_ports, side, capacity, from, visits, truncated, lookup)[1]
   row.side, row.shared = side, ports.partial[side][row.key]
   row.unavailable_tip = IntervalsUI.unavailable_tip(row, meta)
   row.other = adjustments[side .. "/" .. row.key]
@@ -578,7 +595,6 @@ local function render_history(player, parent, stops, state, width, height, recor
   local period = state.period or Sampler.DEFAULT_PERIOD
   local units = UI.ordered(stops)
   if not record or not next(stops) then
-    parent.clear()
     History.render(player, parent, stops, units, state.rail, period, width, height)
     return
   end
@@ -615,7 +631,6 @@ local function render_history(player, parent, stops, state, width, height, recor
     only_auto = false
   end
   local visits, rates = panels.ssk_visit_history, panels.ssk_cell_rail_rates
-  visits.clear()
   History.render(player, visits, stops, units, state.rail, period, history_width, row_height)
   -- The Train stops tab includes the selected cell's linked descendant stops.
   local scoped = setmetatable({stops = stops}, {__index = record})
@@ -637,7 +652,6 @@ function UI.render(player, parent, stops, groups, state, width, height, record, 
     stocks[unit] = { items = items, count = count, missing = missing, caption = Rail.name(stop), tooltip = names[unit] }
   end
   if not units then
-    parent.clear()
     all_view(parent, groups, live, stocks, state, width, height)
     return
   end
@@ -679,7 +693,7 @@ function UI.render(player, parent, stops, groups, state, width, height, record, 
     if not selected then rail.train = nil end
   end
   selected = selected or nearby[1]
-  local choices, choice, rate = UI.station_rates(record, stops, stocks, unit, state)
+  local choices, choice, rate = UI.station_rates(record, stops, stocks, unit, state, scheduled)
   details(row.ssk_rail_details, unit, nearby, entry.stopped, scheduled, selected, stock, choices, choice, rate, quarter, height)
   preview(row.ssk_rail_preview, selected, #scheduled > 0, rail, rest)
 end

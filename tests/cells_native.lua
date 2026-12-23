@@ -546,6 +546,29 @@ local function interval_fixture(player)
   return record, surface
 end
 
+local function other_surface_train(player, station)
+  local surface = game.create_surface("cell-scheduled-train-witness")
+  surface.request_to_generate_chunks({0, 0}, 1)
+  surface.force_generate_chunk_requests()
+  local tiles = {}
+  for x = -4, 4 do
+    for y = -12, 12 do tiles[#tiles + 1] = {name = "lab-dark-1", position = {x, y}} end
+  end
+  surface.set_tiles(tiles)
+  local function spawn(name, x, y)
+    return assert(surface.create_entity {
+      name = name, position = {x, y}, direction = defines.direction.north, force = player.force,
+    })
+  end
+  for y = -8, 8, 2 do spawn("straight-rail", 0, y) end
+  local stop = spawn("train-stop", 2, 0)
+  stop.backer_name = station
+  local train = spawn("locomotive", 0, 4).train
+  train.schedule = {current = 1, records = {{station = station,
+    wait_conditions = {{type = "time", ticks = 600, compare_type = "and"}}}}}
+  return train.id
+end
+
 local function dock_buffers(player, witness, exporting)
   local stop = exporting and witness.output or witness.stop
   local wagon, fluid = witness.wagon, witness.fluid
@@ -1732,9 +1755,12 @@ local function tick_train_rates(player, UI)
       return
     end
     local us = storage.ui[player.index]
-    local expected_moved, expected_observed
+    local expected_moved, expected_observed, same_surface_train_id, other_surface_train_id
     if view == "train_stops" then
-      local unit = storage.train_rate_witness.output.unit_number
+      local witness = storage.train_rate_witness
+      local unit = witness.output.unit_number
+      same_surface_train_id = witness.wagon.train.id
+      other_surface_train_id = other_surface_train(player, witness.output.backer_name)
       local owner = storage.cell_rail.stops[unit]
       local since = math.max(assert(owner.since), storage.production_cells.records[us.cells.selected].since or 0,
         game.tick - us.period * 60)
@@ -1759,6 +1785,18 @@ local function tick_train_rates(player, UI)
       local detail = cells_tab(player).ssk_cell_views.ssk_cell_train_stops.ssk_rail_stop_view.ssk_rail_details
       local sections = detail.ssk_rail_detail_sections.children
       assert(#sections == 4 and sections[1].name == "ssk_rail_rate_section" and sections[2].name == "ssk_rail_buffer_section")
+      local output = storage.train_rate_witness.output
+      local raw = output.get_train_stop_trains()
+      local raw_ids = {}
+      for _, train in ipairs(raw) do raw_ids[train.id] = true end
+      assert(raw_ids[same_surface_train_id] and raw_ids[other_surface_train_id],
+        "The engine station-name query must include both fixture trains")
+      local list = detail.ssk_rail_detail_sections.ssk_rail_scheduled_section.ssk_rail_section_body.ssk_rail_scheduled_trains
+      local ids = list.tags.ids
+      log(("SCHEDULED TRAINS NATIVE raw=%d displayed=%d"):format(#raw, #ids))
+      assert(#ids == 1 and ids[1] == same_surface_train_id and #list.items == 1,
+        "Only the same-surface train should be listed for this station")
+      log("SCHEDULED TRAIN SURFACE NATIVE PASS")
       local pane = sections[1].ssk_rail_section_body.ssk_rail_rates
       assert(#detail.children == 1 and detail.children[1] == detail.ssk_rail_detail_sections)
       assert(pane.style.horizontally_stretchable and pane.material.parent == pane)
@@ -1834,6 +1872,7 @@ local function tick_train_rates(player, UI)
     storage.cell_interval_phase = "review-tooltip-close"
   elseif storage.cell_interval_phase == "review-tooltip-close" then
     player.gui.screen.ssk_native_tooltip_preview.destroy()
+    game.delete_surface("cell-scheduled-train-witness")
     storage.review_index, storage.cell_interval_phase = storage.review_index + 1, "review-open"
   end
 end

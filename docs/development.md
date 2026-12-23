@@ -296,7 +296,11 @@ Inside a cell, the Import and Export tables show current buffer quantities
 with inline item or fluid icons and aligned columns for scheduled, approaching,
 and stopped train counts. The details column gives equal height to buffer
 contents, trains stopped at or headed to the physical stop, and **Train with
-this station**, the engine's station-name matches. Each section scrolls separately.
+this station**. The scheduled count and list include station-name matches from
+the selected force on the selected surface. With Space Exploration, they also
+include matches on the surface directly linked by a constructed space elevator
+belonging to that force, even when the elevator is unpowered. Scheduled-train
+payload and interval estimates use the same scope. Each section scrolls separately.
 Selecting a train in either list moves the preview camera to that train's middle
 carriage. Net cargo measurements appear in Train History.
 
@@ -469,7 +473,10 @@ For a running game, Full Sankey schedules work when a chart has at least
 bar. When refreshing a completed chart in the same window, force, surface
 and period, the existing plot and sidebar remain readable and interactive
 until the replacement is ready. Both swap together inside the same scroll
-pane. Polygon cameras alternate between separate regions of the hidden canvas.
+pane. The selected node's details retain their own scroll pane in both the
+sidebar and the narrow drawer. The visible details stay scrollable during the
+redraw, and selecting a different node starts at the top. Polygon cameras
+alternate between separate regions of the hidden canvas.
 Canceled refreshes discard only the unfinished layers. Small charts and
 requests made while paused draw immediately.
 

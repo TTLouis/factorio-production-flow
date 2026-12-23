@@ -93,6 +93,10 @@ local function element(spec, parent)
     return added
   end
   e.destroy = function() e.valid = false end
+  e.clear = function()
+    for _, child in ipairs(e.children) do child.destroy() end
+    e.children = {}
+  end
   return e
 end
 
@@ -115,6 +119,17 @@ local status_window = StatusUI.open(player, 1, "item/iron-plate")
 local sample = find(status_window, "ssk_machine_age", "iron-plate")
 assert(sample and LOC(sample.caption) == "1 s" and sample.tags.sample_tick < game.tick)
 assert(find(status_window, "ssk_machine_age", "gear"), "show observed consumer recipes")
+local scroll = status_window.ssk_machine_panel.ssk_machine_scroll
+local refresh = find(status_window, "ssk_machine_status", "refresh")
+local issue = rows["iron-plate"].issues.input
+issue.count = 2
+assert(StatusUI.on_click(player, refresh))
+assert(scroll.valid and screen.ssk_machine_status == status_window
+  and status_window.ssk_machine_panel.ssk_machine_scroll == scroll, "same-scope refresh replaced scroller")
+assert(LOC(find(status_window, "ssk_machine_status", "preview").parent.ssk_machine_count.caption) == "2",
+  "same-scope refresh left the old sample count")
+issue.count = 1
+assert(StatusUI.on_click(player, refresh))
 local inspect = find(status_window, "ssk_machine_status", "preview")
 assert(inspect and inspect.tags.issue == "input" and not inspect.caption)
 assert(LOC(inspect.parent.ssk_machine_count.caption) == "1", "the count is readable beside its preview action")

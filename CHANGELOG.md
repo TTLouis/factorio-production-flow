@@ -6,6 +6,15 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.4.22 — 2026-12-23
+
+### Bugfixes
+
+- Scheduled trains in Cells are scoped to the station's surface. In Space Exploration, a built space elevator also includes trains from the directly linked surface.
+- Full Sankey keeps your place in the selected node's details when it refreshes.
+- Train Stops and Train History keep their scroll positions during refreshes.
+- Refreshing Machine Status or the same Balance rows keeps your place in the list.
+
 ## 0.4.21 — 2026-12-17
 
 ### Bugfixes

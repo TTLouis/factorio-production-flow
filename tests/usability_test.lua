@@ -62,6 +62,7 @@ local fx=SK.balance_state(us);local focus=fx.focus
 local list=root.ssk_inner.ssk_tabs.content_balance.ssk_balance_split.ssk_balance_table.ssk_bal_root
 local update=find(root,function(e)return e.tags.ssk_ui=="bal_update" end)
 UI.on_click({element=update,player_index=1})
-assert(root.ssk_inner.ssk_tabs.content_balance.ssk_balance_split.ssk_balance_table.ssk_bal_root~=list and fx.focus==focus,"Update list must reapply membership without changing inspected material")
+assert(root.ssk_inner.ssk_tabs.content_balance.ssk_balance_split.ssk_balance_table.ssk_bal_root==list and fx.focus==focus,
+  "Refresh table must preserve the scroll pane and inspected material when rows are unchanged")
 assert(LOC(B.STATUS.starved.label)=="Low activity" and LOC(B.STATUS.limited.label)=="Possible supply limit","activity alerts must avoid claiming a confirmed cause")
 print("USABILITY OK: physical stock, controls, help and explicit list refresh")

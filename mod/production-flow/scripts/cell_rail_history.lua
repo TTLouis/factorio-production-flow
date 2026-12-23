@@ -215,22 +215,30 @@ local function table_label(row, caption, width, style)
 end
 
 local function visit_log(parent, rows, names, state, width, height, now)
-  local title = Layout.strip(parent)
-  label(title, Loc("rail-visits"), "subheader_caption_label")
-  title.add { type = "empty-widget" }.style.horizontally_stretchable = true
-  if state.event or state.from then
-    toolbar_button(title, "utility/reset", Loc("rail-clear-range"), { ssk_rail = "clear_range" })
-  end
   local usable = width - Layout.SCROLL_GUTTER - 24
   local narrow = math.floor(usable / 7)
   local widths = { narrow, narrow, narrow * 2, usable - 5 * narrow - 56, narrow }
-  local headers = Layout.columns(parent, "ssk_rail_headings", width - Layout.SCROLL_GUTTER)
-  headers.add { type = "empty-widget" }.style.width = 30
-  for i, caption in ipairs({ Loc("transfer-axis-time"), Loc("transfers-direction"), Loc("rail-stop-train"),
-    Loc("transfers-cargo"), Loc("rail-status") }) do table_label(headers, caption, widths[i], "caption_label") end
-  local pane = parent.add { type = "scroll-pane", name = "ssk_rail_visits", style = "naked_scroll_pane",
-    horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
+  local pane = parent.ssk_rail_visits
+  local header = parent.ssk_rail_visits_header
+  if not pane then
+    header = Layout.strip(parent, "ssk_rail_visits_header")
+    label(header, Loc("rail-visits"), "subheader_caption_label")
+    header.add { type = "empty-widget" }.style.horizontally_stretchable = true
+    toolbar_button(header, "utility/reset", Loc("rail-clear-range"), { ssk_rail = "clear_range" }).name = "ssk_rail_clear_range"
+    local headers = Layout.columns(parent, "ssk_rail_headings", width - Layout.SCROLL_GUTTER)
+    headers.add { type = "empty-widget" }.style.width = 30
+    for i, caption in ipairs({ Loc("transfer-axis-time"), Loc("transfers-direction"), Loc("rail-stop-train"),
+      Loc("transfers-cargo"), Loc("rail-status") }) do table_label(headers, caption, widths[i], "caption_label") end
+    pane = parent.add { type = "scroll-pane", name = "ssk_rail_visits", style = "naked_scroll_pane",
+      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto" }
+  end
+  header.ssk_rail_clear_range.visible = state.event ~= nil or state.from ~= nil
+  local headings = parent.ssk_rail_headings
+  headings.style.width = width - Layout.SCROLL_GUTTER
+  local columns = headings.children
+  for i, column_width in ipairs(widths) do columns[i + 1].style.width = column_width end
   pane.style.width, pane.style.height = width, height
+  pane.clear()
   local count = 0
   for _, visit in ipairs(rows) do
     local within = (not state.event or visit.id == state.event)
@@ -270,10 +278,21 @@ local function visit_log(parent, rows, names, state, width, height, now)
   end
   if count == 0 then label(pane, Loc("rail-no-visits"), "grey_label") end
   if count == 100 then label(pane, Loc("rail-showing-newest"), "grey_label") end
+  local tags = pane.tags
+  local filter = state.filter or 0
+  if tags.filter ~= nil and (tags.filter ~= filter or tags.event ~= state.event
+    or tags.from ~= state.from or tags.to ~= state.to) then pane.scroll_to_top() end
+  pane.tags = {filter = filter, from = state.from, to = state.to, event = state.event}
 end
 
 function History.render(_, parent, stops, units, state, period, width, height)
-  local picker = Layout.strip(parent)
+  local picker = parent.ssk_rail_stop_picker
+  if not picker then
+    parent.clear()
+    picker = Layout.strip(parent, "ssk_rail_stop_picker")
+    parent.add {type = "flow", name = "ssk_rail_timeline_panel", direction = "vertical"}
+  end
+  picker.clear()
   label(picker, Loc("rail-stop"), "subheader_caption_label")
   local ids, captions, selected = {0}, {Loc("rail-all-stops")}, 1
   local names = History.stop_captions(stops)
@@ -290,7 +309,9 @@ function History.render(_, parent, stops, units, state, period, width, height)
   local rows, truncated = Rail.read_history(filtered, from)
   if truncated then label(picker, Loc("rail-history-truncated"), "grey_label") end
   local chart_height = Layout.plot_height(height)
-  timeline(parent, rows, state, from, to, width, chart_height)
+  local plot = parent.ssk_rail_timeline_panel
+  plot.clear()
+  timeline(plot, rows, state, from, to, width, chart_height)
   visit_log(parent, rows, names, state, width, Layout.log_height(height, chart_height, Layout.STRIP_HEIGHT), now)
 end
 

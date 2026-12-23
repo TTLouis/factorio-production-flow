@@ -36,7 +36,7 @@ us.tab_id="balance"; us.bal_filter="all"; us.bal_sort="priority"
 UI.open(player)
 local root=player.gui.screen.ssk_main
 local list=find(root,function(e) return e.name=="ssk_bal_root" end)
-local items=list.ssk_bal_items
+local items=list.ssk_bal_list.ssk_bal_items
 local keys=list.tags.visible_keys
 local target=find(list,function(e) return e.tags.ssk_ui=="focus_item" and e.tags.key==keys[#keys] end)
 local original_rows=Balance.rows
@@ -54,7 +54,7 @@ local old_canvas=find(root,function(e) return e.name=="ssk_canvas" end).children
 assert(UI.on_click{element=target,player_index=player.index})
 assert(find(root,function(e) return e.name=="ssk_bal_root" end)==list,
   "inspecting a row rebuilt the scrolled Balance list")
-assert(list.ssk_bal_items==items and target.valid,"selection replaced scrolled click targets")
+assert(list.ssk_bal_list.ssk_bal_items==items and target.valid,"selection replaced scrolled click targets")
 assert(SK.balance_state(us).focus==target.tags.key,"row selection did not update inspector")
 assert(find(root,function(e) return e.name=="ssk_canvas" end).children[1]~=old_canvas,
   "paused inspector must redraw after explicit row selection")
@@ -62,7 +62,7 @@ UI.on_click{element=find(root,function(e) return e.tags.ssk_sk=="chart_settings"
 UI.on_click{element=find(root,function(e) return e.tags.ssk_sk=="inputs_more" end),player_index=player.index}
 assert(find(root,function(e) return e.name=="ssk_bal_root" end)==list,
   "inspector control rebuilt the scrolled Balance list")
-Balance.rows=original_rows
 UI.on_click{element=find(root,function(e) return e.tags.ssk_ui=="bal_update" end),player_index=player.index}
-assert(find(root,function(e) return e.name=="ssk_bal_root" end)~=list,"Update list must still rebuild rows")
+Balance.rows=original_rows
+assert(find(root,function(e) return e.name=="ssk_bal_root" end)~=list,"Refresh table must reapply changed membership")
 print("SELECTION REFRESH OK: stable controls, scrolled row selection and hovered nodes")

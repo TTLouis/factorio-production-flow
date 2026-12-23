@@ -144,6 +144,11 @@ return function(handlers, new_root)
     local map = side and side.ssk_overview
     return map and map.ssk_overview_map
   end
+  local function details(p)
+    local chart = panel(p)
+    local side = chart.ssk_body.ssk_sidebar or chart
+    return assert(side.ssk_selected_material).ssk_selected_scroll
+  end
   local function objects(p)
     return storage.canvas[p.index] and storage.canvas[p.index].objs or {}
   end
@@ -217,12 +222,16 @@ return function(handlers, new_root)
     local previous_plot, previous_map, previous_objects = plot(p), overview(p), {}
     local previous_child = assert(previous_plot.children[1])
     local pane = SK.scroll_pane(panel(p))
+    local details_pane = details(p)
+    local previous_card = details_pane.ssk_rate_card_body
     for i, object in ipairs(objects(p)) do previous_objects[i] = object end
     assert((renderer == "camera") == (#previous_objects > 0))
     local function check_retained()
-      assert(plot(p) == previous_plot and is_visible(previous_child) and
-        overview(p) == previous_map and is_visible(previous_map),
+      assert(plot(p) == previous_plot and is_visible(previous_child) and overview(p) == previous_map
+        and (not previous_map or is_visible(previous_map)),
         "An unfinished refresh changed the visible chart or its overview")
+      assert(details(p) == details_pane and details_pane.ssk_rate_card_body == previous_card and is_visible(previous_card),
+        "An unfinished refresh must keep the published details visible and scrollable")
       assert(not is_visible(panel(p).ssk_chart_drawing), "A background chart must not show drawing progress")
       for _, object in ipairs(previous_objects) do
         assert(object.valid and object.visible ~= false, "A background chart hid the displayed camera object")
@@ -239,18 +248,22 @@ return function(handlers, new_root)
     assert(UI.on_hover({element=target, player_index=p.index}, false))
     assert(SK.pan_to(p, panel(p), storage.ui[p.index], 8, 8), "A background draw must not block panning")
     local prior_routes = routes
+    local next_card
     for _ = 1, 300 do
       tick()
       check_retained()
-      if routes > prior_routes then break end
+      next_card = details_pane.ssk_next_rate_card_body
+      if next_card then break end
     end
-    assert(SK.draw_pending(p.index) and routes > prior_routes, "Cancellation fixture must interrupt real painting")
+    assert(SK.draw_pending(p.index) and routes > prior_routes and next_card and not is_visible(next_card),
+      "Cancellation fixture must interrupt real painting inside the retained details pane")
     local reads = model_reads
     UI.refresh(p, true)
     assert(model_reads == reads, "Automatic refresh restarted layout while a chart was painting")
     SK.cancel_draw(p.index)
     assert(not SK.draw_pending(p.index))
     check_retained()
+    assert(not details_pane.ssk_next_rate_card_body and not is_visible(next_card))
     tick()
     check_retained()
 
@@ -262,11 +275,15 @@ return function(handlers, new_root)
     assert(replacement_ticks > 1 and SK.scroll_pane(panel(p)) == pane, "Refreshing should keep the pane and stream new paint")
     assert(plot(p) ~= previous_plot and is_visible(plot(p)) and not is_visible(previous_plot) and not is_visible(previous_map),
       "Publishing must exchange the old and new chart together")
+    assert(details(p) == details_pane and is_visible(details_pane.ssk_rate_card_body)
+      and details_pane.ssk_rate_card_body ~= previous_card and not is_visible(previous_card),
+      "Publishing must replace the details content inside the same pane")
+    assert(not details_pane.last_scroll_target, "Refreshing details must not issue a scroll command")
     assert(find(plot(p), function(e) return e.tags.key == "item/draw-replacement-output-1" end))
     assert(not find(plot(p), function(e) return e.tags.key == "item/draw-changed-output-1" end),
       "The canceled chart attached a stale node")
     local function retired()
-      if previous_plot.valid then return false end
+      if previous_plot.valid or previous_card.valid or next_card.valid then return false end
       for _, object in ipairs(previous_objects) do if object.valid then return false end end
       return true
     end
@@ -275,6 +292,16 @@ return function(handlers, new_root)
       tick()
     end
     assert(retired(), "Retirement must eventually release the old plot and camera objects")
+    game.tick = game.tick + 300
+    local current_card = details_pane.ssk_rate_card_body
+    model = fixture("draw-replacement", 44, 4)
+    UI.refresh(p, true)
+    assert(SK.draw_pending(p.index), "Changing rates must queue an automatic replacement")
+    drain(p, nil, function()
+      assert(details(p) == details_pane and details_pane.ssk_rate_card_body == current_card and is_visible(current_card))
+    end)
+    assert(details(p) == details_pane and details_pane.ssk_rate_card_body ~= current_card and not is_visible(current_card),
+      "Automatic publication must replace the content inside the existing pane")
   end
 
   local variants = {
@@ -360,10 +387,34 @@ return function(handlers, new_root)
     -- Advance past the post-draw hold for expensive charts before testing fingerprints.
     game.tick = game.tick + 300
     local before_auto, before_model = routes, model_reads
+    local selected_scroll = details(player)
     UI.refresh(player, true)
     assert(model_reads > before_model and node.valid and routes == before_auto and not SK.draw_pending(player.index),
       "Unchanged automatic refresh must keep the completed chart and its hit targets")
+    assert(details(player) == selected_scroll and not selected_scroll.last_scroll_target,
+      "A history-only update must retain the selected details pane without scrolling it")
     if layout == "clean" then check_background_refresh(player, renderer) end
+  end
+
+  do
+    local compact = player.mod_settings["ssk-allow-small-window"]
+    local wide = window_size
+    player.mod_settings["ssk-allow-small-window"] = {value = true}
+    window_size = {width = 620, height = 860}
+    model = fixture("draw-batch", 44, 1)
+    local state = open(player, "draw-batch")
+    drain(player)
+    assert(not overview(player) and panel(player).ssk_selected_material, "Fixture must use the narrow drawer")
+    game.tick = game.tick + 300
+    check_background_refresh(player, startup.value)
+    local previous = details(player)
+    state.sel = "item/draw-replacement-output-1"
+    UI.refresh(player)
+    drain(player)
+    assert(not is_visible(previous) and details(player) ~= previous and panel(player).ssk_selected_material.tags.key == state.sel,
+      "Changing selection must replace the old drawer's scroll pane")
+    window_size = wide
+    player.mod_settings["ssk-allow-small-window"] = compact
   end
 
   model = fixture("draw-replacement", 47, 3)

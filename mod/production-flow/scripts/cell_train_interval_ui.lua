@@ -194,13 +194,19 @@ end
 
 local function render(section, record, state, ports, rows, measured, seconds, period)
   local width = section.tags.width
-  local strip = Layout.strip(section, "ssk_rail_header")
-  strip.add {type = "label", style = "subheader_caption_label", caption = Loc("cells-train-intervals")}
-  strip.add {type = "empty-widget"}.style.horizontally_stretchable = true
-  strip.add {type = "sprite-button", style = "tool_button", sprite = "utility/refresh",
-    tooltip = Loc("ui-refresh"), tags = {ssk_ui = "cell_interval_refresh"}}
-  local list = section.add {type = "scroll-pane", style = "naked_scroll_pane", horizontal_scroll_policy = "never"}
-  list.style.horizontally_stretchable, list.style.vertically_stretchable, list.style.padding = true, true, 4
+  local list = section.ssk_rail_rate_list
+  if not list then
+    section.clear()
+    local strip = Layout.strip(section, "ssk_rail_header")
+    strip.add {type = "label", style = "subheader_caption_label", caption = Loc("cells-train-intervals")}
+    strip.add {type = "empty-widget"}.style.horizontally_stretchable = true
+    strip.add {type = "sprite-button", style = "tool_button", sprite = "utility/refresh",
+      tooltip = Loc("ui-refresh"), tags = {ssk_ui = "cell_interval_refresh"}}
+    list = section.add {type = "scroll-pane", name = "ssk_rail_rate_list", style = "naked_scroll_pane",
+      horizontal_scroll_policy = "never"}
+    list.style.horizontally_stretchable, list.style.vertically_stretchable, list.style.padding = true, true, 4
+  end
+  list.clear()
   if not next(ports.inputs) and not next(ports.outputs) then
     local empty = list.add {type = "label", caption = Loc("cells-interval-no-ports")}
     empty.style.single_line, empty.style.maximal_width = false, width - 16
@@ -280,8 +286,9 @@ function UI.render(section, record, state, only_auto)
   table.sort(parts)
   local signature = table.concat(parts, "\n")
   local rows, by_key, capacity_parts = {}, {}, {}
+  local lookup = Rail.scheduled_lookup()
   for _, side in ipairs(Cells.SIDES) do
-    rows[side] = Intervals.rows(record, ports, side, capacity, from, visits, truncated)
+    rows[side] = Intervals.rows(record, ports, side, capacity, from, visits, truncated, lookup)
     by_key[side] = {}
     for _, row in ipairs(rows[side]) do
       row.partial = ports.partial and ports.partial[side][row.key]
@@ -295,11 +302,14 @@ function UI.render(section, record, state, only_auto)
   local capacity_signature = tostring(meta and meta.status) .. "/" .. tostring(meta and meta.reason)
     .. "\n" .. table.concat(capacity_parts, "\n")
   local tags = section.tags
-  if only_auto and (has_open_edit(section) or (tags.cargo == signature and tags.capacity == capacity_signature)) then
+  if only_auto and section.ssk_rail_rate_list
+    and (has_open_edit(section) or (tags.cargo == signature and tags.capacity == capacity_signature)) then
     refresh(section, by_key, measured, seconds, period)
   else
-    section.clear()
     render(section, record, state, ports, rows, measured, seconds, period)
+    local current_filter = filter or 0
+    if tags.filter ~= nil and tags.filter ~= current_filter then section.ssk_rail_rate_list.scroll_to_top() end
+    tags.filter = current_filter
     tags.cargo, tags.capacity = signature, capacity_signature
     section.tags = tags
   end

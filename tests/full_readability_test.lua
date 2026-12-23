@@ -102,8 +102,9 @@ for _,renderer in ipairs({"poly","sprites"}) do
   local mark=find(c,"overview_jump",key)
   field.text="Unsubmitted group"
   for _,automatic in ipairs{true,false} do
-    local rate=card.children[1]
+    local rate=scroll.ssk_rate_card_body.children[1]
     SK.fill(player,c,us,900,360,false,automatic,nil,not automatic)
+    assert(side.ssk_selected_scroll == scroll and scroll.valid)
     assert(group==find(side,"move_group") and field.text=="Unsubmitted group")
     assert(preset==find(c.ssk_bar,"preset") and mark==find(c,"overview_jump",key))
     assert(rate.valid == automatic, "Unchanged rates should only be rebuilt on a manual refresh")
