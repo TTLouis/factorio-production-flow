@@ -389,7 +389,8 @@ function P.close(player)
   local f = player.gui.screen[NAME]
   if f then f.destroy() end
   local main = player.gui.screen.ssk_main
-  if main then player.opened = main end
+  -- A closed window can stay hidden for a while; it must not take Esc back.
+  if main and main.visible ~= false then player.opened = main end
 end
 
 -- The search field sits in the title bar and the search button shows or hides it,

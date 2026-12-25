@@ -2360,7 +2360,7 @@ function T.tick(UI)
   elseif stage == "jump" then
     cells_tab(player)
     click(player, player.gui.screen.ssk_main, "ssk_ui", "cell_jump")
-    assert(not player.gui.screen.ssk_main, "Jump must close the window")
+    assert(not UI.is_open(player), "Jump must close the window")
     assert(outlines(player) and outlines(player).remote and outlines(player).objects[1].valid,
       "Outlines stay visible in remote view after a jump")
     assert(player.controller_type == defines.controllers.remote and player.surface.index == storage.production_cells.records[storage.ui[player.index].cells.selected].surface_index,
@@ -2439,13 +2439,13 @@ function T.tick(UI)
     assert(not split.ssk_cell_sidebar.ssk_cell_list_bar.ssk_cell_edit_button, "The cell list keeps only New")
     click(player, player.gui.screen.ssk_main, "cell_id", 1)
     local draft = storage.production_cells.drafts[player.index]
-    assert(not player.gui.screen.ssk_main and draft and draft.id == 1 and window(), "Edit must open the cell's editor")
+    assert(not UI.is_open(player) and draft and draft.id == 1 and window(), "Edit must open the cell's editor")
     click(player, window(), "ssk_cell", "list")
     click(player, window(), "ssk_cell", "close")
     UI.open(player)
     assert(cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list.selected_index == row_of(player, 1), "Reopening keeps the selected cell")
     click(player, player.gui.screen.ssk_main, "ssk_ui", "cell_new")
-    assert(not player.gui.screen.ssk_main and player.cursor_stack.valid_for_read
+    assert(not UI.is_open(player) and player.cursor_stack.valid_for_read
       and player.cursor_stack.name == Selection.tool, "New must hand over the selection tool")
     player.cursor_stack.clear()
     UI.open(player)

@@ -29,6 +29,7 @@ local function new_elem(spec, parent)
   e.remove_tab = function() end
   e.focus = function() e.focused = true end
   e.bring_to_front = function() end
+  e.force_auto_center = function() e.auto_center = true; e.location = nil end
   return e
 end
 Elem.__index = function(t, k)
@@ -324,4 +325,5 @@ dofile(TESTDIR .. "/mining_graph_test.lua")
 -- Return overlays share the Full Sankey zoom transform.
 dofile(TESTDIR .. "/return_zoom_test.lua")
 dofile(TESTDIR .. "/chart_multitick_test.lua")(handlers, root)
+dofile(TESTDIR .. "/sankey_cache_test.lua")(handlers, nth, root)
 print("ALL OK")

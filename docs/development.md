@@ -504,6 +504,29 @@ during and after replacement. Use `--draw-checkpoint` to save a copy during
 the first large draw. Use `--expect-blocking-refresh` only to capture a
 comparison from the previous build that hid the chart during refresh.
 
+### Kept charts and hidden windows
+
+A finished Full Sankey stays built while the player visits other tabs. Leaving
+the tab parks its render state in `storage.sk_parked`, together with its camera
+objects when the camera renderer is active. Other tabs then draw in a separate
+band of the hidden canvas. Returning shows the same widgets at the same scroll
+position. A chart older than 300 ticks starts a normal background refresh behind
+the visible one. A chart whose surface, period, force, renderer, display scale or
+viewport kind no longer matches is redrawn from scratch.
+
+Closing the window hides `ssk_main` and records an expiry 3600 ticks later in
+`storage.ui_hidden`. Use `UI.is_open(player)` to test for an open window, because
+the frame can exist while hidden. Reopening reuses the frame when its
+`window_key` still matches. The 600-tick housekeeping event hands an expired
+chart to the batched cleanup before destroying the frame, tracked in
+`storage.ui_disposing`. Players leaving, force and display changes, a deleted
+surface and `on_configuration_changed` remove hidden windows immediately.
+
+`python tests/sankey_cache_native.py` checks both renderers across real saves:
+tab switches, hiding, reloading, expiry, cleanup interrupted by a save, and an
+upgrade and downgrade of the mod. Add `--perf` for update-time comparisons of
+hidden and destroyed windows. That mode needs no other Factorio instance running.
+
 ## Chest stock and UPS stress tests
 
 `python tests/stock_stress.py --open --save PATH_TO_COPIED_SPACE_AGE_SAVE`

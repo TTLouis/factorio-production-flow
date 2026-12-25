@@ -2400,6 +2400,24 @@ local DRAW_NODE_THRESHOLD, DRAW_LINK_THRESHOLD = 40, 60
 local CLEAR_WIDGET_BATCH, CLEAR_CAMERA_BATCH = 288, 72
 local WIDGET_RETIRE_PROGRESS = {0.18, 0.28, 0.31, 0.32}
 local MIN_CHART_DISPLAY_TICKS = 150
+-- Returning to a finished chart within one automatic refresh interval shows it as it is.
+local CHART_FRESH_TICKS = 300
+-- Settings that change the finished chart. They can change while another tab is open.
+local CHART_PLAYER_SETTINGS = {"ssk-detailed-sankey-ribbons", "ssk-min-ribbon-px", "ssk-fluid-scale", "ssk-return-direction-markers"}
+local CHART_GLOBAL_SETTINGS = {"ssk-sankey-overview-bands", "ssk-bypass-sankey-size-limit"}
+
+local function chart_settings(player)
+  local values = {}
+  for _, name in ipairs(CHART_PLAYER_SETTINGS) do
+    local setting = player.mod_settings[name]
+    values[#values + 1] = tostring(setting and setting.value)
+  end
+  for _, name in ipairs(CHART_GLOBAL_SETTINGS) do
+    local setting = settings.global[name]
+    values[#values + 1] = tostring(setting and setting.value)
+  end
+  return table.concat(values, "|")
+end
 
 function SK.draw_pending(index)
   local draws = storage.sk_draws
@@ -2473,6 +2491,10 @@ local function drain_retired(index, immediate)
   if not next(queues) then storage.sk_retired = nil end
 end
 
+function SK.retiring(index)
+  return storage.sk_retired ~= nil and storage.sk_retired[index] ~= nil
+end
+
 function SK.discard_retired(index, cameras_only)
   if cameras_only then
     -- Other tabs reuse the player's camera region immediately. The hidden
@@ -2493,6 +2515,9 @@ function SK.cancel_draw(index, replace)
   if not next(draws.jobs) then storage.sk_draws = nil end
   if job.progress.valid then job.progress.destroy() end
   if job.buffered then
+    -- The published chart stays, without the change this drawing was asked for.
+    local shown = storage.sk_render and storage.sk_render[index]
+    if shown and not job.only_auto then shown.redraw = true end
     if job.stage_details then
       retire_layers(index, job.canvas, job.side and job.side.valid and job.side.ssk_next_overview, nil,
         job.plot.camera, staged_selection(job.inspector))
@@ -2523,6 +2548,95 @@ function SK.cancel_draws()
     for index in pairs(draws.jobs) do SK.cancel_draw(index) end
   end
   for index in pairs(storage.sk_retired or {}) do SK.discard_retired(index) end
+end
+
+-- The finished Full Sankey on screen, or nil while it is empty or unfinished.
+local function finished_chart(index, c)
+  local st = storage.sk_render and storage.sk_render[index]
+  local pane = c and c.valid and SK.scroll_pane(c)
+  local canvas = pane and pane.ssk_canvas
+  if st and canvas and st.completed_canvas == canvas then return st, canvas end
+end
+
+-- Other tabs reuse the render state and, with the camera renderer, the player's
+-- drawing. Keep both for a finished Full Sankey until the player returns to it.
+function SK.park_chart(index, c)
+  local st = finished_chart(index, c)
+  if not st then return false end
+  storage.sk_parked = storage.sk_parked or {}
+  storage.sk_parked[index] = {render=st, camera=st.camera and Canvas.set_aside(index) or nil}
+  storage.sk_render[index] = nil
+  return true
+end
+
+local function forget_parked(index)
+  storage.sk_parked[index] = nil
+  if not next(storage.sk_parked) then storage.sk_parked = nil end
+end
+
+function SK.restore_chart(index)
+  local parked = storage.sk_parked and storage.sk_parked[index]
+  if not parked then return end
+  storage.sk_render = storage.sk_render or {}
+  storage.sk_render[index] = parked.render
+  if parked.camera then
+    Canvas.clear(index)
+    Canvas.exchange(index, parked.camera)
+  end
+  forget_parked(index)
+end
+
+function SK.drop_parked(index)
+  local parked = storage.sk_parked and storage.sk_parked[index]
+  if not parked then return end
+  if parked.camera then Canvas.clear(index, nil, parked.camera) end
+  forget_parked(index)
+end
+
+-- Whether the finished chart still belongs to this window and scope.
+function SK.chart_matches(player, c, us)
+  local st = finished_chart(player.index, c)
+  local managed = player.mod_settings["ssk-live-sankey-overview"]
+  return st ~= nil and st.surface == us.sidx and st.period == us.period and st.force == ForceScope.view_index(player)
+    and st.renderer == us.renderer and st.scale == player.display_scale
+    and (c.ssk_body.ssk_viewport ~= nil) == (managed ~= nil and managed.value == true)
+end
+
+-- What a matching chart still needs: "redraw" after a canceled or missed change,
+-- "refresh" once its rates have aged, or nothing.
+function SK.chart_due(player, us)
+  local st = storage.sk_render[player.index]
+  if st.redraw or st.settings ~= chart_settings(player) then return "redraw" end
+  if us.live ~= false and not us.oversized and game.tick - st.data_tick >= CHART_FRESH_TICKS then return "refresh" end
+end
+
+-- Remove the floating controls that closing or leaving the tab dismisses.
+function SK.close_flyouts(c)
+  if not (c and c.valid) then return end
+  if c.ssk_settings then c.ssk_settings.destroy() end
+  local strip = c.ssk_bar and c.ssk_bar.ssk_toolbar_strip
+  local rows = strip and strip.ssk_toolbar_rows
+  local controls = rows and (rows.ssk_toolbar_compact or rows.ssk_toolbar_main)
+  local actions = controls and controls.ssk_toolbar_actions
+  if actions and actions.ssk_chart_settings then actions.ssk_chart_settings.toggled = false end
+  local summary = (c.ssk_body and c.ssk_body.ssk_sidebar or c).ssk_selected_material
+  if not summary then return end
+  summary.visible = true
+  local buttons, pane = summary.ssk_selection_actions, summary.ssk_selected_scroll
+  if buttons and buttons.ssk_selection_more then buttons.ssk_selection_more.toggled = false end
+  if pane and pane.ssk_selection_menu then pane.ssk_selection_menu.visible = false end
+end
+
+-- Hand a hidden window's chart to the bounded cleanup, so destroying the window
+-- afterwards has little left to do.
+function SK.retire_window(index, c)
+  local pane = c and c.valid and SK.scroll_pane(c)
+  local canvas = pane and pane.ssk_canvas
+  local parked = storage.sk_parked and storage.sk_parked[index]
+  local camera = parked and parked.camera
+  if parked then forget_parked(index) end
+  local side = canvas and c.ssk_body and c.ssk_body.ssk_sidebar
+  if canvas or camera then retire_layers(index, canvas, side, nil, camera) end
 end
 
 local function chart_readers(player, job)
@@ -2591,6 +2705,9 @@ local function finish_chart(player, job, read_balance, recipe_icons)
   if job.full_chart then
     st.completed_canvas, st.surface, st.period = canvas, us.sidx, us.period
     st.force = ForceScope.view_index(player)
+    st.renderer, st.scale, st.settings = us.renderer, player.display_scale, job.settings
+    st.camera = us.renderer == "poly" and job.nn > 0 or nil
+    st.data_tick, st.redraw = job.request_tick or game.tick, nil
   end
   us.zoom_pending, us.render_fingerprint = nil, L.render_fingerprint
   us.last_order, us.last_lanes, us.last_subs = L.order, L.lane_order, L.sub_order
@@ -3066,6 +3183,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local inspector = expanded and (side or c)
   local drawer_x, inspector_h
   if not L then
+    if unchanged and full_chart then st.data_tick = game.tick end
     -- The history clock advances even when every rate and ribbon on the chart is unchanged.
     local summary = inspector and inspector.ssk_selected_material
     local scroll = summary and summary.ssk_selected_scroll
@@ -3171,7 +3289,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     stage_details=full_chart and (buffered or not layout_request),
     chart_w=chart_w, viewH=viewH, inspector_w=inspector_w, sidebar_w=sidebar_w,
     detailed_ribbons=detailed_ribbons, managed_scroll=managed_scroll, reserve_horizontal=reserve_horizontal,
-    overview_bands=overview_bands, overview_returns=overview_bands and {} or nil}
+    overview_bands=overview_bands, overview_returns=overview_bands and {} or nil,
+    settings=full_chart and chart_settings(player) or nil}
   if layout_request then
     local actions = controls and controls.ssk_toolbar_actions
     job.zoom_label = actions and actions.ssk_zoom
@@ -3498,6 +3617,13 @@ end
 
 function SK.clear_hover(index)
   if storage.sk_hover then storage.sk_hover[index]=nil end
+end
+
+-- A chart kept off screen gets no leave event, so end its hover highlight here.
+function SK.end_hover(index)
+  local element = storage.sk_hover and storage.sk_hover[index]
+  if element and element.valid then SK.on_hover({element=element, player_index=index}, false) end
+  SK.clear_hover(index)
 end
 
 function SK.on_hover(e, entering)
