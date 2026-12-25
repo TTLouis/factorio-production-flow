@@ -1,0 +1,734 @@
+-- PNG, SankeyMATIC, CSV and JSON exports: writer rules, file names, image size, the drawing job's
+-- lifecycle, multiplayer targeting and the title-bar flyout.
+return function(handlers)
+  local UI, SK, Csv = TREQ("scripts.ui"), TREQ("scripts.sankey_ui"), TREQ("scripts.export_csv")
+  local Json, Matic = TREQ("scripts.export_json"), TREQ("scripts.export_sankeymatic")
+  local Export, Scene, Canvas = TREQ("scripts.export"), TREQ("scripts.export_scene"), TREQ("scripts.canvas")
+  local Sampler = TREQ("scripts.sampler")
+  local player, PX = game.players[1], 1 / 32
+
+  -- Writer -------------------------------------------------------------------
+  for _, case in ipairs({ { nil, "" }, { true, "1" }, { false, "0" }, { 0 / 0, "" }, { math.huge, "" }, { 3, "3" }, { 0.5, "0.5" },
+      { -2.25, "-2.25" }, { 1 / 3, "0.333333" }, { 1e9, "1000000000" }, { "plain", "plain" }, { "a,b", '"a,b"' },
+      { 'say "hi"', '"say ""hi"""' }, { "two\nlines", '"two\nlines"' }, { "=1+1", "'=1+1" }, { "@x", "'@x" }, { "-x", "'-x" } }) do
+    local got = Csv.field(case[1])
+    assert(got == case[2], "CSV field: expected " .. case[2] .. ", got " .. got)
+  end
+  -- A strict RFC 4180 reader, so the tests see what a spreadsheet would.
+  local function parse(text)
+    assert(text:sub(1, 3) == "\239\187\191", "CSV needs a UTF-8 mark for spreadsheets")
+    local rows, row, at = {}, {}, 4
+    while at <= #text do
+      local value
+      if text:sub(at, at) == '"' then
+        local parts, from = {}, at + 1
+        while true do
+          local quote = assert(text:find('"', from, true), "Unclosed quoted field")
+          parts[#parts + 1] = text:sub(from, quote - 1)
+          if text:sub(quote + 1, quote + 1) ~= '"' then at = quote + 1; break end
+          parts[#parts + 1], from = '"', quote + 2
+        end
+        value = table.concat(parts)
+      else
+        local stop = text:find('[,\r]', at)
+        value = text:sub(at, stop - 1)
+        assert(not value:find('["\n]'), "Unescaped field " .. value)
+        at = stop
+      end
+      row[#row + 1] = value
+      if text:sub(at, at) == "," then at = at + 1
+      else
+        assert(text:sub(at, at + 1) == "\r\n", "Records end with CRLF")
+        rows[#rows + 1], row, at = row, {}, at + 2
+      end
+    end
+    local header, records = table.remove(rows, 1), {}
+    for i, fields in ipairs(rows) do
+      assert(#fields == #header, "Every record needs every column")
+      records[i] = {}
+      for j, name in ipairs(header) do records[i][name] = fields[j] end
+    end
+    return records, header
+  end
+  local tricky = { columns = { "name", "count" }, rows = { { name = { id = "a", name = { "x" } }, count = 1 },
+    { name = { id = "a", name = { "x" } } }, { name = { id = "b", name = { "y" } }, count = 2 }, { name = { id = "c", name = "Stop, \"A\"\r\n" } },
+    { name = { id = "d", name = { "z" }, fallback = "Plain" } } } }
+  local strings = Csv.strings(tricky)
+  assert(#strings == 3, "Repeated names are translated once")
+  local back = parse(Csv.encode(tricky, { "[item=iron-plate] Железо" }))
+  assert(back[1].name:find("Железо", 1, true) and not back[1].name:find("[", 1, true) and back[2].count == "", "Names lose markup, gaps stay empty")
+  assert(back[3].name == "b" and back[4].name:find('Stop, "A"', 1, true), "A missing translation falls back to its id")
+  assert(back[5].name == "Plain", "A missing translation prefers a plain name")
+
+  -- Return flows -------------------------------------------------------------
+  -- A reversing recipe's rate counts its product; any other loop counts its source.
+  do
+    local group = { name = "g", color = 1 }
+    local function n(kind, name, ci) return { key = kind .. "/" .. name, kind = kind, ci = ci, prod = 1, cons = 1, color = ci, ginfo = group, group = "g" } end
+    local plate, water, steam = n("item", "iron-plate", 1), n("fluid", "water", 2), n("fluid", "steam", 3)
+    local L = { cols = { { plate }, { water }, { steam } }, links = {
+        { a = plate, b = water, rate = 2, details = { { recipe = "recipe/b" }, { recipe = "recipe/a" }, { recipe = "recipe/b" } } } },
+      returns = { { sources = { plate }, targets = { { node = water, rate = 5 } }, recipe = "recipe/reverse" },
+        { sources = { plate }, targets = { { node = water, rate = 3 } }, details = { { recipe = "recipe/loop" } } },
+        { sources = { plate }, targets = { { node = plate, rate = 1 } }, catalyst = true } } }
+    local got = Csv.graph(L, { sidx = 1, period = 600, basis = "measured" }).rows
+    assert(got[4].record == "link" and got[4].recipes == "a;b" and got[4].source == 0 and got[4].target == 1)
+    assert(got[5].record == "return" and got[5].unit == "fluid_per_second" and got[5].recipes == "reverse")
+    assert(got[6].unit == "items_per_second" and got[6].recipes == "loop" and got[7].recipes == "" and got[7].target == 0)
+  end
+
+  -- JSON ---------------------------------------------------------------------
+  -- The engine's encoder, for the lists of one string that the writer passes.
+  local table_to_json = helpers.table_to_json
+  helpers.table_to_json = function(list)
+    assert(#list == 1 and type(list[1]) == "string" and next(list, 1) == nil)
+    return '["' .. list[1]:gsub('["\\]', "\\%0"):gsub("\n", "\\n"):gsub("\r", "\\r"):gsub("\t", "\\t") .. '"]'
+  end
+  -- A strict reader. NULL marks null, so a missing field is not mistaken for one.
+  local NULL = {}
+  local function json(text)
+    local at = 1
+    local value
+    local function space() at = text:find("[^ \n]", at) or #text + 1 end
+    local function expect(char) space(); assert(text:sub(at, at) == char, "Expected " .. char .. " at " .. at); at = at + 1 end
+    local function next_is(char) space(); return text:sub(at, at) == char end
+    local function text_value()
+      expect('"')
+      local parts = {}
+      while true do
+        local stop = assert(text:find('["\\%c]', at), "Unclosed string")
+        parts[#parts + 1] = text:sub(at, stop - 1)
+        local char = text:sub(stop, stop)
+        if char == '"' then at = stop + 1; return table.concat(parts) end
+        assert(char == "\\", "Raw control character in a string")
+        parts[#parts + 1] = assert(({ ['"'] = '"', ["\\"] = "\\", ["/"] = "/", n = "\n", r = "\r", t = "\t" })[text:sub(stop + 1, stop + 1)])
+        at = stop + 2
+      end
+    end
+    function value()
+      if next_is('"') then return text_value() end
+      if next_is("{") or next_is("[") then
+        local object, result = next_is("{"), {}
+        local close = object and "}" or "]"
+        at = at + 1
+        if next_is(close) then at = at + 1; return result end
+        while true do
+          local key = object and text_value() or #result + 1
+          if object then expect(":") end
+          assert(result[key] == nil, "Repeated key " .. tostring(key))
+          result[key] = value()
+          if next_is(close) then at = at + 1; return result end
+          expect(",")
+        end
+      end
+      for word, parsed in pairs({ ["true"] = true, ["false"] = false, null = NULL }) do
+        if text:sub(at, at + #word - 1) == word then at = at + #word; return parsed end
+      end
+      local number = assert(text:match("^%-?%d+%.?%d*", at), "Unexpected token at " .. at)
+      assert(not number:find("^%-?0%d") and not number:find("%.$"), "Malformed number " .. number)
+      at = at + #number
+      return tonumber(number)
+    end
+    local result = value()
+    space()
+    assert(at > #text, "Text after the JSON value")
+    return result
+  end
+  local sample = { columns = { "name", "count", "seen", "gap" }, view = "balance", tick = 5, period_seconds = 600, rows = {
+    { name = { id = "a", name = 'Say "hi"\\\n' }, count = 1 / 3, seen = false }, { name = { id = "b", name = { "x" } }, count = -0.0000001, seen = true },
+    { name = { id = "c", name = { "y" } }, count = 0 / 0 } } }
+  Csv.strings(sample)
+  local decoded = json(Json.encode(sample, {}))
+  assert(decoded.format == "production-flow-table" and decoded.version == 1 and decoded.meta.view == "balance" and decoded.meta.tick == 5
+    and decoded.meta.basis == "measured" and decoded.meta.surface_id == NULL and #decoded.columns == 4)
+  assert(decoded.rows[1].name == 'Say "hi"\\' and decoded.rows[1].count == 0.333333 and decoded.rows[1].seen == false and decoded.rows[1].gap == NULL)
+  assert(decoded.rows[2].name == "b" and decoded.rows[2].count == 0 and decoded.rows[2].seen == true and decoded.rows[3].count == NULL)
+  local empty = json(Json.encode({ graph = true, columns = {}, rows = { { record = "node", index = 0, id = "a", name = "A" } } }, {}))
+  assert(#empty.nodes == 1 and type(empty.links) == "table" and #empty.links == 0, "No links is an empty list")
+
+  -- SankeyMATIC --------------------------------------------------------------
+  for from, to in pairs({ ["A [x]: #1"] = "A (x)- 1", ["  Two\r\n lines\t"] = "Two lines", ["// note"] = "note", ["'quoted"] = "quoted",
+      [":node"] = "node", ["-hidden-"] = "hidden-", ["a\\nb"] = "a/nb", [".label"] = "label", ["###"] = "", ["Железо № 1"] = "Железо № 1" }) do
+    assert(Matic.clean(from) == to, "Cleaned " .. from .. " to " .. Matic.clean(from))
+  end
+  -- The builder's own line patterns, as Lua patterns.
+  local function matic(text)
+    local doc = { flows = {}, colors = {}, returns = {}, comments = {}, order = {} }
+    for line in text:gmatch("([^\n]*)\n") do
+      if line:find("^//") then
+        local source, rate, target = line:match("^// [^:]+: (.+) %[([%d.]+)%] (.+)$")
+        if source then doc.returns[#doc.returns + 1] = { source = source, rate = tonumber(rate), target = target }
+        else doc.comments[#doc.comments + 1] = line end
+      elseif line:find("^:") then
+        local name, color = line:match("^:(.+) (#%x%x%x%x%x%x)$")
+        assert(name and not doc.colors[name], "Bad or repeated node line " .. line)
+        doc.colors[name] = color
+      elseif line:find("^flow inheritfrom ") then doc.inherit = line:match("(%a+)$")
+      elseif line ~= "" then
+        local source, rate, target = line:match("^([^%[%]:#]+) %[(%d+%.?%d*)%] ([^%[%]:]+)$")
+        assert(source and tonumber(rate) > 0, "Bad flow line " .. line)
+        local color = target:match(" (#%x%x%x%x%x%x)$")
+        if color then target = target:sub(1, -9) end
+        assert(not target:find("#", 1, true), "Bad flow line " .. line)
+        doc.flows[#doc.flows + 1] = { source = source, rate = tonumber(rate), target = target, color = color }
+      end
+    end
+    -- Every flow must join coloured nodes without closing a loop.
+    local out, state = {}, {}
+    for _, flow in ipairs(doc.flows) do
+      assert(doc.colors[flow.source] and doc.colors[flow.target], "Flow joins an unlisted node: " .. flow.source .. " -> " .. flow.target)
+      out[flow.source] = out[flow.source] or {}
+      table.insert(out[flow.source], flow.target)
+    end
+    local function visit(name)
+      assert(state[name] ~= "open", "The flows contain a loop at " .. name)
+      if state[name] then return end
+      state[name] = "open"
+      for _, target in ipairs(out[name] or {}) do visit(target) end
+      state[name] = "done"
+    end
+    for name in pairs(out) do visit(name) end
+    return doc
+  end
+  local function node(index, id, name, color) return { record = "node", index = index, id = id, name = { id = id, name = name }, color = color or "#aabbcc" } end
+  local function link(source, target, rate, color, record) return { record = record or "link", source = source, target = target, rate = rate, color = color } end
+  local graph = { graph = true, columns = { "id", "name" }, rows = { node(0, "item/lime", "Lime"), node(1, "fluid/lime", "Lime [x]"), node(2, "fluid/lime-2", "Lime (x)", "#112233"),
+    node(3, "item/plate", "Plate"), node(4, "item/plate", "Plate"), node(5, "item/unused", "Unused"), node(6, "item/blank", "[item=x]"),
+    link(0, 1, 1.5, "#aabbcc"), link(1, 2, 0.25, "#445566"), link(2, 3, 1 / 3, "#aabbcc"), link(3, 6, 1e6, "#aabbcc"), link(3, 4, 2),
+    link(0, 5, 0), link(0, 5, -1), link(0, 5, 0 / 0), link(0, 5, 1e-9), link(3, 0, 4, nil, "return"), link(3, 0, 0, nil, "return") } }
+  Csv.strings(graph)
+  assert(Matic.drawable(graph) and not Matic.drawable({ rows = { link(0, 1, 0), link(1, 0, 3, nil, "return") } }), "Only forward flows draw a chart")
+  local written = Matic.encode(graph, {}, { "Title\nA", "Place", "Paste", "Units", "Loops", "Return" })
+  local doc = matic(written)
+  assert(#doc.flows == 5 and #doc.returns == 1 and #doc.comments == 5 and doc.comments[1] == "// Title A", "Flows of nothing are left out")
+  assert(doc.flows[1].source == "Lime" and doc.flows[1].target == "Lime (x) (fluid/lime)" and doc.flows[2].target == "Lime (x) (fluid/lime-2)", "Different nodes keep different names")
+  assert(doc.flows[2].color == "#445566" and not doc.flows[1].color and doc.colors["Lime (x) (fluid/lime-2)"] == "#112233", "A flow states its colour when it differs")
+  assert(doc.flows[4].target == "item/blank" and doc.flows[5].source == "Plate" and doc.flows[5].target == "Plate 2" and not doc.colors.Unused)
+  assert(written:find("\n// Return: Plate [4] Lime\n", 1, true) and doc.returns[1].rate == 4, "A return flow is a comment")
+  graph.rows[#graph.rows], graph.rows[#graph.rows - 1] = nil, nil
+  assert(#matic(Matic.encode(graph, {}, { "Title", false, "Paste", "Units", "Loops", "Return" })).comments == 3, "Loops are only explained when there are some")
+
+  -- Markup goes, bracketed words stay.
+  assert(Csv.plain("[color=red]Hot[/color] [font=x]pipe[.font] [Mod]") == "Hot pipe [Mod]")
+
+  -- File names ---------------------------------------------------------------
+  for _, name in ipairs({ "../../etc/passwd", "..\\..\\x", "C:\\a:b*c?", "a/b", "[item=x]", "\0", "Космос" }) do
+    assert(not Export.sanitize(name):find("[^%w%-_]"), "Unsafe file name from " .. name)
+  end
+  assert(Export.sanitize("  My  Platform #2 ") == "My-Platform-2" and #Export.sanitize(string.rep("a", 400)) <= 48)
+
+  -- Image size ---------------------------------------------------------------
+  for _, size in ipairs({ { 800, 600 }, { 2048, 2048 }, { 2100, 900 }, { 30000, 900 }, { 900, 40000 }, { 60000, 60000 }, { 16384, 16384 }, { 1, 1 } }) do
+    local resolution, zoom, smooth = Export.resolution(size[1], size[2])
+    local w, h = resolution[1], resolution[2]
+    local limit = smooth and 4096 or 16384
+    assert(w >= 1 and h >= 1 and w <= limit and h <= limit and w * h <= 2 ^ 26, "Image exceeds the engine limit")
+    assert(zoom > 0 and zoom <= 2 and math.abs(w - size[1] * zoom) <= 1 and math.abs(h - size[2] * zoom) <= 1, "Zoom must fit the whole chart")
+  end
+  local fitted, size, width = Scene.fit("Железнодорожный стрелочный перевод", 12, 60)
+  assert(fitted:sub(-3) == "…" and size == 9 and width <= 60 and Scene.text_width(fitted, size) <= 60.01, "Long names shrink, then shorten")
+  assert(Scene.fit("Iron", 12, 200) == "Iron")
+
+  -- World --------------------------------------------------------------------
+  local saved = { tick = game.tick, ui = storage.ui[1], print = player.print, request = player.request_translations,
+    connected = player.connected, writes = WRITES, write = helpers.write_file, shot = game.take_screenshot, sprite = rendering.draw_sprite,
+    rect = rendering.draw_rectangle, polygon = rendering.draw_polygon, text = rendering.draw_text, get_player = game.get_player,
+    renderer = settings.startup["ssk-chart-renderer"].value, rates = Sampler.rates, sources = Sampler.history_sources }
+  local surface_valid = player.surface.valid
+  player.surface.valid = true
+  WRITES = {}
+  settings.startup["ssk-chart-renderer"].value = "gui"
+  local drawn, shots, files, printed, requests, next_id, translate = {}, {}, {}, {}, {}, 1000, true
+  for kind, original in pairs({ rectangle = saved.rect, polygon = saved.polygon, text = saved.text }) do
+    rendering["draw_" .. kind] = function(args)
+      local object = original(args)
+      drawn[#drawn + 1] = { kind = kind, args = args, object = object }
+      return object
+    end
+  end
+  rendering.draw_sprite = function(args)
+    local object = { valid = true, k = "sprite", a = args }
+    object.destroy = function() object.valid = false end
+    drawn[#drawn + 1] = { kind = "sprite", args = args, object = object }
+    return object
+  end
+  game.take_screenshot = function(args)
+    for _, entry in ipairs(drawn) do assert(entry.object.valid, "The drawing must exist when the image is taken") end
+    shots[#shots + 1] = args
+  end
+  helpers.write_file = function(path, data, append, index) files[#files + 1] = { path = path, data = data, append = append, index = index } end
+  player.print = function(caption) printed[#printed + 1] = LOC(caption) end
+  player.connected = true
+  player.request_translations = function(list)
+    local ids = {}
+    for i, text in ipairs(list) do ids[i] = next_id; requests[#requests + 1] = { id = next_id, text = text }; next_id = next_id + 1 end
+    return ids
+  end
+  local function deliver()
+    local pending = requests
+    requests = {}
+    if not translate then return end
+    for _, request in ipairs(pending) do
+      handlers.on_string_translated { player_index = 1, id = request.id, translated = true, result = LOC(request.text), localised_string = request.text }
+    end
+  end
+  local function tick()
+    game.tick = game.tick + 1
+    Export.on_tick()
+    deliver()
+  end
+  local function settle(limit)
+    for _ = 1, limit or 400 do
+      if not storage.exports then return end
+      tick()
+    end
+    error("Export did not finish")
+  end
+  local function clear() drawn, shots, files, printed, requests = {}, {}, {}, {}, {} end
+  local function live()
+    local count = 0
+    for _, entry in ipairs(drawn) do if entry.object.valid then count = count + 1 end end
+    return count
+  end
+
+  local function find(element, predicate)
+    if predicate(element) then return element end
+    for _, child in ipairs(element.children) do local hit = find(child, predicate); if hit then return hit end end
+  end
+  local function window() return player.gui.screen.ssk_main end
+  local function bar_button() return window().ssk_window_bar.ssk_export_button end
+  local function click(element)
+    -- The engine reports a fixed style.width as the minimal width.
+    local style = window().style
+    style.minimal_width, style.minimal_height = style.width, style.height
+    UI.on_click { player_index = 1, element = assert(element, "Missing button") }
+  end
+  local function option(source, format)
+    return find(window().ssk_export, function(e) return e.tags.source == source and e.tags.format == format end)
+  end
+  local function open(tab, extra)
+    local us = { tab_id = tab, view = "detail", layout = "clean", preset = "all", period = 600, bal_filter = "all", live = false,
+      readability_defaults = true, plain_names_default = true, period_default_10m = true }
+    for key, value in pairs(extra or {}) do us[key] = value end
+    storage.ui[1] = us
+    if tab == "focus" then SK.focus_state(us).focus = us.pick end
+    if tab == "balance" then SK.balance_state(us).focus = us.pick end
+    us.pick = nil
+    UI.open(player, { width = 1600, height = 860 })
+    return us
+  end
+
+  -- Earlier suites leave the shared factory idle, so measure a fixed one.
+  Sampler.rates = function(_, period)
+    local rates = { recipes = {}, nodes = {} }
+    for name, crafts in pairs({ ["iron-plate"] = 6, ["copper-plate"] = 2, ["copper-cable"] = 1.5, ["electronic-circuit"] = 1, ["iron-gear-wheel"] = 2 }) do
+      rates.recipes[name] = { cps = crafts, normal_cps = crafts }
+      for side, field in pairs({ ingredients = "cons", products = "prod" }) do
+        for _, material in ipairs(prototypes.recipe[name][side]) do
+          local key = material.type .. "/" .. material.name
+          rates.nodes[key] = rates.nodes[key] or { prod = 0, cons = 0 }
+          rates.nodes[key][field] = rates.nodes[key][field] + material.amount * crafts
+        end
+      end
+    end
+    return rates, period
+  end
+  Sampler.history_sources = function(_, first, last)
+    local sources, step = {}, (last - first) / 4
+    for i = 0, 3 do
+      sources[#sources + 1] = { first = first + i * step, last = first + (i + 1) * step, duration = step, known = true,
+        bin = { stat = { [1] = { ["item/iron-plate"] = { i = 6 * step / 60, o = 5 * step / 60 } } }, rec = {} } }
+    end
+    return sources
+  end
+
+  -- Flyout -------------------------------------------------------------------
+  open("sankey")
+  local bar = window().ssk_window_bar
+  local order = {}
+  for i, child in ipairs(bar.children) do if child.tags.ssk_ui then order[child.tags.ssk_ui] = i end end
+  assert(bar_button().sprite == "utility/export" and bar_button().spec.style == "frame_action_button" and order.export == order.help + 1,
+    "The Export button sits beside Help")
+  assert(LOC(bar_button().tooltip) ~= "")
+  local function toggled_open() return window().ssk_export ~= nil and bar_button().toggled == true end
+  click(bar_button()); assert(toggled_open(), "The button opens the flyout")
+  UI.refresh(player); assert(toggled_open(), "A refresh keeps the flyout")
+  assert(option("chart", "png").enabled and option("graph", "csv").enabled and option("chart", "png").spec.style == "green_button")
+  assert(LOC(window().ssk_export.inner.status.caption):find("script-output/production-flow/", 1, true), "The flyout names the folder")
+  click(bar_button()); assert(not window().ssk_export and not bar_button().toggled, "The button closes the flyout")
+  click(bar_button())
+  click(find(window().ssk_export, function(e) return e.sprite == "utility/close" end))
+  assert(not window().ssk_export, "The flyout's own close button works")
+  click(bar_button())
+  UI.on_closed { player_index = 1, element = window() }
+  assert(window() and not window().ssk_export and player.opened == window(), "Esc closes the flyout before the window")
+  click(bar_button())
+  local tabs = window().ssk_inner.ssk_tabs
+  for i, tab in ipairs(tabs.children) do if tab.name == "tab_focus" or tab.tags.tab == "focus" then tabs.selected_tab_index = i end end
+  UI.on_tab_changed { player_index = 1, element = tabs }
+  assert(window() and not window().ssk_export and not bar_button().toggled, "Changing tab closes the flyout")
+  click(bar_button()); UI.close(player); UI.open(player)
+  assert(not window().ssk_export, "Reopening the window starts without the flyout")
+  assert(#files == 0 and #shots == 0 and #drawn == 0 and not storage.exports, "Opening and refreshing must never write or draw an export")
+
+  -- PNG ----------------------------------------------------------------------
+  local function assert_saved(value, path, seen)
+    local kind = type(value)
+    assert(kind == "number" or kind == "string" or kind == "boolean" or kind == "table", "Unsavable " .. kind .. " at " .. path)
+    if kind ~= "table" or seen[value] or value.valid ~= nil and value.destroy then return end
+    seen[value] = true
+    for key, field in pairs(value) do assert_saved(key, path, seen); assert_saved(field, path .. "." .. tostring(key), seen) end
+  end
+  local function export_png(name)
+    clear()
+    click(bar_button()); click(option("chart", "png"))
+    assert(storage.exports and storage.exports[1].png, "The image is drawn over later ticks")
+    assert(#shots == 0)
+    for _ = 1, 400 do
+      if #shots > 0 then break end
+      assert_saved(storage.exports, "exports", {})
+      tick()
+    end
+    assert(#shots == 1, "One export takes one image")
+    local shot, held = shots[1], live()
+    assert(shot.by_player == player and not shot.player, "Only the exporting player renders the file")
+    assert(shot.surface == Canvas.surface() and shot.show_gui == false and shot.show_entity_info == false and shot.daytime == 0
+      and shot.force_render == true and type(shot.anti_alias) == "boolean")
+    assert(shot.path:find("^production%-flow/" .. name .. "[%w%-_]*_Nauvis_10min_t%d+%.png$"), "Unexpected path " .. shot.path)
+    local half_w, half_h = shot.resolution[1] / shot.zoom * PX / 2, shot.resolution[2] / shot.zoom * PX / 2
+    local left, right = shot.position[1] - half_w - PX, shot.position[1] + half_w + PX
+    local top, bottom = shot.position[2] - half_h - PX, shot.position[2] + half_h + PX
+    assert(top > 4096, "Exports stay clear of the live charts near y = 0")
+    local kinds, names = {}, {}
+    for i, entry in ipairs(drawn) do
+      local a = entry.args
+      kinds[entry.kind] = (kinds[entry.kind] or 0) + 1
+      assert(#a.players == 1 and a.players[1] == 1 and a.time_to_live > 60, "Drawings belong to the exporting player and expire")
+      assert((entry.kind == "rectangle" or entry.kind == "polygon") == (a.draw_on_ground == true), "Icons and text draw above shapes")
+      if i > 1 then
+        for _, point in ipairs(a.vertices or a.target and { a.target } or { a.left_top, a.right_bottom }) do
+          assert(point[1] >= left and point[1] <= right and point[2] >= top and point[2] <= bottom, entry.kind .. " outside the image")
+        end
+      end
+      if entry.kind == "text" then
+        names[a.text] = true
+        assert(Scene.FONTS[a.font] and a.use_rich_text and a.scale > 0)
+      end
+    end
+    assert(kinds.polygon and kinds.sprite and kinds.text and kinds.rectangle > 1, "The image needs ribbons, icons, bars and names")
+    local canvas = drawn[1].args
+    assert(canvas.left_top[1] <= left + PX and canvas.right_bottom[1] >= right - PX, "The background covers the image")
+    assert(held == #drawn and #storage.exports[1].png.objects == held, "Every drawing is tracked until the image is taken")
+    assert(printed[#printed]:find("script-output/" .. shot.path, 1, true), "Chat names the written file")
+    settle()
+    assert(live() == 0 and not storage.exports, "Every temporary drawing is destroyed")
+    return kinds, names
+  end
+  open("sankey")
+  local kinds = export_png("full_sankey")
+  open("sankey", { layout = "lanes" })
+  export_png("full_sankey")
+  open("focus", { pick = "item/iron-plate" })
+  export_png("focus_iron%-plate")
+  open("balance", { pick = "item/iron-plate" })
+  export_png("balance_iron%-plate")
+  assert(kinds.sprite > 3)
+
+  -- Lifecycle ----------------------------------------------------------------
+  open("sankey")
+  click(bar_button())
+  local function until_held()
+    clear(); click(option("chart", "png"))
+    for _ = 1, 400 do if #shots > 0 then return end; tick() end
+    error("No image")
+  end
+  until_held()
+  click(option("chart", "png"))
+  assert(printed[#printed] == LOC({ "production-flow.export-busy" }) and #shots == 1, "A second image waits for the first")
+  handlers.on_player_left_game { player_index = 1 }
+  assert(live() == 0 and not storage.exports, "Leaving destroys the drawing")
+  UI.open(player, { width = 1600, height = 860 }); click(bar_button()); until_held()
+  UI.close(player)
+  assert(live() > 0); settle(); assert(live() == 0, "Closing the window still cleans up")
+  UI.open(player, { width = 1600, height = 860 }); click(bar_button()); until_held()
+  local surfaces = game.surfaces
+  game.surfaces = setmetatable({ [77] = { name = Canvas.SURFACE, index = 77 } }, { __index = surfaces })
+  Export.on_surface_deleted(77)
+  game.surfaces = surfaces
+  assert(live() == 0 and not storage.exports, "Deleting the chart surface drops the job")
+  until_held(); Export.cancel_all()
+  assert(live() == 0 and not storage.exports, "A configuration change drops the job")
+  until_held(); player.connected = false; tick(); player.connected = true
+  assert(live() == 0 and not storage.exports, "A disconnected player's job ends")
+  -- Names that never arrive must not hold the image back forever.
+  translate = false; clear(); click(option("chart", "png")); settle(2200); translate = true
+  assert(#shots == 1 and live() == 0, "Missing translations fall back to the game's own text")
+  -- No tick runs while the game is paused.
+  clear(); game.tick_paused = true; click(option("chart", "png")); deliver()
+  assert(#shots == 1 and live() > 0, "A paused game still exports")
+  game.tick_paused = nil; settle()
+  assert(live() == 0)
+
+  -- CSV ----------------------------------------------------------------------
+  local function export_csv(id)
+    clear()
+    if not window().ssk_export then click(bar_button()) end
+    click(option(id, "csv")); settle()
+    assert(#files == 1 and #shots == 0 and #drawn == 0, "One table, written once")
+    assert(files[1].index == 1 and files[1].append == false, "Only the exporting player's machine writes")
+    assert(files[1].path:find("^production%-flow/[%w%-_]+%.csv$") and printed[#printed]:find(files[1].path, 1, true))
+    return parse(files[1].data)
+  end
+  open("sankey")
+  local rows, header = export_csv("graph")
+  assert(table.concat(header, ",", 1, 4) == "record,kind,id,name" and header[#header] == "recorded_seconds")
+  local nodes, links = {}, 0
+  for _, row in ipairs(rows) do
+    assert(row.surface_name ~= "" and row.period_seconds == "600" and row.basis == "measured" and row.recorded_seconds ~= "")
+    if row.record == "node" then nodes[row.id] = row
+    else
+      links = links + 1
+      assert(nodes[row.from_id] and nodes[row.to_id] and tonumber(row.rate) > 0, "Links join listed nodes")
+    end
+  end
+  local plate = assert(nodes["item/iron-plate"])
+  assert(links > 3 and plate.kind == "item" and tonumber(plate.produced) > 0 and plate.unit == "items_per_second")
+  open("focus", { pick = "item/iron-plate" })
+  assert(#export_csv("graph") > 2)
+  open("balance", { pick = "item/iron-plate" })
+  local table_rows, table_header = export_csv("balance")
+  assert(files[1].path:find("/balance_table_Nauvis_", 1, true), "The whole table is not named after one material")
+  local columns = {}
+  for _, name in ipairs(table_header) do columns[name] = true end
+  for _, name in ipairs({ "id", "name", "produced", "consumed", "net", "unit", "stock", "status" }) do assert(columns[name], "Balance needs " .. name) end
+  local found
+  for _, row in ipairs(table_rows) do
+    if row.id == "iron-plate" then found = row end
+    assert(math.abs(tonumber(row.produced) - tonumber(row.consumed) - tonumber(row.net)) < 1e-3, "Net is made minus used")
+  end
+  assert(found and tonumber(found.produced) > 0)
+  assert(#export_csv("graph") > 2, "Balance also exports its flow chart")
+
+  open("balance", { pick = "item/iron-plate", bal_mode = "history" })
+  click(bar_button())
+  assert(not option("chart", "png").enabled and LOC(option("chart", "png").tooltip) == LOC({ "production-flow.export-no-chart" }), "History has no flow chart")
+  local history = export_csv("history")
+  local recorded = false
+  for _, row in ipairs(history) do recorded = recorded or row.record == "rate" and tonumber(row.produced) > 0 end
+  assert(recorded and history[1].id == "iron-plate")
+
+  open("focus"); click(bar_button())
+  if not storage.ui[1].fx.focus then
+    assert(not option("chart", "png").enabled and not option("graph", "csv").enabled and LOC(option("chart", "png").tooltip) == LOC({ "production-flow.export-pick-material" }))
+    clear(); assert(not Export.run(player, storage.ui[1], "chart", "png") and #drawn == 0, "A disabled option does nothing")
+  end
+
+  -- Every format of every view ------------------------------------------------
+  local EXTENSION = { sankeymatic = "txt", csv = "csv", json = "json" }
+  local function export_text(source, format)
+    clear()
+    if not window().ssk_export then click(bar_button()) end
+    click(option(source, format)); settle()
+    assert(#files == 1 and #shots == 0 and #drawn == 0, "One file, written once")
+    assert(files[1].index == 1 and files[1].append == false, "Only the exporting player's machine writes")
+    assert(files[1].path:find("^production%-flow/[%w%-_]+%." .. EXTENSION[format] .. "$") and printed[#printed]:find(files[1].path, 1, true))
+    return files[1].data
+  end
+  -- The same numbers and names in all three text formats. Only CSV guards a
+  -- leading "=" from spreadsheets.
+  local function check_graph(view, extra)
+    local us = open(view, extra)
+    local csv, got = parse(export_text("graph", "csv")), json(export_text("graph", "json"))
+    assert(got.format == "production-flow-graph" and got.version == 1)
+    assert(got.meta.surface_id == 1 and got.meta.surface_name == csv[1].surface_name and got.meta.period_seconds == 600
+      and got.meta.basis == csv[1].basis and got.meta.tick <= game.tick and type(got.meta.view) == "string")
+    assert(csv[1].recorded_seconds == (got.meta.recorded_seconds == NULL and "" or Csv.number(got.meta.recorded_seconds)))
+    local node_at, link_at = 0, 0
+    for _, row in ipairs(csv) do
+      if row.record == "node" then
+        node_at = node_at + 1
+        local n = got.nodes[node_at]
+        assert(n.index == node_at - 1 and n.id == row.id and n.name == row.name:gsub("^'=", "=") and n.kind == row.kind and n.color:find("^#%x%x%x%x%x%x$"))
+        for _, field in ipairs({ "rate", "produced", "consumed", "other_sources", "other_uses", "column" }) do
+          assert(row[field] == (n[field] == NULL and "" or Csv.number(n[field])), field .. " differs between CSV and JSON")
+        end
+      else
+        link_at = link_at + 1
+        local l = got.links[link_at]
+        local a, b = got.nodes[l.source + 1], got.nodes[l.target + 1]
+        assert(a.id == l.source_id and b.id == l.target_id and a.name == l.source_name and b.name == l.target_name, "Links point at their nodes")
+        assert(l.source_id == row.from_id and l.target_id == row.to_id and l.kind == (row.record == "return" and "return" or "forward"))
+        assert(l.rate == tonumber(row.rate) and l.unit == row.unit and table.concat(l.recipes, ";") == row.recipes)
+      end
+    end
+    assert(node_at == #got.nodes and link_at == #got.links and link_at > 1)
+    local chart = matic(export_text("chart", "sankeymatic"))
+    assert(files[1].path:find("_sankeymatic_", 1, true) and #chart.comments >= 4 and chart.comments[2]:find("Nauvis", 1, true))
+    local forward, back = 0, 0
+    for _, l in ipairs(got.links) do
+      if l.kind == "return" then back = back + 1 elseif l.rate > 0 then
+        forward = forward + 1
+        assert(chart.flows[forward].rate == l.rate, "Flows keep their rate")
+      end
+    end
+    assert(forward == #chart.flows and back == #chart.returns)
+    return us, got, chart
+  end
+  local function check_table(source, view, extra)
+    open(view, extra)
+    local now = game.tick
+    local csv, names = parse(export_text(source, "csv"))
+    game.tick = now -- Later exports cover a later period.
+    local got = json(export_text(source, "json"))
+    assert(got.format == "production-flow-table" and got.meta.period_seconds == 600 and #got.rows == #csv and #got.columns == #names)
+    for i, row in ipairs(csv) do
+      for j, column in ipairs(names) do
+        local cell = got.rows[i][column]
+        assert(got.columns[j] == column and cell ~= nil, "Every row has every column")
+        if type(cell) == "number" then assert(Csv.number(cell) == row[column])
+        elseif type(cell) == "boolean" then assert(row[column] == (cell and "1" or "0"))
+        else assert((cell == NULL and "" or Csv.field(cell):gsub('^"(.*)"$', "%1"):gsub('""', '"')) == row[column], column) end
+      end
+    end
+  end
+  local _, full = check_graph("sankey")
+  assert(full.meta.view == "full_sankey" and full.meta.subject == NULL)
+  local plate_color
+  for _, n in ipairs(full.nodes) do if n.id == "item/iron-plate" then plate_color = n.color end end
+  local rgb = TREQ("shared.palette").rgb(TREQ("shared.palette").material("item/iron-plate"))
+  assert(plate_color == string.format("#%02x%02x%02x", rgb[1], rgb[2], rgb[3]), "Nodes keep the chart's colour")
+  check_graph("sankey", { color_mode = "contrast", colors = { ["item/iron-plate"] = 1 } })
+  local _, _, by_source = check_graph("sankey", { color_mode = "source" })
+  assert(by_source.inherit == "source", "Flows take the colour of the end the chart uses")
+  local _, _, by_target = check_graph("sankey", { color_mode = "target" })
+  assert(by_target.inherit == "target")
+  for _, chart in ipairs({ by_source, by_target }) do
+    for _, flow in ipairs(chart.flows) do assert(not flow.color or flow.color ~= chart.colors[flow[chart.inherit]]) end
+  end
+  local _, focused = check_graph("focus", { pick = "item/iron-plate" })
+  assert(focused.meta.view == "focus" and focused.meta.subject == "item/iron-plate")
+  check_graph("balance", { pick = "item/iron-plate" })
+  check_table("balance", "balance", { pick = "item/iron-plate" })
+  check_table("history", "balance", { pick = "item/iron-plate", bal_mode = "history" })
+
+  -- What each view offers, two buttons to a row.
+  local function offers(expected)
+    if not window().ssk_export then click(bar_button()) end
+    local rows, got = window().ssk_export.inner.rows.children, {}
+    for i = 1, #rows, 3 do
+      local formats = {}
+      for j = 1, 2 do
+        local button = rows[i + j]
+        assert(button.style.width == 120 and LOC(button.tooltip) ~= "" and button.enabled == rows[i + 1].enabled)
+        formats[j] = button.tags.format
+      end
+      got[#got + 1] = rows[i + 1].tags.source .. ":" .. table.concat(formats, "+") .. (rows[i + 1].enabled and "" or "!")
+    end
+    assert(table.concat(got, " ") == expected, "Expected " .. expected .. ", got " .. table.concat(got, " "))
+  end
+  local CHART, GRAPH = "chart:png+sankeymatic", " graph:csv+json"
+  open("sankey"); offers(CHART .. GRAPH)
+  open("focus", { pick = "item/iron-plate" }); offers(CHART .. GRAPH)
+  open("balance", { pick = "item/iron-plate" }); offers(CHART .. GRAPH .. " balance:csv+json")
+  open("balance", { pick = "item/iron-plate", bal_mode = "history" }); offers(CHART .. "! history:csv+json balance:csv+json")
+  open("transfers"); offers(CHART .. "! transfers:csv+json")
+  assert(not Export.run(player, storage.ui[1], "transfers", "png") and not Export.run(player, storage.ui[1], "chart", "sankeymatic"), "Only offered formats run")
+
+  -- One job of each format can run at once, each with its own translations.
+  open("sankey"); click(bar_button()); clear()
+  for _, pair in ipairs({ { "chart", "png" }, { "chart", "sankeymatic" }, { "graph", "csv" }, { "graph", "json" } }) do click(option(pair[1], pair[2])) end
+  assert(storage.exports[1].png and storage.exports[1].sankeymatic and storage.exports[1].csv and storage.exports[1].json and Export.pending(1))
+  click(option("graph", "json"))
+  assert(printed[#printed] == LOC({ "production-flow.export-busy" }))
+  assert_saved(storage.exports, "exports", {})
+  settle()
+  assert(#files == 3 and #shots == 1 and live() == 0 and not Export.pending(1), "Every format finishes")
+  for _, file in ipairs(files) do
+    if file.path:find("%.csv$") then parse(file.data) elseif file.path:find("%.json$") then json(file.data) else matic(file.data) end
+  end
+  clear()
+  for _, pair in ipairs({ { "chart", "sankeymatic" }, { "graph", "json" } }) do click(option(pair[1], pair[2])) end
+  Export.cancel(1); deliver(); tick()
+  assert(not storage.exports and #files == 0, "Cancelling drops every format")
+  game.tick_paused = true; click(option("chart", "sankeymatic")); deliver(); game.tick_paused = nil
+  assert(#files == 1 and not storage.exports, "A paused game still exports text")
+
+  -- Two cells joined by copper cable, one with a name a spreadsheet would run.
+  local Cells = TREQ("scripts.cells")
+  local cells, units, shared, records = storage.production_cells, storage.cell_units, storage.cell_shared_units, {}
+  for id, recipe in ipairs({ "copper-cable", "electronic-circuit" }) do
+    local unit = 996000 + id
+    local machine = { valid = true, type = "assembling-machine", name = "assembling-machine-2", unit_number = unit, surface = player.surface,
+      force = game.forces.player, position = { x = id * 4, y = 80.5 }, crafting_speed = 1, productivity_bonus = 0, products_finished = 0,
+      crafting_progress = 0, bonus_progress = 0, get_recipe = function() return { name = recipe } end }
+    records[id] = { id = id, name = id == 1 and '=Cable, "A"' or "Circuits", surface_index = 1, members = { [unit] = machine },
+      positions = { [unit] = machine.position }, since = game.tick, display_item = false }
+  end
+  storage.production_cells = { next_id = 3, drafts = {}, deletions = {}, records = records }
+  Cells.reindex()
+  open("cells", { cells = { mode = "capacity" } })
+  local cell_rows, cell_nodes, made, used = export_csv("graph"), {}, false, false
+  assert(cell_rows[1].basis == "full_speed" and cell_rows[1].recorded_seconds == "", "Capacity rates are not measurements")
+  for _, row in ipairs(cell_rows) do
+    if row.record == "node" and row.kind == "cell" then cell_nodes[row.id] = row.name end
+    made = made or row.record == "link" and row.from_id == "cell/1" and row.to_id == "item/copper-cable"
+    used = used or row.record == "link" and row.from_id == "item/copper-cable" and row.to_id == "cell/2"
+  end
+  assert(cell_nodes["cell/1"] == '\'=Cable, "A"' and cell_nodes["cell/2"] == "Circuits" and made and used, "Cells Flow lists its cells and the flow between them")
+  clear(); click(option("chart", "png")); settle()
+  assert(#shots == 1 and shots[1].path:find("^production%-flow/cells_") and live() == 0)
+  local _, cell_graph, cell_chart = check_graph("cells", { cells = { mode = "capacity" } })
+  assert(cell_graph.meta.basis == "full_speed" and cell_graph.meta.recorded_seconds == NULL)
+  assert(cell_chart.colors['=Cable, "A"'] and cell_chart.colors.Circuits, "Cells keep their names")
+  offers(CHART .. GRAPH)
+  storage.ui[1].cells.selected = 1
+  UI.refresh(player, false, true)
+  clear(); click(option("chart", "png")); settle()
+  assert(shots[1].path:find("^production%-flow/cells_cell_1_"), "The file names the selected cell")
+  storage.ui[1].cells.view = "map"
+  UI.refresh(player, false, true)
+  if storage.ui[1].cells.view == "map" then
+    assert(not option("chart", "png").enabled and not option("graph", "csv").enabled, "The map has nothing to export")
+  end
+  UI.close(player)
+  storage.production_cells, storage.cell_units, storage.cell_shared_units = cells, units, shared
+
+  local Transfers = TREQ("scripts.transfers")
+  local platform_view = Transfers.platform_view
+  local function cargo(name, count) return { pods = 2, count = count, items = { { name = name, count = count } } } end
+  Transfers.platform_view = function(_, _, _, filters)
+    local place = { surface = player.surface, name = "Nauvis" }
+    if filters.view == "history" then
+      return { platform = { name = "Hub" }, covered_seconds = 60, buckets = {
+        { start_tick = 0, end_tick = 60, loaded = cargo("iron-plate", 100), unloaded = { items = {}, pods = 0 } } } }
+    end
+    local loading, unloading = cargo("iron-plate", 400), cargo("copper-plate", 50)
+    loading.endpoint, unloading.endpoint = place, place
+    return { platform = { name = "Hub" }, covered_seconds = 60, loading = { loading }, unloading = { unloading } }
+  end
+  local flow = parse(Csv.encode(Csv.platform(player, { period = 600, sidx = 1 }), {}))
+  assert(#flow == 2 and flow[1].platform_name == "Hub" and flow[1].direction == "loaded" and flow[1].count == "400"
+    and flow[2].id == "copper-plate" and flow[2].direction == "unloaded")
+  local events, event_header = parse(Csv.encode(Csv.platform(player, { period = 600, sidx = 1, transfers = { view = "history" } }), {}))
+  assert(#events == 1 and events[1].end_tick == "60" and event_header[4] == "start_tick")
+  Transfers.platform_view = platform_view
+  local shipments = parse(Csv.encode(Csv.shipments({ seconds = 60, records = {
+    { key = "7", method = "rocket", direction = "out", status = "done", tick = 10, arrival_tick = 40, sent = { { name = "iron-plate", count = 5 }, { name = "iron-plate", count = 2 } },
+      received = { { name = "iron-plate", count = 6 } } },
+    { key = "8", method = "rocket", direction = "out", status = "sent", tick = 20, sent = { { name = "copper-plate", quality = "rare", count = 1 } } },
+  } }, { period = 600, sidx = 1 }), {}))
+  assert(#shipments == 2 and shipments[1].sent == "7" and shipments[1].received == "6", "Stacks of one item share a row")
+  assert(shipments[2].received == "" and shipments[2].quality == "rare", "An unobserved side stays empty")
+
+  UI.close(player)
+  Export.cancel_all()
+  Sampler.rates, Sampler.history_sources = saved.rates, saved.sources
+  game.take_screenshot, helpers.write_file, rendering.draw_sprite = saved.shot, saved.write, saved.sprite
+  helpers.table_to_json = table_to_json
+  rendering.draw_rectangle, rendering.draw_polygon, rendering.draw_text = saved.rect, saved.polygon, saved.text
+  player.print, player.request_translations, player.connected = saved.print, saved.request, saved.connected
+  settings.startup["ssk-chart-renderer"].value = saved.renderer
+  player.surface.valid = surface_valid
+  game.tick, storage.ui[1], WRITES = saved.tick, saved.ui, saved.writes
+  print("EXPORT PASS: CSV, JSON and SankeyMATIC text, file names, image limits, drawing lifecycle, player targeting and flyout")
+end

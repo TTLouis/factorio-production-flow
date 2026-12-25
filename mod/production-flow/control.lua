@@ -15,6 +15,7 @@ local CellRail = require("scripts.cell_rail")
 local CellCapacity = require("scripts.cell_capacity")
 local Mining = require("scripts.mining_details")
 local CellTips = require("scripts.cell_tips")
+local Export = require("scripts.export")
 
 local STATS_EVERY = 60
 local UI_REFRESH_STRIDE, UI_REFRESH_SLOTS = 6, 50 -- One pass per player every 300 ticks.
@@ -91,6 +92,7 @@ end
 script.on_init(function() setup(true) end)
 script.on_configuration_changed(function()
   Mining.invalidate()
+  Export.cancel_all()
   setup(true)
   UI.sanitize_saved_states()
   ForceScope.each(Cells.prune_transport_adjustments)
@@ -106,11 +108,13 @@ script.on_event(defines.events.on_player_controller_changed, function(e)
 end)
 
 script.on_event(defines.events.on_player_removed, function(e)
+  Export.cancel(e.player_index)
   UI.on_player_removed(e.player_index)
   ForceScope.each(Cells.on_player_removed, e.player_index)
 end)
 
 script.on_event(defines.events.on_player_left_game, function(e)
+  Export.cancel(e.player_index)
   UI.on_player_left(e.player_index)
 end)
 
@@ -238,6 +242,7 @@ if track_cargo then
 end
 
 script.on_event(defines.events.on_pre_surface_deleted, function(e)
+  Export.on_surface_deleted(e.surface_index)
   UI.on_chart_surface_deleted(e.surface_index)
   ForceScope.each(Sampler.on_surface_deleted, e.surface_index)
   ForceScope.each(Cells.on_surface_deleted, e.surface_index)
@@ -267,6 +272,7 @@ script.on_event(defines.events.on_tick, function(e)
   if se_rockets_active then SERockets.on_tick(e.tick) end
   if se_cannons_active then SECannons.on_tick(e.tick) end
   UI.step_chart_draws(e.tick)
+  Export.on_tick()
 end)
 
 script.on_nth_tick(STATS_EVERY, function(e) ForceScope.each(Sampler.on_stats, e.tick) end)
@@ -291,7 +297,9 @@ on_player_event(defines.events.on_gui_switch_state_changed, function(e) UI.on_sw
 on_player_event(defines.events.on_gui_elem_changed, function(e) UI.on_elem_changed(e) end)
 on_player_event(defines.events.on_gui_text_changed, function(e) UI.on_text_changed(e) end)
 on_player_event(defines.events.on_gui_confirmed, function(e) UI.on_confirmed(e) end)
-on_player_event(defines.events.on_string_translated, function(e) Cells.on_string_translated(e); UI.on_string_translated(e) end)
+on_player_event(defines.events.on_string_translated, function(e)
+  if Export.on_string_translated(e) then return end
+  Cells.on_string_translated(e); UI.on_string_translated(e) end)
 on_player_event(defines.events.on_gui_selected_tab_changed, function(e) UI.on_tab_changed(e) end)
 on_player_event(defines.events.on_gui_selection_state_changed, function(e) UI.on_selection(e) end)
 on_player_event(defines.events.on_gui_value_changed, function(e) UI.on_value_changed(e) end)

@@ -323,4 +323,5 @@ dofile(TESTDIR .. "/mining_graph_test.lua")
 -- Return overlays share the Full Sankey zoom transform.
 dofile(TESTDIR .. "/return_zoom_test.lua")
 dofile(TESTDIR .. "/chart_multitick_test.lua")(handlers, root)
+dofile(TESTDIR .. "/export_test.lua")(handlers)
 print("ALL OK")

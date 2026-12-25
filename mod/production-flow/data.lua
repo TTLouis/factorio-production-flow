@@ -29,6 +29,11 @@ for _, page in ipairs({{"left","PAGEUP"},{"right","PAGEDOWN"}}) do
     localised_name={"", {"production-flow.ui-full-sankey"}, " · ", {"production-flow.sankey-page-"..page[1]}},
     block_modifiers=true, consuming="none"}
 end
+-- Exported images draw their text at up to twice its size in the window.
+for name, font in pairs({ ["ssk-export"] = { "default", 24 }, ["ssk-export-bold"] = { "default-bold", 24 },
+    ["ssk-export-title"] = { "default-bold", 36 } }) do
+  protos[#protos + 1] = { type = "font", name = name, from = font[1], size = font[2] }
+end
 -- Thin returns need a lighter version of the source hue against the chart.
 for color = 1, palette.count do
   local rgb = palette.rgb(color)

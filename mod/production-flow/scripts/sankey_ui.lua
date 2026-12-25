@@ -1011,6 +1011,58 @@ local function highlight(st, key, mining_hover)
   return chain
 end
 
+-- Colour, rate and heading rules shared by the window's chart and its PNG export.
+local function ribbon_color(us, link)
+  local src, dst = link.a, link.b
+  if src.kind == "folded" then return src.color end
+  if dst.kind == "folded" then return dst.color end
+  local endpoint
+  if link.mining then
+    endpoint = dst
+  elseif src.is_cell or dst.is_cell then
+    endpoint = src.is_cell and dst or src
+  else
+    endpoint = us.color_mode ~= "source" and dst or src
+  end
+  return endpoint.color or endpoint.ginfo.color
+end
+
+local function selected_usage(us, n)
+  return not n.transport and us.neighborhood and n.selected_usage or nil
+end
+
+local function node_rate(L, us, n)
+  if n.transport then return Loc.join(fmt(n.transport.rate), " ", Loc("history-items-s")) end
+  if n.mining then return Loc.join(fmt(n.mining_rate), " ", units(n)) end
+  local usage = selected_usage(us, n)
+  if usage then return Loc.join(fmt(usage), " ", units(L.nodes[us.focus])) end
+  if n.folded_rate then
+    return n.flow_kind == "mixed" and Loc("rate-per-second", fmt(n.folded_rate))
+      or Loc("history-formatted", fmt(n.folded_rate), units(n))
+  end
+  return n.rate_line or n.caption and n.context or n.kind == "recipe" and Loc("machine-status-recipe")
+    or Loc.join(fmt((n.prod > 0) and n.prod or n.cons), " ", units(n))
+end
+
+local function column_heading(L, us, t, ci)
+  if t == L.mining_column then return Loc("mining-flow-heading") end
+  if us.neighborhood then
+    local center = L.center_ci or 2
+    local material = us.focus and localised_name({key=us.focus,kind=us.focus:match("^(%a+)/")}) or Loc("sankey-selected-material")
+    return ci == center and Loc("sankey-selected-material-2") or ci > center and Loc("uses-material-heading", material)
+      or ci == center - 1 and Loc("sankey-materials") or Loc("sankey-inputs-2", (center - ci))
+  end
+  return L.column_labels and L.column_labels[t] or View.tier_label(t)
+end
+
+local function cell_inputs(n)
+  if not n.return_fins then return n.fins end
+  local segments = {}
+  for _, sg in ipairs(n.fins) do segments[#segments + 1] = sg end
+  for _, sg in ipairs(n.return_fins) do segments[#segments + 1] = sg end
+  return segments
+end
+
 local RETURN_MARKER_SIZE = 12
 local RETURN_MARKER_SPACING = RETURN_MARKER_SIZE * 5
 local RETURN_ARROW_SIZE = 14
@@ -1109,6 +1161,10 @@ local function draw_return(L, late, width, show_markers, zoom, overview_returns,
           or { ssk_loop_return = route.recipe or origin.key } },
       font = "default-small" }
 end
+
+-- The PNG export draws the same layout without the window's GUI elements.
+SK.chart = { name = localised_name, sprite = sprite_for, base_key = base_key, color = ribbon_color, rate = node_rate,
+  usage = selected_usage, heading = column_heading, cell_inputs = cell_inputs, returns = draw_return }
 
 local function chart_selection(us)
   return us.sel or (us.view == "focus" and us.focus or nil)
@@ -1306,20 +1362,6 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   end
 
   -- 2. Shared route primitives; backend selection cannot change the route.
-  local function ribbon_color(link)
-    local src, dst = link.a, link.b
-    if src.kind == "folded" then return src.color end
-    if dst.kind == "folded" then return dst.color end
-    local endpoint
-    if link.mining then
-      endpoint = dst
-    elseif src.is_cell or dst.is_cell then
-      endpoint = src.is_cell and dst or src
-    else
-      endpoint = us.color_mode ~= "source" and dst or src
-    end
-    return endpoint.color or endpoint.ginfo.color
-  end
   local function ribbon(l, xa, xb, color)
     local route = Geometry.route(l, xa, xb, l.y1, l.y2)
     local link = l.link or l
@@ -1366,14 +1408,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
   local function segment(sg)
     local x1 = sg.a.kind == "via" and sg.a.x or sg.a.x + (sg.a.width or View.NODE_W)
     if sg.b.x > x1 then
-      ribbon(sg, x1, sg.b.x, ribbon_color(sg.link))
+      ribbon(sg, x1, sg.b.x, ribbon_color(us, sg.link))
       count = count + 1
     end
   end
   local function link(l)
     local x1, x2 = l.a.x + View.NODE_W, l.b.x
     if x2 > x1 then
-      ribbon(l, x1, x2, ribbon_color(l))
+      ribbon(l, x1, x2, ribbon_color(us, l))
       count = count + 1
     end
   end
@@ -1484,18 +1526,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         tip[#tip + 1] = Loc("sankey-members", Loc.join_list(parts, " "))
       end
       local details = Loc.join_list(tip, "\n")
-      local shown = (n.prod > 0) and n.prod or n.cons
-      local rate = n.rate_line or n.caption and n.context or n.kind == "recipe" and Loc("machine-status-recipe") or (Loc.join(fmt(shown), " ", units(n)))
-      if n.folded_rate then
-        rate = n.flow_kind == "mixed" and Loc("rate-per-second", fmt(n.folded_rate))
-          or Loc("history-formatted", fmt(n.folded_rate), units(n))
-      end
-      local usage = not n.transport and us.neighborhood and n.selected_usage
-      if usage then
-        local material=L.nodes[us.focus]
-        rate=Loc.join(fmt(usage), " ", units(material))
-        details=Loc("sankey-consumes-selected", display_name(material), rate, details)
-      end
+      local rate = node_rate(L, us, n)
+      local usage = selected_usage(us, n)
+      if usage then details=Loc("sankey-consumes-selected", display_name(L.nodes[us.focus]), rate, details) end
       local tooltip = { "", rt(sprite_for(n)), " ", localised_name(n), "\n", rate }
       if n.folded_members then
         if n.flow_kind == "mixed" then tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
@@ -1559,11 +1592,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if n.transport then
         tooltip=transport_tooltip(n.transport,true)
         details=tooltip
-        rate=Loc.join(fmt(n.transport.rate)," ",Loc("history-items-s"))
       elseif n.mining then
         tooltip = mining_tooltip(n, L.seconds)
         details = tooltip
-        rate = Loc.join(fmt(n.mining_rate), " ", units(n))
       end
       local function node_bar(x, y, width, height, color, caption, tags)
         local bar
@@ -1600,20 +1631,14 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
             local sprite = sprite_for(material)
             local band_tip = tooltips[link] or ribbon_tooltip(link, recipe_icons)
             local tags = { ssk_sk = "node", key = n.key, part = "bar", side = side, cell_material = sprite }
-            node_bar(x, center - height / 2, half, height, ribbon_color(link), band_tip, tags)
+            node_bar(x, center - height / 2, half, height, ribbon_color(us, link), band_tip, tags)
             local size = View.CELL_ICON
             late[#late + 1] = { x + (half - size) / 2, center - size / 2, size, size,
               { type = "sprite-button", style = "slot_button", sprite = sprite, tooltip = band_tip, raise_hover_events = true,
                 tags = { ssk_sk = "node", key = n.key, part = "icon", side = side, cell_material = sprite } }, fill = true }
           end
         end
-        local in_segs = n.fins
-        if n.return_fins then
-          in_segs = {}
-          for _, sg in ipairs(n.fins) do in_segs[#in_segs + 1] = sg end
-          for _, sg in ipairs(n.return_fins) do in_segs[#in_segs + 1] = sg end
-        end
-        stack(in_segs, "inputs", n.x)
+        stack(cell_inputs(n), "inputs", n.x)
         stack(n.fouts, "outputs", n.x + half)
         local label_w = L.label_w[n.ci]
         -- The name opens the cell: entered whole when it has subdivisions.
@@ -1686,15 +1711,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
 
   -- 4. column headers
   local function header(t, ci)
-    local heading = L.column_labels and L.column_labels[t] or View.tier_label(t)
-    if t == L.mining_column then
-      heading = Loc("mining-flow-heading")
-    elseif us.neighborhood then
-      local center = L.center_ci or 2
-      local material=us.focus and localised_name({key=us.focus,kind=us.focus:match("^(%a+)/")}) or Loc("sankey-selected-material")
-      heading = ci == center and Loc("sankey-selected-material-2") or ci > center and Loc("uses-material-heading", material)
-        or ci == center - 1 and Loc("sankey-materials") or Loc("sankey-inputs-2", (center - ci))
-    end
+    local heading = column_heading(L, us, t, ci)
     late[#late + 1] = { cx[ci], 6, (us.neighborhood or L.column_labels) and L.label_w[ci] or 60, us.neighborhood and 40 or 18,
       { type = "label", caption = heading, tooltip=heading, tags={ssk_column=us.neighborhood and ci>(L.center_ci or 2) and "uses" or "other"} },
       single_line=not us.neighborhood, font = "default-small-bold", color = { 0.6, 0.6, 0.6 } }
@@ -3059,6 +3076,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     if layout_changed then us.layout_snapshot = nil end
     us.chart_layout_width, us.chart_layout_height = layout_w, layout_height
   end
+  -- An exported image lays the chart out for the same space as the window.
+  us.export_width, us.export_height = layout_w, layout_height
   local defer = staged and full_chart and not game.tick_paused
     and {nodes=DRAW_NODE_THRESHOLD, links=DRAW_LINK_THRESHOLD}
   local L, model, unchanged = View.build(player, us, layout_w, layout_height, source,
