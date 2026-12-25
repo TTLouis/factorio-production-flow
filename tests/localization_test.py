@@ -126,7 +126,8 @@ class LocalizationTests(unittest.TestCase):
 
     def test_simplified_chinese_rate_units_and_terminology(self):
         chinese = read_catalog(MOD / 'locale/zh-CN/locale.cfg')
-        self.assertFalse(any('/s' in value or '/min' in value for value in chinese.values()))
+        values = [value.replace('/sankey', '') for value in chinese.values()]  # chat command, not a rate
+        self.assertFalse(any('/s' in value or '/min' in value for value in values))
         for key, term in [('unit-fluid-rate', '流体/秒'), ('rate-per-second', '__1__/秒'),
                           ('groups-default-vulcanus', '祝融星'), ('groups-default-fulgora', '雷神星'),
                           ('groups-default-gleba', '句芒星'), ('groups-default-aquilo', '玄冥星'),

@@ -5,10 +5,11 @@ local CellsUI = require("scripts.cells_ui")
 local CellIntervalUI = require("scripts.cell_train_interval_ui")
 local RailUI = require("scripts.cell_rail_ui")
 local CellOutlines = require("scripts.cell_outlines")
--- Top-left toolbar button + main window.
+-- Toolbar button (top left, shortcut bar, both or none) + main window.
 -- Tabs: Balance · Focus · Cells · Full Sankey · Transfers.
 
 local mod_gui = require("mod-gui")
+local SHORTCUT = require("shared.window_shortcut")
 local Sampler = require("scripts.sampler")
 local SK = require("scripts.sankey_ui")
 local BalanceUI = require("scripts.balance_ui")
@@ -118,11 +119,45 @@ end
 ---------------------------------------------------------------------------
 -- toolbar button
 ---------------------------------------------------------------------------
+-- mod_gui.get_button_flow creates its frame when missing, so look it up directly.
+-- Other mods share that frame: drop it only when our button was the last one.
+local function remove_top_button(player)
+  local top = player.gui.top
+  local frame = top.mod_gui_top_frame
+  local flow = top.mod_gui_button_flow or (frame and frame.mod_gui_inner_frame)
+  local button = flow and flow.ssk_toggle
+  if not button then return end
+  button.destroy()
+  if frame and flow.parent == frame and #flow.children == 0 and #frame.children == 1 then frame.destroy() end
+end
+
+local function sync_shortcut(player)
+  if player.set_shortcut_toggled then player.set_shortcut_toggled(SHORTCUT, UI.is_open(player)) end
+end
+
 function UI.ensure_button(player)
-  local flow = mod_gui.get_button_flow(player)
-  if flow.ssk_toggle then flow.ssk_toggle.destroy() end
-  flow.add { type = "sprite-button", name = "ssk_toggle", sprite = "ssk-icon", enabled = true,
-             style = mod_gui.button_style, tooltip = Loc("ui-production-flow") }
+  local setting = player.mod_settings["ssk-button-placement"]
+  local placement = setting and setting.value or "top-left"
+  if placement == "top-left" or placement == "both" then
+    local flow = mod_gui.get_button_flow(player)
+    local old = flow.ssk_toggle
+    local index = old and old.get_index_in_parent()
+    if old then old.destroy() end
+    flow.add { type = "sprite-button", name = "ssk_toggle", sprite = "ssk-icon", enabled = true, index = index,
+               style = mod_gui.button_style, tooltip = Loc("ui-production-flow") }
+  else
+    remove_top_button(player)
+  end
+  if not player.set_shortcut_available then return end
+  local in_bar = placement == "shortcut-bar" or placement == "both"
+  if in_bar then
+    -- Unlocking docks the shortcut. Availability is per player, so teammates who
+    -- did not choose it can only see it greyed out.
+    local unlock = player.force.technologies[SHORTCUT]
+    if unlock and not unlock.researched then unlock.researched = true end
+  end
+  player.set_shortcut_available(SHORTCUT, in_bar)
+  sync_shortcut(player)
 end
 
 ---------------------------------------------------------------------------
@@ -535,6 +570,7 @@ function UI.close(player)
     Canvas.clear(player.index)
     f.destroy()
   end
+  sync_shortcut(player)
 end
 
 function UI.sanitize_saved_states()
@@ -677,6 +713,7 @@ function UI.open(player, size)
 
   if size then f.location = { 8, 8 } else f.auto_center = true end
   player.opened = f
+  sync_shortcut(player)
   UI.refresh(player, false, true)
 end
 
@@ -704,6 +741,7 @@ end
 function UI.is_open(player) return player.gui.screen[WIN] ~= nil end
 
 function UI.on_player_joined(player)
+  UI.ensure_button(player)
   if not UI.is_open(player) then return end
   local tab = content(player, "sankey")
   local us = storage.ui and storage.ui[player.index]

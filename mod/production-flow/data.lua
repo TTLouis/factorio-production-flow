@@ -159,6 +159,7 @@ data.raw["gui-style"].default.ssk_rate_card_scroll = {
 }
 
 local cell_selection = require("shared.cell_selection")
+local window_shortcut = require("shared.window_shortcut")
 local cell_description = {"", {"production-flow.cells-tool-description"}, "\n", {"production-flow.cells-tips-link"}}
 data:extend {{
   type = "selection-tool",
@@ -195,6 +196,35 @@ data:extend {{
   icon_size = 64,
   small_icon = "__production-flow__/graphics/icon.png",
   small_icon_size = 64,
+}, {
+  -- A shortcut disabled with set_shortcut_available stays on the bar, greyed out.
+  -- Only a shortcut that was never unlocked is absent, so this hidden technology
+  -- keeps the default bar unchanged until a player chooses the button there.
+  type = "technology",
+  name = window_shortcut,
+  localised_name = {"production-flow.ui-production-flow"},
+  localised_description = {"production-flow.control-toggle-the-production-flow-window"},
+  icon = "__production-flow__/graphics/icon.png",
+  icon_size = 64,
+  hidden = true,
+  hidden_in_factoriopedia = true,
+  enabled = false,
+  effects = {},
+  unit = { count = 1, time = 1, ingredients = {} },
+}, {
+  type = "shortcut",
+  name = window_shortcut,
+  localised_name = {"production-flow.ui-production-flow"},
+  localised_description = {"production-flow.control-toggle-the-production-flow-window"},
+  order = "d[wires]-y[production-flow]",
+  action = "lua",
+  toggleable = true,
+  technology_to_unlock = window_shortcut,
+  -- Its own glyph: the cell shortcut already uses icon.png on the same bar.
+  icon = "__production-flow__/graphics/shortcut-x56.png",
+  icon_size = 56,
+  small_icon = "__production-flow__/graphics/shortcut-x24.png",
+  small_icon_size = 24,
 }, {
   -- Clicking outside the saved-cells list closes it. Never consumes the click.
   type = "custom-input",
