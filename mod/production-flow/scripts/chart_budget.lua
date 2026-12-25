@@ -29,7 +29,7 @@ function Budget.apply(nodes, links, returns, chart, remap, fluid_scale, automati
   for _ in pairs(links) do link_count = link_count + 1 end
   for _, route in ipairs(returns) do link_count = link_count + #route.sources + #route.targets - 1 end
   local limit = {
-    nodes = count, links = link_count, bypass = not automatic and Budget.bypassed(),
+    nodes = count, links = link_count, bypass = chart.every_node == true or not automatic and Budget.bypassed(),
     oversized = count > Budget.nodes or link_count > Budget.links,
   }
   if not limit.oversized or limit.bypass then return limit, returns end

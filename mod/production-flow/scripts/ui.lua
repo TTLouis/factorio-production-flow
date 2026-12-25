@@ -27,6 +27,8 @@ local SERockets = require("scripts.se_rockets")
 local SELogisticsUI = require("scripts.se_logistics_ui")
 local TransportHistoryUI = require("scripts.transport_history_ui")
 local TransferPanels = require("scripts.se_transfer_panels")
+local Export = require("scripts.export")
+local ExportUI = require("scripts.export_ui")
 
 local UI = {}
 local TAB_CAPTIONS = { balance = Loc("ui-balance"), focus = Loc("ui-focus"), cells = Loc("cells-tab"), sankey = Loc("ui-full-sankey"), transfers = Loc("help-transfers") }
@@ -491,6 +493,13 @@ local function switch_balance_cell_scope(player, us, option, enabled)
   elseif us.bal_cell_capacity then swap_balance_selection(us) end
 end
 
+local function chart_settings_open(us)
+  for _, s in pairs({ us, us.fx, us.bal_fx, us.cells and us.cells.chart }) do
+    if s.settings_open then return true end
+  end
+  return us.bal_settings_open == true
+end
+
 -- full = rebuild the Sankey tab from scratch (otherwise its scroll position is kept)
 -- full = "show" is for arriving at a tab: a finished Full Sankey that still
 -- matches is shown at once, and updates behind it when it is out of date.
@@ -529,6 +538,10 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   update_header(player,us)
   RateCard.refresh(player, us, full or due ~= nil, not only_auto)
+  -- Chart settings use the same corner of the window.
+  local frame = window(player)
+  if chart_settings_open(us) then ExportUI.close(frame)
+  else ExportUI.sync(frame, us) end
   if id == "cells" then
     us.cells = us.cells or {}
     us.cells.chart = us.cells.chart or {}
@@ -613,6 +626,7 @@ function UI.close(player, destroy)
   SK.cancel_draw(player.index)
   if open and keep then
     -- Dismiss everything that floats over the tabs while its controls are reachable.
+    ExportUI.close(open)
     close_balance_settings(player, us)
     close_chart_settings(us)
     SK.close_flyouts(content(player, "sankey").ssk_chart)
@@ -791,8 +805,8 @@ function UI.open(player, size)
   local drag = tb.add { type = "empty-widget", style = "draggable_space_header", ignored_by_interaction = true }
   drag.style.horizontally_stretchable = true
   drag.style.height = 24
-  local function action_button(sprite, tooltip, tag)
-    tb.add { type = "sprite-button", style = "frame_action_button", enabled = tag ~= "cells" or not ForceScope.spectator(player), sprite = sprite,
+  local function action_button(sprite, tooltip, tag, name)
+    tb.add { type = "sprite-button", name = name, style = "frame_action_button", enabled = tag ~= "cells" or not ForceScope.spectator(player), sprite = sprite,
       tooltip = tooltip, tags = { ssk_ui = tag } }
   end
   tb.style.vertical_align = "center"
@@ -824,6 +838,7 @@ function UI.open(player, size)
   history.style.left_margin,history.style.right_margin=8,8
   action_button("utility/list_view", Loc("cells-title"), "cells")
   action_button("utility/questionmark", Loc("ui-help-controls-calculations-stock-alerts-and-chart"), "help")
+  action_button("utility/export", Loc("export-button-help"), "export", "ssk_export_button")
   action_button("utility/refresh", Loc("ui-refresh"), "refresh")
   action_button("utility/close", Loc("help-close"), "close")
 
@@ -930,6 +945,11 @@ sync_scroll_thumbs = function(player)
     return
   end
   local frame = window(player)
+  -- These invisible grips sit above the window and would take the flyout's clicks.
+  if ExportUI.is_open(frame) then
+    clear_scroll_thumbs(player)
+    return
+  end
   local scale = player.display_scale
   local function px(size) return math.floor(size * scale) end
   local location = frame.location
@@ -1136,6 +1156,7 @@ local function switch_tab(player, us, id)
   SK.cancel_draw(player.index)
   MaterialPicker.close(player)
   close_inspectors(player)
+  ExportUI.close(window(player))
   if close_chart_settings(us) and us.tab_id == "sankey" then
     SK.close_flyouts(content(player, "sankey").ssk_chart)
   end
@@ -1322,6 +1343,17 @@ function UI.on_click(e)
   elseif a == "help" or a == "transfer_help" or (a == "cell_create_help" and us.tab_id == "cells") then
     close_inspectors(player)
     Help.open(player, a == "cell_create_help" and "cells" or us.tab_id == "transfers" and "transfers" or nil, el.tags.section)
+  elseif a == "export" then
+    local frame = window(player)
+    if frame and not ExportUI.close(frame) then
+      MaterialPicker.close(player)
+      close_balance_settings(player, us)
+      if close_chart_settings(us) then UI.refresh(player, false, false, true) end
+      ExportUI.open(frame, us)
+    end
+    sync_scroll_thumbs(player)
+  elseif a == "export_file" then
+    if Export.run(player, us, el.tags.source, el.tags.format) then ExportUI.working(player) end
   elseif a == "help_close" then Help.close(player);player.opened=window(player)
   elseif a == "watch" or a == "machine_status" then
     local material = chart.focus
@@ -1792,6 +1824,11 @@ function UI.on_closed(e)
     end
     if player.gui.screen.ssk_help then
       Help.close(player);player.opened=window(player)
+      return true
+    end
+    if ExportUI.close(e.element) then
+      player.opened = e.element
+      sync_scroll_thumbs(player)
       return true
     end
     local us = ustate(player.index)

@@ -527,6 +527,59 @@ tab switches, hiding, reloading, expiry, cleanup interrupted by a save, and an
 upgrade and downgrade of the mod. Add `--perf` for update-time comparisons of
 hidden and destroyed windows. That mode needs no other Factorio instance running.
 
+## Graph and table exports
+
+The title bar's Export button opens a flyout (`scripts/export_ui.lua`) with the
+exports the open view supports, one row per source of data and one button per
+format. `scripts/export.lua` runs them:
+
+- **PNG:** `scripts/export_scene.lua` turns a finished chart layout into plain
+  drawing operations. A job in `storage.exports` draws them over several ticks
+  as rendering objects on the hidden `ssk-canvas` surface, calls
+  `take_screenshot` with `by_player`, keeps the drawing for 60 ticks and then
+  destroys it. The region starts at y = 8192, away from the live charts, and is
+  visible only to the exporting player. No chunks are generated there.
+- **CSV:** `scripts/export_csv.lua` builds the table. Names are translated for
+  the exporting player first, then the file is written in one call with
+  `for_player`. The two formats below write the same tables the same way.
+- **JSON:** `scripts/export_json.lua` writes `production-flow-graph` or
+  `production-flow-table`, version 1. A graph link's `source` and `target` are
+  positions in `nodes`. Use them rather than `id`, because a chart can show one
+  material twice. Fields without a value are `null`. The file is assembled as
+  text, with the engine's encoder escaping each string: it keeps the field
+  order, the CSV's six decimals, and empty lists as `[]`. Raise the version when
+  a field changes meaning or goes away.
+  A forward link's rate counts what its source supplies. A return from a
+  reversing recipe counts the product instead and repeats it for every
+  ingredient, so do not add those up. `unit` always matches the rate.
+- **SankeyMATIC:** `scripts/export_sankeymatic.lua` writes text for
+  sankeymatic.com/build. Names lose the characters its syntax uses, and nodes
+  that share a name also show their id. The builder cannot draw loops, so return
+  flows are comments.
+
+Every peer runs the same job. Only the exporting player's machine writes a file,
+so a headless server never does. Leaving the game, changing the mod
+configuration or deleting the chart surface drops the job and its drawing.
+
+Factorio limits a screenshot to 16384 px per side, or 8192 px with
+antialiasing. Exports use zoom 2 with antialiasing up to 4096 px per side.
+Larger charts drop antialiasing first and then zoom.
+
+`tests/export_test.lua` covers the rules offline. For a native check, run:
+
+```powershell
+python tests/export_native.py
+python tests/export_native.py --source-ref HEAD
+python tests/export_native.py --multiplayer --cases sankey balance
+```
+
+The runner loads a private copy of a save from the workspace `test-saves/`
+library (`--save` and `--mods` select another), uses its recorded production,
+runs every export and validates the files. SankeyMATIC files are read with that
+site's own line patterns, and the text formats are compared with each other. `--source-ref` captures
+the same windows from an earlier build. `--multiplayer` starts a headless server
+and one client and requires that the server writes no files.
+
 ## Chest stock and UPS stress tests
 
 `python tests/stock_stress.py --open --save PATH_TO_COPIED_SPACE_AGE_SAVE`

@@ -341,6 +341,14 @@ end
 -- selected period; Capacity shows every member running at full speed.
 function UI.mode(state) return state.mode == "capacity" and "capacity" or "measured" end
 
+-- The Flow chart's graph, for the window and for exports.
+function UI.graph(state)
+  local graph = Flow.build(state.selected, { mode = UI.mode(state), period = state.period, surface = state.sidx, scope = state.scope })
+  graph.chart_zoom = true
+  state.chart.split_raw, state.chart.is_cell_chart = false, true
+  return graph
+end
+
 -- Shows a cell from anywhere in the tree. A cell with subdivisions is entered
 -- and shown whole; any other cell is shown inside its parent. nil shows All.
 function UI.navigate(state, id)
@@ -733,8 +741,7 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     return
   end
   local mode = UI.mode(state)
-  local graph = Flow.build(state.selected, { mode = mode, period = state.period, surface = state.sidx, scope = state.scope })
-  graph.chart_zoom = true
+  local graph = UI.graph(state)
   local right = views.ssk_cell_chart
   local bar = right.ssk_cell_toolbar
   bar.ssk_cell_title.ssk_cell_heading.caption = state.selected and cell_name(state.selected) or Loc("cells-all")
@@ -751,7 +758,6 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     or Loc("cells-flow-empty")
   local chart = state.chart
   if chart.show_labels == nil then chart.show_labels = true end
-  chart.split_raw, chart.is_cell_chart = false, true
   local changed = state.rendered_selection ~= state.selected
   state.rendered_selection = state.selected
   local body = right.ssk_cell_body
