@@ -16,6 +16,7 @@ local CellCapacity = require("scripts.cell_capacity")
 local Mining = require("scripts.mining_details")
 local CellTips = require("scripts.cell_tips")
 
+local WINDOW_SHORTCUT = require("shared.window_shortcut")
 local STATS_EVERY = 60
 local UI_REFRESH_STRIDE, UI_REFRESH_SLOTS = 6, 50 -- One pass per player every 300 ticks.
 
@@ -132,6 +133,10 @@ script.on_event(defines.events.on_force_created, function(e)
 end)
 
 script.on_event(defines.events.on_runtime_mod_setting_changed, function(e)
+  if e.setting == "ssk-button-placement" and e.player_index then
+    local player = game.get_player(e.player_index)
+    if player then UI.ensure_button(player) end
+  end
   if e.setting == "ssk-live-sankey-overview" and e.player_index then
     local player = game.get_player(e.player_index)
     if player then UI.on_sankey_viewport_setting_changed(player) end
@@ -284,6 +289,10 @@ end)
 on_player_event(defines.events.on_gui_click, function(e)
   if not (e.element and e.element.valid) then return end
   if UI.on_click(e) then return end
+end)
+
+on_player_event(defines.events.on_lua_shortcut, function(e)
+  if e.prototype_name == WINDOW_SHORTCUT then UI.toggle(game.get_player(e.player_index)) end
 end)
 
 on_player_event(defines.events.on_gui_checked_state_changed, function(e) UI.on_checked(e) end)

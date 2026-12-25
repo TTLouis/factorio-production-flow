@@ -37,6 +37,10 @@ the layout of dense charts are still being refined.
   unrelated nodes and flows. The card keeps recent history visible after the
   bar drops out of the current period.
 
+The button that opens the window sits at the top left. Under **Settings → Mod
+settings → Per player**, **Production Flow button** can move it to the shortcut
+bar at the bottom of the screen, show both, or hide it (`/sankey` still works).
+
 Open **Tips and tricks → Production Flow** for animated lessons on creating
 cells and subdivisions and linking train stops and buffers. The same section
 has guides to the production charts and the Transfers tab for your game setup.

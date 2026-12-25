@@ -104,6 +104,13 @@ ignored stages, and leave the live profile and source saves untouched. The Lua
 suite additionally checks Transfer hover geometry, target reuse and hidden
 targets at fractional scales, and normal-window native checks cover indexed GUI insertion.
 
+`python tests/button_placement_native.py` checks the per-player **Production Flow
+button** setting. It captures the unchanged `HEAD` build and the working tree in
+every mode, upgrades a `HEAD` save, and checks two players in a simulation. Factorio
+greys out an unavailable shortcut but keeps it on the bar. The hidden
+`ssk-toggle-window` technology keeps it off the bar entirely until someone on the
+team chooses it; `LuaPlayer.set_shortcut_available` then applies per player.
+
 Run `python tests/cells_native.py` to validate manual production cell selection
 on a disposable vanilla map. The fixture dispatches registered handlers with
 native entities and GUI elements, checks that saving and replacing membership

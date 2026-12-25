@@ -150,7 +150,9 @@ right sound.
     `__core__/graphics/gui-new.png` inside a `tool_button`. The chart settings
     gear (`ssk-gear`) is a 32 px crop of the side-menu gear from
     `__core__/graphics/side-menu-buttons.png`, tinted dark because the original
-    is drawn light for dark buttons.
+    is drawn light for dark buttons. The shortcut bar button (`shortcut-x56.png`,
+    `shortcut-x24.png`, made by `tools/gen_shortcut_icon.py`) uses vanilla's dark
+    shortcut glyph style, so it differs from the coloured cell shortcut beside it.
 11. **Developer detail stays behind the "Show development tools" setting.** Chart
     statistics, scan cadence, machine counts and legend lines that Help already
     explains are hidden from normal players.

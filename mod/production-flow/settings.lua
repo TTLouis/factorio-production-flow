@@ -48,6 +48,14 @@ data:extend({
     order = "d",
   },
   {
+    type = "string-setting",
+    name = "ssk-button-placement",
+    setting_type = "runtime-per-user",
+    default_value = "top-left",
+    allowed_values = {"top-left", "shortcut-bar", "both", "none"},
+    order = "a",
+  },
+  {
     type = "int-setting",
     name = "ssk-min-ribbon-px",
     setting_type = "runtime-per-user",
