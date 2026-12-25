@@ -353,7 +353,7 @@ function M.on_closed(player, element)
   if not ((screen[STATUS] or screen[PREVIEW]) and element and element.valid) then return false end
   if element.name ~= MAIN and element.name ~= STATUS and element.name ~= PREVIEW then return false end
   if screen[PREVIEW] then close_preview(player) else M.close(player) end
-  if screen[MAIN] then player.opened = screen[MAIN] end
+  if screen[MAIN] and screen[MAIN].visible ~= false then player.opened = screen[MAIN] end
   return true
 end
 

@@ -30,8 +30,16 @@ local TransferPanels = require("scripts.se_transfer_panels")
 local UI = {}
 local TAB_CAPTIONS = { balance = Loc("ui-balance"), focus = Loc("ui-focus"), cells = Loc("cells-tab"), sankey = Loc("ui-full-sankey"), transfers = Loc("help-transfers") }
 local WIN = "ssk_main"
+-- A closed window stays hidden this long, so reopening it needs no new chart.
+local HIDDEN_TICKS = 60 * 60
 local THUMBS = {x="ssk_scroll_thumb_x", y="ssk_scroll_thumb_y"}
 local sync_scroll_thumbs
+
+-- The open window. A closed one can still exist, hidden, until it expires.
+local function window(player)
+  local f = player.gui.screen[WIN]
+  if f and f.valid and f.visible ~= false then return f end
+end
 
 local function clear_scroll_thumbs(player)
   for _,name in pairs(THUMBS) do
@@ -359,7 +367,7 @@ function fill.transfers(player, c, us)
   end
   local seconds = TransfersUI.render(parent, player, us.period, us.transfers, width, platform_height)
   if seconds and seconds < us.period then
-    local label = player.gui.screen[WIN].ssk_window_bar.ssk_history
+    local label = window(player).ssk_window_bar.ssk_history
     label.visible = true
     label.caption = Loc("ui-recorded", Sampler.duration(seconds), Sampler.duration(us.period))
     label.tooltip = Loc("ui-this-period-includes-time-before-cargo-recording")
@@ -370,7 +378,7 @@ end
 -- window
 ---------------------------------------------------------------------------
 local function content(player, id)
-  local f = player.gui.screen[WIN]
+  local f = window(player)
   local inner = f and f.ssk_inner
   local tabs = inner and inner.ssk_tabs
   return tabs and tabs[Loc.join("content_", id)]
@@ -403,7 +411,7 @@ local function swap_balance_selection(us, field_name)
 end
 
 local function update_header(player,us)
-  local frame=player.gui.screen[WIN]
+  local frame=window(player)
   local bar=frame and frame.ssk_window_bar
   if not bar then return end
   local scoped = us.tab_id ~= "transfers" or us.transport_history~=nil or (SERockets.available() and not Transfers.available())
@@ -449,6 +457,8 @@ local function switch_balance_cell_scope(player, us, option, enabled)
 end
 
 -- full = rebuild the Sankey tab from scratch (otherwise its scroll position is kept)
+-- full = "show" is for arriving at a tab: a finished Full Sankey that still
+-- matches is shown at once, and updates behind it when it is out of date.
 function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if ForceScope.view(player) ~= ForceScope.force() then
     return ForceScope.run(ForceScope.view(player), UI.refresh, player, only_auto, full, keep_balance_rows, refresh_graph)
@@ -460,6 +470,12 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if id ~= "cells" then CellOutlines.clear(player.index, "map") end
   local c = content(player, id)
   if not c then SK.cancel_draw(player.index); return end
+  if us.window_tab ~= id then
+    local parked = us.window_tab == "sankey" and SK.park_chart(player.index, content(player, "sankey").ssk_chart)
+    if not parked then SK.discard_retired(player.index, true) end
+    Canvas.clear(player.index)
+    us.window_tab = id
+  end
   local surface = sidx_for(player, us)
   if us.sidx ~= surface then
     if us.bal_cell_entries and us.bal_entry_cell_id then SK.balance_state(us).focus = nil end
@@ -470,8 +486,14 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
     SK.close_balance_overflow(player)
   end
   us.sidx = surface
+  local due
+  if id == "sankey" then SK.restore_chart(player.index) end
+  if full == "show" then
+    full = not (id == "sankey" and SK.chart_matches(player, c.ssk_chart, us))
+    if not full then due = SK.chart_due(player, us) or "current" end
+  end
   update_header(player,us)
-  RateCard.refresh(player, us, full, not only_auto)
+  RateCard.refresh(player, us, full or due ~= nil, not only_auto)
   if id == "cells" then
     us.cells = us.cells or {}
     us.cells.chart = us.cells.chart or {}
@@ -496,6 +518,9 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   if id == "sankey" then
     SK.defaults(us)
+    if due == "redraw" then refresh_graph = true
+    elseif due == "refresh" then only_auto = true
+    elseif due then sync_scroll_thumbs(player); return end
     if only_auto and not us.live then return end
     SK.fill(player, chart_panel(c), us, us.canvas_w, math.max(100, tab_pane_height(us) - SK.toolbar_height(us)),
       full, only_auto, nil, refresh_graph, nil, true)
@@ -515,14 +540,53 @@ local function close_chart_settings(us)
   return open
 end
 
-function UI.close(player)
+local function forget_hidden(index)
+  for _, field in ipairs({"ui_hidden", "ui_disposing"}) do
+    if storage[field] then
+      storage[field][index] = nil
+      if not next(storage[field]) then storage[field] = nil end
+    end
+  end
+end
+
+local function destroy_window(player)
+  local index = player.index
+  local us, f = storage.ui and storage.ui[index], player.gui.screen[WIN]
+  SK.cancel_draw(index)
+  SK.discard_retired(index)
+  SK.drop_parked(index)
+  Canvas.clear(index)
+  forget_hidden(index)
+  if us then us.window_key, us.window_tab = nil, nil end
+  if f then f.destroy() end
+end
+
+-- Everything built into the window that a later opening has to match.
+local function window_key(player)
+  local res, compact = player.display_resolution, player.mod_settings["ssk-allow-small-window"]
+  return table.concat({res.width, res.height, player.display_scale, tostring(compact and compact.value),
+    player.force.index or 0, ForceScope.view(player).index or 0, tostring(ForceScope.spectator(player)),
+    settings.startup["ssk-chart-renderer"].value, table.concat(visible_tabs(), ",")}, "|")
+end
+
+-- A normal close hides the window for a minute. destroy = true removes it now.
+function UI.close(player, destroy)
+  local f = player.gui.screen[WIN]
+  local open = window(player)
+  local us = storage.ui and storage.ui[player.index]
+  local keep = f and not destroy and (not open or (us and us.window_key ~= nil and player.connected ~= false))
   SK.cancel_draw(player.index)
-  SK.discard_retired(player.index)
+  if open and keep then
+    -- Dismiss everything that floats over the tabs while its controls are reachable.
+    close_balance_settings(player, us)
+    close_chart_settings(us)
+    SK.close_flyouts(content(player, "sankey").ssk_chart)
+    SK.end_hover(player.index)
+  end
   release_chart_zoom(player)
   clear_scroll_thumbs(player)
   CellOutlines.on_window_closed(player.index)
   close_inspectors(player)
-  local us = storage.ui and storage.ui[player.index]
   if us then us.bal_settings_open = nil end
   SK.close_balance_overflow(player)
   RateCard.close(player)
@@ -530,11 +594,47 @@ function UI.close(player)
   Help.close(player)
   HistoryUI.clear_hover(player.index)
   SK.clear_hover(player.index)
-  local f = player.gui.screen[WIN]
-  if f then
-    Canvas.clear(player.index)
-    f.destroy()
+  if not keep then
+    destroy_window(player)
+  elseif open then
+    -- Only Full Sankey can reuse its drawing. Other tabs draw again when shown.
+    if us.window_tab ~= "sankey" then Canvas.clear(player.index) end
+    storage.ui_hidden = storage.ui_hidden or {}
+    storage.ui_hidden[player.index] = {us = us, expires = game.tick + HIDDEN_TICKS}
+    f.visible = false
+    -- Raises on_gui_closed, which ignores a window that is already hidden.
+    if player.opened == f then player.opened = nil end
   end
+end
+
+-- Remove a closed window that is still hidden, leaving an open one alone.
+function UI.discard_hidden(player)
+  if player.gui.screen[WIN] and not window(player) then destroy_window(player) end
+end
+
+function UI.discard_all_hidden()
+  for _, player in pairs(game.players) do UI.discard_hidden(player) end
+end
+
+-- Expired windows first lose their chart in bounded batches (step_chart_draws),
+-- because destroying a large chart at once takes a noticeable part of a tick.
+function UI.expire_hidden(tick)
+  local hidden = storage.ui_hidden
+  if not hidden then return end
+  for index, entry in pairs(hidden) do
+    if tick >= entry.expires then
+      local player = game.get_player(index)
+      local f = player and player.gui.screen[WIN]
+      hidden[index] = nil
+      if f and f.visible == false then
+        local tabs = f.ssk_inner.ssk_tabs
+        SK.retire_window(index, tabs.content_sankey.ssk_chart)
+        storage.ui_disposing = storage.ui_disposing or {}
+        storage.ui_disposing[index] = true
+      end
+    end
+  end
+  if not next(hidden) then storage.ui_hidden = nil end
 end
 
 function UI.sanitize_saved_states()
@@ -557,7 +657,9 @@ local function clear_view(index)
   CellOutlines.clear(index)
   HistoryUI.clear_hover(index)
   SK.clear_hover(index)
-  if storage.canvas and storage.canvas[index] then Canvas.clear(index) end
+  SK.drop_parked(index)
+  forget_hidden(index)
+  Canvas.clear(index)
   for _,field in ipairs({"ui","canvas","material_picker"}) do
     if storage[field] then storage[field][index]=nil end
   end
@@ -574,14 +676,59 @@ function UI.on_player_removed(index)
 end
 
 function UI.on_player_left(index)
+  -- An offline player's hidden window would only add to the save.
+  local player = game.get_player(index)
+  if player then UI.discard_hidden(player) end
   SK.cancel_draw(index)
   SK.discard_retired(index)
+end
+
+local function sync_surface_picker(player, us, picker)
+  local items, selected = { Loc("ui-where-i-am", Su.rich(player.surface)) }, 1
+  us.surface_names = {}
+  for i, x in ipairs(surface_choices(us.surface,ForceScope.view(player))) do
+    items[#items + 1] = x.label
+    us.surface_names[i + 1] = x.name
+    if us.surface == x.name then selected = i + 1 end
+  end
+  picker.items = items -- Before the index, which must exist in the list.
+  picker.selected_index = selected
+end
+
+local function sync_period_picker(us, picker)
+  local selected = 2
+  for i, v in ipairs(Sampler.PERIODS) do if us.period == v then selected = i end end
+  picker.selected_index = selected
+end
+
+-- Show a window closed less than a minute ago, if nothing it was built for changed.
+local function reopen_hidden(player)
+  local entry = storage.ui_hidden and storage.ui_hidden[player.index]
+  local f = player.gui.screen[WIN]
+  if not (entry and f and game.tick < entry.expires) then return false end
+  local us = ustate(player.index)
+  if entry.us ~= us or us.window_key ~= window_key(player) then return false end
+  local tabs = f.ssk_inner.ssk_tabs
+  local selected = 1
+  for i, id in ipairs(tabs.tags.ssk_tab_ids) do if id == us.tab_id then selected = i end end
+  us.tab_id = tabs.tags.ssk_tab_ids[selected]
+  if tabs.selected_tab_index ~= selected then tabs.selected_tab_index = selected end
+  sync_surface_picker(player, us, f.ssk_window_bar.ssk_surface_picker)
+  sync_period_picker(us, f.ssk_window_bar.ssk_period_picker)
+  forget_hidden(player.index)
+  f.visible = true
+  f.force_auto_center()
+  f.bring_to_front()
+  player.opened = f
+  UI.refresh(player, false, "show")
+  return true
 end
 
 function UI.open(player, size)
   if ForceScope.view(player) ~= ForceScope.force() then return ForceScope.run(ForceScope.view(player), UI.open, player, size) end
   Cells.cancel(player)
-  UI.close(player)
+  if not size and reopen_hidden(player) then return end
+  UI.close(player, true)
   local res, sc = player.display_resolution, player.display_scale
   local W, H = UI.dimensions(res, sc)
   local compact_window = player.mod_settings["ssk-allow-small-window"]
@@ -623,23 +770,15 @@ function UI.open(player, size)
     picker.style.width = math.min(150, math.floor(W * 0.13))
   end
   tb.add { type = "label", name = "ssk_surface_label", caption = Loc("ui-surface") }
-  local sitems, ssel = { Loc("ui-where-i-am", Su.rich(player.surface)) }, 1
-  us.surface_names = {}
-  for i, x in ipairs(surface_choices(us.surface,ForceScope.view(player))) do
-    sitems[#sitems + 1] = x.label
-    us.surface_names[i + 1] = x.name
-    if us.surface == x.name then ssel = i + 1 end
-  end
-  local surface_picker = tb.add { type = "drop-down", name = "ssk_surface_picker", items = sitems, selected_index = ssel,
-           tags = { ssk_ui = "surface" }, tooltip = SERockets.available() and Loc("se-surface-help") or Loc("ui-surface-for-balance-focus-cells-and-full-sankey") }
+  local surface_picker = tb.add { type = "drop-down", name = "ssk_surface_picker", tags = { ssk_ui = "surface" }, tooltip = SERockets.available() and Loc("se-surface-help") or Loc("ui-surface-for-balance-focus-cells-and-full-sankey") }
+  sync_surface_picker(player, us, surface_picker)
   surface_picker.style.width = math.min(240, math.floor(W * 0.22))
   local pl = tb.add { type = "label", name = "ssk_period_label", caption = Loc("ui-period") }
   -- 16 px between each label + drop-down pair and the next group.
   pl.style.left_margin = 8
-  local psel = 2
-  for i, v in ipairs(Sampler.PERIODS) do if us.period == v then psel = i end end
-  tb.add { type = "drop-down", name = "ssk_period_picker", items = Sampler.PERIOD_CAPTIONS, selected_index = psel, tags = { ssk_ui = "period" },
+  local period_picker = tb.add { type = "drop-down", name = "ssk_period_picker", items = Sampler.PERIOD_CAPTIONS, tags = { ssk_ui = "period" },
            tooltip = Loc("ui-how-far-back-rates-and-transfers-are") }
+  sync_period_picker(us, period_picker)
   local history=tb.add{type="label",name="ssk_history"}
   history.style.font="default-small-bold";history.style.font_color={1,0.82,0.35}
   history.style.maximal_width=190
@@ -676,6 +815,8 @@ function UI.open(player, size)
   tabs.selected_tab_index = sel
 
   if size then f.location = { 8, 8 } else f.auto_center = true end
+  -- Fixed-size previews never reopen from the hidden window.
+  us.window_key = not size and window_key(player) or nil
   player.opened = f
   UI.refresh(player, false, true)
 end
@@ -698,12 +839,13 @@ local function refresh_material(player, state, previous, full, refresh_graph)
 end
 
 function UI.toggle(player)
-  if player.gui.screen[WIN] then UI.close(player) else UI.open(player) end
+  if UI.is_open(player) then UI.close(player) else UI.open(player) end
 end
 
-function UI.is_open(player) return player.gui.screen[WIN] ~= nil end
+function UI.is_open(player) return window(player) ~= nil end
 
 function UI.on_player_joined(player)
+  UI.discard_hidden(player)
   if not UI.is_open(player) then return end
   local tab = content(player, "sankey")
   local us = storage.ui and storage.ui[player.index]
@@ -748,7 +890,7 @@ sync_scroll_thumbs = function(player)
     clear_scroll_thumbs(player)
     return
   end
-  local frame = player.gui.screen[WIN]
+  local frame = window(player)
   local scale = player.display_scale
   local function px(size) return math.floor(size * scale) end
   local location = frame.location
@@ -853,7 +995,7 @@ end
 function UI.on_chart_page(e, direction)
   local player = game.get_player(e.player_index)
   local chart, us, viewport = scroll_chart(player)
-  if not chart or player.opened ~= player.gui.screen[WIN] then return end
+  if not chart or player.opened ~= window(player) then return end
   local el = e.element
   if el and el.valid and (el.type == "textfield" or el.type == "text-box") then return end
   pan_chart(player, chart, us, viewport.x + direction*viewport.w, viewport.y)
@@ -929,7 +1071,7 @@ local function jump_to_balance_cell(player, us, button)
     UI.refresh(player, false, false, true)
     return
   end
-  local tabs = player.gui.screen[WIN].ssk_inner.ssk_tabs
+  local tabs = window(player).ssk_inner.ssk_tabs
   for index, tab in ipairs(tabs.tags.ssk_tab_ids) do
     if tab == "cells" then
       us.cells = us.cells or {}
@@ -946,6 +1088,39 @@ local function jump_to_balance_cell(player, us, button)
       return
     end
   end
+end
+
+local function switch_tab(player, us, id)
+  HistoryUI.clear_hover(player.index)
+  SK.close_balance_overflow(player)
+  close_balance_settings(player, us)
+  SK.cancel_draw(player.index)
+  MaterialPicker.close(player)
+  close_inspectors(player)
+  if close_chart_settings(us) and us.tab_id == "sankey" then
+    SK.close_flyouts(content(player, "sankey").ssk_chart)
+  end
+  SK.end_hover(player.index)
+  us.tab_id = id
+  UI.refresh(player, false, "show")
+end
+
+-- Follow a link to another tab of the open window. Rebuilding the window instead
+-- would throw away the chart the player came from.
+local function show_tab(player, us, id)
+  local f = window(player)
+  local tabs = f and f.ssk_inner.ssk_tabs
+  for index, tab in ipairs(tabs and tabs.tags.ssk_tab_ids or {}) do
+    if tab == id then
+      RateCard.close(player)
+      Help.close(player)
+      tabs.selected_tab_index = index
+      switch_tab(player, us, id)
+      return
+    end
+  end
+  us.tab_id = id
+  UI.open(player)
 end
 
 function UI.on_click(e)
@@ -1108,7 +1283,7 @@ function UI.on_click(e)
   elseif a == "help" or a == "transfer_help" or (a == "cell_create_help" and us.tab_id == "cells") then
     close_inspectors(player)
     Help.open(player, a == "cell_create_help" and "cells" or us.tab_id == "transfers" and "transfers" or nil, el.tags.section)
-  elseif a == "help_close" then Help.close(player);player.opened=player.gui.screen[WIN]
+  elseif a == "help_close" then Help.close(player);player.opened=window(player)
   elseif a == "watch" or a == "machine_status" then
     local material = chart.focus
     if a == "machine_status" and (us.tab_id == "sankey" or us.tab_id == "focus") then
@@ -1187,15 +1362,14 @@ function UI.on_click(e)
     if target == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     if SK.select_focus(fx, key) then fx.pinned = nil end
     if target == "balance" then us.bal_mode = "flow" end
-    us.tab_id = target
-    UI.open(player)
+    show_tab(player, us, target)
   elseif a == "focus_item" or a == "bal_material" then
     if us.tab_id == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     local fx = us.tab_id == "balance" and SK.balance_state(us) or SK.focus_state(us)
     local previous = fx.focus
     SK.select_focus(fx, el.tags.key)
     if us.tab_id == "balance" then refresh_material(player, fx, previous, false)
-    else us.tab_id = "focus"; UI.open(player) end
+    else show_tab(player, us, "focus") end
   else
     return false
   end
@@ -1206,7 +1380,7 @@ function UI.change_observed_force(player, force)
   local open = UI.is_open(player)
   local old = ustate(player.index)
   local tab, period, surface = old.tab_id, old.period, old.surface
-  UI.close(player)
+  UI.close(player, true)
   RateCard.close_scoped(player)
   clear_view(player.index)
   local us = ustate(player.index)
@@ -1238,6 +1412,8 @@ function UI.on_teams_changed(destination)
         UI.change_observed_force(player, ForceScope.selectable(destination) and destination or game.forces.player)
       elseif UI.is_open(player) then
         UI.open(player)
+      else
+        UI.discard_hidden(player)
       end
     end
   end
@@ -1391,7 +1567,7 @@ function UI.on_hover(e, entering)
     if entering then
       local player = game.get_player(e.player_index)
       local thumb = player.gui.screen[THUMBS[axis]]
-      if thumb and player.opened == player.gui.screen[WIN] then thumb.bring_to_front() end
+      if thumb and player.opened == window(player) then thumb.bring_to_front() end
     end
     return true
   end
@@ -1535,18 +1711,8 @@ function UI.on_tab_changed(e)
     return true
   end
   if not (f.name == "ssk_tabs" and f.parent and f.parent.parent and f.parent.parent.name == WIN) then return false end
-  HistoryUI.clear_hover(e.player_index)
-  SK.close_balance_overflow(player)
-  close_balance_settings(player, us)
   local ids = f.tags.ssk_tab_ids or {}
-  us.tab_id = ids[f.selected_tab_index] or "balance"
-  SK.cancel_draw(e.player_index)
-  SK.discard_retired(e.player_index, true)
-  MaterialPicker.close(player)
-  Canvas.clear(player.index)
-  close_inspectors(player)
-  close_chart_settings(us)
-  UI.refresh(player, false, true)
+  switch_tab(player, us, ids[f.selected_tab_index] or "balance")
   return true
 end
 
@@ -1568,14 +1734,15 @@ function UI.on_closed(e)
   end
   if MachineStatus.on_closed(player, e.element) then return true end
   if e.element and e.element.valid and (e.element.name == Watch.NAME or e.element.name == WIN) and Watch.close(player) then
-    player.opened = player.gui.screen[WIN]
+    player.opened = window(player)
     return true
   end
   if e.element and e.element.valid and e.element.name=="ssk_help" then
-    Help.close(player);player.opened=player.gui.screen[WIN]
+    Help.close(player);player.opened=window(player)
     return true
   end
   if e.element and e.element.valid and e.element.name == WIN then
+    if e.element.visible == false then return true end
     if RateCard.close(player) then
       player.opened = e.element
       return true
@@ -1585,7 +1752,7 @@ function UI.on_closed(e)
       return true
     end
     if player.gui.screen.ssk_help then
-      Help.close(player);player.opened=player.gui.screen[WIN]
+      Help.close(player);player.opened=window(player)
       return true
     end
     local us = ustate(player.index)
@@ -1594,7 +1761,7 @@ function UI.on_closed(e)
       return true
     end
     if close_chart_settings(us) then
-      player.opened = player.gui.screen[WIN]
+      player.opened = window(player)
       UI.refresh(player, false, false, true)
       return true
     end
@@ -1669,10 +1836,16 @@ end
 function UI.step_chart_draws(tick)
   local player = SK.step_draws(tick)
   if player then sync_scroll_thumbs(player) end
+  for index in pairs(storage.ui_disposing or {}) do
+    if not SK.retiring(index) then
+      local owner = game.get_player(index)
+      if owner then destroy_window(owner) else forget_hidden(index) end
+    end
+  end
 end
 
 function UI.on_display_changed(player)
-  if UI.is_open(player) then UI.open(player) end
+  if UI.is_open(player) then UI.open(player) else UI.discard_hidden(player) end
 end
 
 function UI.on_surface_changed(player)
@@ -1683,7 +1856,7 @@ end
 
 function UI.on_force_changed(player)
   UI.ensure_button(player)
-  UI.close(player)
+  UI.close(player, true)
   RateCard.close_scoped(player)
   clear_view(player.index)
 end
@@ -1693,6 +1866,9 @@ function UI.on_chart_surface_deleted(index)
   local canvas_deleted = surface and surface.name == Canvas.SURFACE
   for _, player in pairs(game.players) do
     local us = storage.ui and storage.ui[player.index]
+    local parked = storage.sk_parked and storage.sk_parked[player.index]
+    if parked and (parked.render.surface == index or canvas_deleted and parked.camera) then SK.drop_parked(player.index) end
+    if us and (us.sidx == index or canvas_deleted) then UI.discard_hidden(player) end
     if us and (us.sidx == index or canvas_deleted and us.renderer == "poly") then
       SK.cancel_draw(player.index)
       us.render_fingerprint = nil

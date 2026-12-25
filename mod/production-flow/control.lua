@@ -44,6 +44,7 @@ end
 -- Re-baseline statistics because the engine may combine cumulative counters.
 if defines.events.on_forces_merged then
   script.on_event(defines.events.on_forces_merged, function(e)
+    UI.discard_all_hidden()
     Mining.invalidate(nil, nil, e.source_index, e.destination.index)
     local teams = storage.force_production
     local source = teams and teams[e.source_index]
@@ -90,6 +91,8 @@ end
 
 script.on_init(function() setup(true) end)
 script.on_configuration_changed(function()
+  -- Never carry a closed window's widgets into another version of the mod or game.
+  UI.discard_all_hidden()
   Mining.invalidate()
   setup(true)
   UI.sanitize_saved_states()
@@ -272,6 +275,7 @@ end)
 script.on_nth_tick(STATS_EVERY, function(e) ForceScope.each(Sampler.on_stats, e.tick) end)
 script.on_nth_tick(UI_REFRESH_STRIDE, function(e) UI.auto_refresh(e.tick / UI_REFRESH_STRIDE, UI_REFRESH_SLOTS) end)
 script.on_nth_tick(600, function(e)
+  UI.expire_hidden(e.tick)
   ForceScope.each(Sampler.on_stock, e.tick)
   if track_cargo then Transfers.on_housekeeping(e.tick) end
   if se_rockets_active then SERockets.prune(e.tick) end
