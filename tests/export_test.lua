@@ -794,9 +794,9 @@ return function(handlers)
   storage.ui[1].cells.selected = 1
   UI.refresh(player, false, true)
   clear(); click(option("chart", "png")); settle()
-  assert(shots[1].path:find("^production%-flow/cells_cell_1_Cable%-A_"), "The file names the selected cell and its ID")
+  assert(shots[1].path:find("^production%-flow/cells_Cable%-A%-1_"), "The file names the selected cell and its ID")
   records[1].name = "Ячейка"
-  assert(Export.path(storage.ui[1], nil, "png"):find("^production%-flow/cells_cell_1_Nauvis_"), "A non-ASCII cell name falls back to its ID")
+  assert(Export.path(storage.ui[1], nil, "png"):find("^production%-flow/cells_1_Nauvis_"), "A non-ASCII cell name falls back to its ID")
   storage.ui[1].cells.view = "map"
   UI.refresh(player, false, true)
   if storage.ui[1].cells.view == "map" then

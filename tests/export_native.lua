@@ -265,7 +265,7 @@ function actions.wait(_, player, state)
     local extension = format == "sankeymatic" and "txt" or format
     assert(run.path == "script-output/production-flow/Factory-Review" .. suffix .. "." .. extension, run.path)
   elseif clipboard and run.case == "cells" then
-    assert(run.path:find("_cell_" .. state.results.cell_id .. "_Circuit-Line-A_", 1, true), run.path)
+    assert(run.path:find("_Circuit-Line-A-" .. state.results.cell_id .. "_", 1, true), run.path)
   end
   run.canvas_chunks = 0
   local canvas = game.get_surface("ssk-canvas")

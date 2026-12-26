@@ -122,7 +122,7 @@ local function view_name(us)
   if us.tab_id == "sankey" then return "full_sankey" end
   if us.tab_id == "focus" then return "focus", us.fx and us.fx.focus end
   if us.tab_id == "balance" then return "balance", us.bal_fx and us.bal_fx.focus end
-  if us.tab_id == "cells" then return "cells", us.cells and us.cells.selected and "cell_" .. us.cells.selected or nil end
+  if us.tab_id == "cells" then return "cells", us.cells and us.cells.selected and tostring(us.cells.selected) or nil end
   return "transfers"
 end
 
@@ -179,7 +179,7 @@ function Export.suggested_name(us, save_label, content)
     local cells = ForceScope.data().production_cells
     local record = cells and cells.records[us.cells.selected]
     local name = Export.sanitize(record and record.name or "")
-    if name ~= "" then subject = subject .. "_" .. name end
+    subject = name ~= "" and (name .. "-" .. subject) or subject
   elseif subject then
     subject = Export.sanitize((subject:gsub("^%a+/", "")))
   end
