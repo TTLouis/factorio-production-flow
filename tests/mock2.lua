@@ -28,6 +28,7 @@ local function new_elem(spec, parent)
   e.add_tab = function() end
   e.remove_tab = function() end
   e.focus = function() e.focused = true end
+  e.select_all = function() e.selected_all = true end
   e.bring_to_front = function() end
   e.force_auto_center = function() e.auto_center = true; e.location = nil end
   return e

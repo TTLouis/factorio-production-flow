@@ -540,8 +540,8 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   RateCard.refresh(player, us, full or due ~= nil, not only_auto)
   -- Chart settings use the same corner of the window.
   local frame = window(player)
-  if chart_settings_open(us) then ExportUI.close(frame)
-  else ExportUI.sync(frame, us) end
+  if chart_settings_open(us) then ExportUI.close(frame, player)
+  else ExportUI.sync(frame, us, player) end
   if id == "cells" then
     us.cells = us.cells or {}
     us.cells.chart = us.cells.chart or {}
@@ -623,10 +623,12 @@ function UI.close(player, destroy)
   local open = window(player)
   local us = storage.ui and storage.ui[player.index]
   local keep = f and not destroy and (not open or (us and us.window_key ~= nil and player.connected ~= false))
+  Export.cancel_copy(player.index)
+  ExportUI.close_copy(player)
   SK.cancel_draw(player.index)
   if open and keep then
     -- Dismiss everything that floats over the tabs while its controls are reachable.
-    ExportUI.close(open)
+    ExportUI.close(open, player)
     close_balance_settings(player, us)
     close_chart_settings(us)
     SK.close_flyouts(content(player, "sankey").ssk_chart)
@@ -720,6 +722,7 @@ local function clear_view(index)
 end
 
 function UI.on_player_removed(index)
+  ExportUI.on_player_removed(index)
   clear_view(index)
   if storage.pgroups then storage.pgroups[index] = nil end
   if storage.cell_favourites then storage.cell_favourites[index] = nil end
@@ -728,7 +731,10 @@ end
 function UI.on_player_left(index)
   -- An offline player's hidden window would only add to the save.
   local player = game.get_player(index)
-  if player then UI.discard_hidden(player) end
+  if player then
+    ExportUI.close_copy(player, window(player))
+    UI.discard_hidden(player)
+  end
   SK.cancel_draw(index)
   SK.discard_retired(index)
 end
@@ -1156,7 +1162,8 @@ local function switch_tab(player, us, id)
   SK.cancel_draw(player.index)
   MaterialPicker.close(player)
   close_inspectors(player)
-  ExportUI.close(window(player))
+  ExportUI.close_copy(player, window(player))
+  ExportUI.close(window(player), player)
   if close_chart_settings(us) and us.tab_id == "sankey" then
     SK.close_flyouts(content(player, "sankey").ssk_chart)
   end
@@ -1345,15 +1352,22 @@ function UI.on_click(e)
     Help.open(player, a == "cell_create_help" and "cells" or us.tab_id == "transfers" and "transfers" or nil, el.tags.section)
   elseif a == "export" then
     local frame = window(player)
-    if frame and not ExportUI.close(frame) then
+    ExportUI.close_copy(player, frame)
+    if frame and not ExportUI.close(frame, player) then
       MaterialPicker.close(player)
       close_balance_settings(player, us)
       if close_chart_settings(us) then UI.refresh(player, false, false, true) end
-      ExportUI.open(frame, us)
+      ExportUI.open(frame, us, player)
     end
     sync_scroll_thumbs(player)
-  elseif a == "export_file" then
-    if Export.run(player, us, el.tags.source, el.tags.format) then ExportUI.working(player) end
+  elseif a == "export_file" or a == "export_copy" then
+    local copy = a == "export_copy"
+    local names = ExportUI.names(window(player), player.index)
+    if Export.run(player, us, el.tags.source, el.tags.format, names, copy) then ExportUI.working(player, copy) end
+  elseif a == "export_reset" then
+    ExportUI.reset(window(player))
+  elseif a == "export_copy_close" then
+    ExportUI.close_copy(player, window(player))
   elseif a == "help_close" then Help.close(player);player.opened=window(player)
   elseif a == "watch" or a == "machine_status" then
     local material = chart.focus
@@ -1790,6 +1804,12 @@ end
 function UI.on_closed(e)
   if MaterialPicker.on_closed(e) then return true end
   local player = game.get_player(e.player_index)
+  if e.element and e.element.valid and e.element.name == ExportUI.COPY_NAME then
+    ExportUI.close_copy(player, window(player))
+    return true
+  end
+  -- Assigning player.opened to the copy window raises a close event for main.
+  if e.element and e.element.valid and e.element.name == WIN and player.gui.screen[ExportUI.COPY_NAME] then return true end
   if e.element and e.element.valid and e.element.name == Cells.DELETE_NAME then
     finish_cell_delete(player, false)
     return true
@@ -1826,7 +1846,7 @@ function UI.on_closed(e)
       Help.close(player);player.opened=window(player)
       return true
     end
-    if ExportUI.close(e.element) then
+    if ExportUI.close(e.element, player) then
       player.opened = e.element
       sync_scroll_thumbs(player)
       return true
@@ -1882,6 +1902,8 @@ end
 
 function UI.on_text_changed(e)
   local us=ustate(e.player_index)
+  local player = game.get_player(e.player_index)
+  if ExportUI.on_text_changed(window(player), us, player, e.element) then return true end
   if us.tab_id == "cells" and CellIntervalUI.change_other(e.element, us.cells) then return true end
   if us.tab_id=="transfers" and TransportHistoryUI.on_text_changed(e,us) then
     UI.refresh(game.get_player(e.player_index));return true

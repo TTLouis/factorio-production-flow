@@ -29,6 +29,8 @@ local SERockets = require("scripts.se_rockets")
 local Export = {}
 
 Export.FOLDER = "production-flow/"
+-- Bound the amount of text Factorio has to lay out and select in one widget.
+Export.COPY_LIMIT = 200000
 -- A player can have one unfinished export of each format.
 local FORMATS = { "png", "sankeymatic", "csv", "json" }
 local EXTENSIONS = { png = "png", sankeymatic = "txt", csv = "csv", json = "json" }
@@ -165,23 +167,50 @@ end
 -- Keep names portable: ASCII letters, digits, "-" and "_" only, so a surface or
 -- platform name can never add a folder, a reserved character or "..".
 function Export.sanitize(name)
-  name = name:gsub("[^%w%-_]+", "-"):gsub("%-+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
+  name = name:gsub("[^a-zA-Z0-9%-_]+", "-"):gsub("%-+", "-"):gsub("^%-+", ""):gsub("%-+$", "")
   return name:sub(1, 48)
 end
 
--- view_material_surface_period_tick; the tick keeps repeated exports apart.
-function Export.path(us, content, extension)
+function Export.suggested_name(us, save_label, content)
   local view, subject = view_name(us)
-  if content == "table" then subject = nil end -- It lists every material.
+  if content == "table" then
+    subject = nil -- It lists every material.
+  elseif view == "cells" and subject then
+    local cells = ForceScope.data().production_cells
+    local record = cells and cells.records[us.cells.selected]
+    local name = Export.sanitize(record and record.name or "")
+    if name ~= "" then subject = subject .. "_" .. name end
+  elseif subject then
+    subject = Export.sanitize((subject:gsub("^%a+/", "")))
+  end
   local surface = game.surfaces[us.sidx]
-  local parts = { view }
+  local parts = {}
+  local label = Export.sanitize(save_label or "")
+  if label ~= "" then parts[#parts + 1] = label end
+  parts[#parts + 1] = view
   if content then parts[#parts + 1] = content end
-  if subject then parts[#parts + 1] = Export.sanitize((subject:gsub("^%a+/", ""))) end
+  if subject and subject ~= "" then parts[#parts + 1] = subject end
   local place = surface and Export.sanitize(Su.label(surface)) or ""
   parts[#parts + 1] = place ~= "" and place or "surface-" .. tostring(us.sidx)
   parts[#parts + 1] = string.format("%.0f", (us.period or Sampler.DEFAULT_PERIOD) / 60) .. "min"
-  parts[#parts + 1] = "t" .. string.format("%.0f", game.tick)
-  return Export.FOLDER .. table.concat(parts, "_") .. "." .. extension
+  return table.concat(parts, "_")
+end
+
+local DEVICES = { CON = true, PRN = true, AUX = true, NUL = true }
+
+function Export.path(us, content, extension, names)
+  local custom = Export.sanitize(names and names.custom or "")
+  local base
+  if custom == "" then
+    base = Export.suggested_name(us, names and names.label, content) .. "_t" .. string.format("%.0f", game.tick)
+  else
+    base = custom
+    -- Balance can export two different CSVs or JSONs from the same panel.
+    if content and us.tab_id == "balance" and (extension == "csv" or extension == "json") then base = base .. "_" .. content end
+    local upper = base:upper()
+    if DEVICES[upper] or upper:match("^COM[1-9]$") or upper:match("^LPT[1-9]$") then base = "_" .. base end
+  end
+  return Export.FOLDER .. base .. "." .. extension
 end
 
 local function message(player, caption)
@@ -215,6 +244,13 @@ end
 -- Drops every unfinished export of a player and the objects it drew.
 function Export.cancel(index)
   for _, format in ipairs(FORMATS) do remove(index, format) end
+end
+
+function Export.cancel_copy(index)
+  for _, format in ipairs(FORMATS) do
+    local jobs = storage.exports and storage.exports[index]
+    if jobs and jobs[format] and jobs[format].copy then remove(index, format) end
+  end
 end
 
 function Export.cancel_all()
@@ -312,8 +348,14 @@ local function step(player, job)
     if job.data then
       local notes, first = {}, job.first_note or 0
       for i = 1, job.notes or 0 do notes[i] = job.translated[first + i] or false end
-      helpers.write_file(job.path, ENCODERS[job.format](job.data, job.translated, notes), false, player.index)
-      report(player, job.path)
+      local text = ENCODERS[job.format](job.data, job.translated, notes)
+      if job.copy then
+        if #text > Export.COPY_LIMIT then message(player, Loc("export-copy-too-large"))
+        elseif Export.on_copy then Export.on_copy(player, job.format, text) end
+      else
+        helpers.write_file(job.path, text, false, player.index)
+        report(player, job.path)
+      end
       return true
     end
     Scene.finish(job.scene, job.translated)
@@ -414,12 +456,13 @@ local function show_subtitle(us)
   return Loc.join(Su.rich(game.surfaces[us.sidx]), " · ", rates)
 end
 
-local function run_table(player, us, source, format, job)
+local function run_table(player, us, source, format, job, names)
   local data = table_data(player, us, source)
   if not data or #data.rows == 0 or format == "sankeymatic" and not Matic.drawable(data) then return false end
   local content = format == "sankeymatic" and "sankeymatic" or source == "balance" and "table"
     or source == "graph" and us.tab_id == "balance" and "flow" or (source == "history" or source == "trains") and source or nil
-  job.data, job.format, job.path = data, format, Export.path(us, content, EXTENSIONS[format])
+  job.data, job.format = data, format
+  if not job.copy then job.path = Export.path(us, content, EXTENSIONS[format], names) end
   data.view, data.subject, data.tick = view_name(us), content ~= "table" and select(2, view_name(us)) or nil, game.tick
   local strings = Csv.strings(data)
   if format == "sankeymatic" then
@@ -431,11 +474,11 @@ local function run_table(player, us, source, format, job)
   return true
 end
 
-local function run_image(player, us, job)
+local function run_image(player, us, job, names)
   local defer = not game.tick_paused and { nodes = 60, links = 120 } or nil
   local L, chart = build_chart(player, us, { defer = defer })
   if not L then return false end
-  job.layout, job.chart, job.path = L, chart, Export.path(us, nil, "png")
+  job.layout, job.chart, job.path = L, chart, Export.path(us, nil, "png", names)
   job.title, job.subtitle = show_title(us), show_subtitle(us)
   if defer and defer.request then
     job.phase, job.request = "layout", defer.request
@@ -444,8 +487,9 @@ local function run_image(player, us, job)
   return begin_scene(player, job)
 end
 
--- Starts one export of the open view. Returns false when there is nothing to write.
-function Export.run(player, us, source, format)
+-- Starts one export of the open view, with an optional clipboard destination.
+function Export.run(player, us, source, format, names, copy)
+  if copy and not ENCODERS[format] then return false end
   local allowed = false
   for _, row in ipairs(Export.options(us)) do
     for _, candidate in ipairs(row.formats) do
@@ -457,11 +501,12 @@ function Export.run(player, us, source, format)
     message(player, Loc("export-busy"))
     return false
   end
-  local job = { tick = game.tick }
+  local job = { tick = game.tick, copy = copy or nil }
   local started
-  if format == "png" then started = run_image(player, us, job)
-  else started = run_table(player, us, source, format, job) end
+  if format == "png" then started = run_image(player, us, job, names)
+  else started = run_table(player, us, source, format, job, names) end
   if not started then message(player, Loc("export-empty")); return false end
+  if copy then Export.cancel_copy(player.index) end
   start(player, format, job)
   return true
 end

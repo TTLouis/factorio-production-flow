@@ -233,12 +233,14 @@ return function(handlers)
   local saved = { tick = game.tick, ui = storage.ui[1], print = player.print, request = player.request_translations,
     connected = player.connected, writes = WRITES, write = helpers.write_file, shot = game.take_screenshot, sprite = rendering.draw_sprite,
     rect = rendering.draw_rectangle, polygon = rendering.draw_polygon, text = rendering.draw_text, get_player = game.get_player,
-    renderer = settings.startup["ssk-chart-renderer"].value, rates = Sampler.rates, sources = Sampler.history_sources }
+    renderer = settings.startup["ssk-chart-renderer"].value, rates = Sampler.rates, sources = Sampler.history_sources,
+    save_names = storage.export_save_names }
   local surface_valid = player.surface.valid
   player.surface.valid = true
   WRITES = {}
   settings.startup["ssk-chart-renderer"].value = "gui"
   local drawn, shots, files, printed, requests, next_id, translate = {}, {}, {}, {}, {}, 1000, true
+  local long_translation
   for kind, original in pairs({ rectangle = saved.rect, polygon = saved.polygon, text = saved.text }) do
     rendering["draw_" .. kind] = function(args)
       local object = original(args)
@@ -269,7 +271,9 @@ return function(handlers)
     requests = {}
     if not translate then return end
     for _, request in ipairs(pending) do
-      handlers.on_string_translated { player_index = 1, id = request.id, translated = true, result = LOC(request.text), localised_string = request.text }
+      local result = long_translation or LOC(request.text)
+      long_translation = nil
+      handlers.on_string_translated { player_index = 1, id = request.id, translated = true, result = result, localised_string = request.text }
     end
   end
   local function tick()
@@ -303,8 +307,10 @@ return function(handlers)
     style.minimal_width, style.minimal_height = style.width, style.height
     UI.on_click { player_index = 1, element = assert(element, "Missing button") }
   end
-  local function option(source, format)
-    return find(window().ssk_export, function(e) return e.tags.source == source and e.tags.format == format end)
+  local function option(source, format, copy)
+    return find(window().ssk_export, function(e)
+      return e.tags.source == source and e.tags.format == format and e.tags.ssk_ui == (copy and "export_copy" or "export_file")
+    end)
   end
   local function open(tab, extra)
     local us = { tab_id = tab, view = "detail", layout = "clean", preset = "all", period = 600, bal_filter = "all", live = false,
@@ -534,6 +540,103 @@ return function(handlers)
     assert(files[1].path:find("^production%-flow/[%w%-_]+%." .. EXTENSION[format] .. "$") and printed[#printed]:find(files[1].path, 1, true))
     return files[1].data
   end
+
+  -- Both destinations use identical encoders and translation results.
+  local function dialog() return player.gui.screen.ssk_export_copy end
+  local function copy(source, format)
+    clear()
+    click(option(source, format, true))
+    settle()
+    assert(#files == 0 and #shots == 0 and #printed == 0, "Copy does not write or announce a file")
+    return assert(dialog(), "Copy opens a dialog")
+  end
+  open("sankey")
+  for _, pair in ipairs({ { "chart", "sankeymatic" }, { "graph", "csv" }, { "graph", "json" } }) do
+    local now = game.tick
+    local encoded = export_text(pair[1], pair[2])
+    game.tick = now
+    local frame = copy(pair[1], pair[2])
+    local box = frame.inner.contents
+    assert(player.opened == frame and box.type == "text-box" and box.text == encoded, pair[2] .. " copy is exactly the file text")
+    assert(box.read_only and not box.word_wrap and box.focused and box.selected_all)
+    UI.on_closed { player_index = 1, element = window() }
+    assert(window().ssk_export and player.opened == frame, "Factorio's close event for the previous GUI leaves both windows intact")
+    UI.on_closed { player_index = 1, element = frame }
+    assert(not dialog() and player.opened == window() and window().ssk_export, "Esc restores the main window and its flyout")
+  end
+  assert(not option("chart", "png", true) and not Export.run(player, storage.ui[1], "chart", "png", nil, true))
+  clear()
+  click(option("graph", "csv", true))
+  long_translation = string.rep("x", Export.COPY_LIMIT + 1)
+  settle()
+  assert(not dialog() and #files == 0 and #shots == 0 and #printed == 1)
+  assert(printed[1] == LOC({ "production-flow.export-copy-too-large" }))
+  assert(LOC(window().ssk_export.inner.status.caption) == printed[1])
+  local frame = copy("chart", "sankeymatic")
+  click(find(frame, function(e) return e.tags.ssk_ui == "export_copy_close" end))
+  assert(not dialog() and player.opened == window(), "The title-bar close restores focus")
+  copy("graph", "json")
+  handlers.on_player_left_game { player_index = 1 }
+  assert(not dialog(), "Leaving removes the dialog")
+  copy("graph", "csv")
+  UI.on_force_changed(player)
+  assert(not dialog() and not window(), "Changing force removes the dialog")
+  open("sankey"); click(bar_button()); copy("graph", "json")
+  UI.close(player)
+  assert(not dialog(), "Closing the main window removes the dialog")
+  open("sankey"); click(bar_button()); clear(); click(option("graph", "json", true))
+  UI.close(player); settle()
+  assert(not dialog() and #files == 0, "Closing the window cancels pending copy work")
+
+  -- Save labels belong to the save and player. Custom names belong to the flyout.
+  local function name_fields()
+    local fields = window().ssk_export.inner.names
+    return fields.save_label.field, fields.file_name.field
+  end
+  local us = open("sankey")
+  click(bar_button())
+  local label, filename = name_fields()
+  assert(label.text == "" and filename.text == "full_sankey_Nauvis_10min")
+  label.text = "../Bob Angel ?"
+  UI.on_text_changed { player_index = 1, element = label }
+  assert(filename.text == "Bob-Angel_full_sankey_Nauvis_10min")
+  export_text("graph", "csv")
+  assert(files[1].path:match("/Bob%-Angel_full_sankey_Nauvis_10min_t%d+%.csv$"))
+  filename.text = [[..\Monthly: report?#]]
+  export_text("graph", "csv")
+  assert(files[1].path == "production-flow/Monthly-report.csv")
+  us.period = 3600
+  UI.refresh(player)
+  assert(filename.text == [[..\Monthly: report?#]], "Changing period preserves a custom filename")
+  click(find(window().ssk_export, function(e) return e.tags.ssk_ui == "export_reset" end))
+  assert(filename.text == "Bob-Angel_full_sankey_Nauvis_60min")
+  us.period = 600
+  UI.refresh(player)
+  assert(filename.text == "Bob-Angel_full_sankey_Nauvis_10min", "The suggestion follows the current period")
+  filename.text = "NUL"
+  export_text("graph", "json")
+  assert(files[1].path == "production-flow/_NUL.json", "A Windows device name is made safe")
+  filename.text = ""
+  export_text("graph", "csv")
+  assert(files[1].path:match("/Bob%-Angel_full_sankey_Nauvis_10min_t%d+%.csv$"), "An empty filename uses the suggestion")
+  UI.close(player); UI.open(player); click(bar_button())
+  label, filename = name_fields()
+  assert(label.text == "../Bob Angel ?" and filename.text == "Bob-Angel_full_sankey_Nauvis_10min")
+  us = open("balance", { pick = "item/iron-plate" }); click(bar_button())
+  label, filename = name_fields()
+  assert(label.text == "../Bob Angel ?" and filename.text == "Bob-Angel_balance_iron-plate_Nauvis_10min")
+  SK.balance_state(us).focus = "item/copper-plate"
+  UI.refresh(player)
+  assert(filename.text == "Bob-Angel_balance_copper-plate_Nauvis_10min")
+  filename.text = "Capacity Review"
+  export_text("graph", "json")
+  assert(files[1].path == "production-flow/Capacity-Review_flow.json")
+  export_text("balance", "json")
+  assert(files[1].path == "production-flow/Capacity-Review_table.json")
+  export_text("chart", "sankeymatic")
+  assert(files[1].path == "production-flow/Capacity-Review.txt")
+  label.text = ""
+  UI.on_text_changed { player_index = 1, element = label }
   -- The same numbers and names in all three text formats. Only CSV guards a
   -- leading "=" from spreadsheets.
   local function check_graph(view, extra)
@@ -611,18 +714,25 @@ return function(handlers)
   check_table("balance", "balance", { pick = "item/iron-plate" })
   check_table("history", "balance", { pick = "item/iron-plate", bal_mode = "history" })
 
-  -- What each view offers, two buttons to a row.
+  -- What each view offers, two format groups to a row.
   local function offers(expected)
     if not window().ssk_export then click(bar_button()) end
     local rows, got = window().ssk_export.inner.rows.children, {}
     for i = 1, #rows, 3 do
       local formats = {}
       for j = 1, 2 do
-        local button = rows[i + j]
-        assert(button.style.width == 120 and LOC(button.tooltip) ~= "" and button.enabled == rows[i + 1].enabled)
+        local group = rows[i + j]
+        local button, copy_button = group.children[1], group.children[2]
+        assert(button.style.width == 120 and LOC(button.tooltip) ~= "" and button.enabled == rows[i + 1].children[1].enabled)
+        if button.tags.format == "png" then assert(copy_button.type == "empty-widget")
+        else
+          assert(copy_button.sprite == "utility/copy" and copy_button.spec.style == "tool_button" and copy_button.style.width == 28)
+          assert(copy_button.enabled == button.enabled and LOC(copy_button.tooltip) ~= "")
+        end
         formats[j] = button.tags.format
       end
-      got[#got + 1] = rows[i + 1].tags.source .. ":" .. table.concat(formats, "+") .. (rows[i + 1].enabled and "" or "!")
+      local first = rows[i + 1].children[1]
+      got[#got + 1] = first.tags.source .. ":" .. table.concat(formats, "+") .. (first.enabled and "" or "!")
     end
     assert(table.concat(got, " ") == expected, "Expected " .. expected .. ", got " .. table.concat(got, " "))
   end
@@ -684,7 +794,9 @@ return function(handlers)
   storage.ui[1].cells.selected = 1
   UI.refresh(player, false, true)
   clear(); click(option("chart", "png")); settle()
-  assert(shots[1].path:find("^production%-flow/cells_cell_1_"), "The file names the selected cell")
+  assert(shots[1].path:find("^production%-flow/cells_cell_1_Cable%-A_"), "The file names the selected cell and its ID")
+  records[1].name = "Ячейка"
+  assert(Export.path(storage.ui[1], nil, "png"):find("^production%-flow/cells_cell_1_Nauvis_"), "A non-ASCII cell name falls back to its ID")
   storage.ui[1].cells.view = "map"
   UI.refresh(player, false, true)
   if storage.ui[1].cells.view == "map" then
@@ -730,5 +842,6 @@ return function(handlers)
   settings.startup["ssk-chart-renderer"].value = saved.renderer
   player.surface.valid = surface_valid
   game.tick, storage.ui[1], WRITES = saved.tick, saved.ui, saved.writes
+  storage.export_save_names = saved.save_names
   print("EXPORT PASS: CSV, JSON and SankeyMATIC text, file names, image limits, drawing lifecycle, player targeting and flyout")
 end

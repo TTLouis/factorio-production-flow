@@ -4,17 +4,27 @@
 local T = {}
 local SK = require("scripts.sankey_ui")
 local Sampler = require("scripts.sampler")
+local Cells = require("scripts.cells")
 local Config = require("scripts.export_native_config")
 local loaded, Export = pcall(require, "scripts.export")
-if loaded then require("scripts.export_ui") -- It installs the message hook wrapped below.
+local ExportUI
+if loaded then ExportUI = require("scripts.export_ui") -- It installs the message hook wrapped below.
 else Export = nil end -- The build before this feature, for the Before images.
+local clipboard = ExportUI and ExportUI.COPY_NAME and not Config.baseline
 
-local printed = {}
+local printed, copied = {}, nil
 if Export then
   local on_message = Export.on_message
   Export.on_message = function(player, caption)
     printed[#printed + 1] = caption
     if on_message then on_message(player, caption) end
+  end
+  if clipboard then
+    local on_copy = Export.on_copy
+    Export.on_copy = function(player, format, text)
+      copied = text
+      on_copy(player, format, text)
+    end
   end
 end
 
@@ -43,6 +53,21 @@ local function busiest(sidx, period)
   return name
 end
 
+local function make_cell(player, surface)
+  for _, machine in ipairs(surface.find_entities_filtered {type = "assembling-machine", force = player.force, limit = 512}) do
+    if machine.get_recipe() then
+      local cells = storage.production_cells
+      local id, unit = cells.next_id, machine.unit_number
+      cells.records[id] = {id = id, name = "Circuit Line / #A", surface_index = surface.index,
+        members = {[unit] = machine}, positions = {[unit] = machine.position}}
+      cells.next_id = id + 1
+      Cells.reindex()
+      return id
+    end
+  end
+  error("No working assembler was found for the selected-cell fixture")
+end
+
 local function open(UI, player, state, case)
   UI.open(player)
   local us = storage.ui[player.index]
@@ -53,7 +78,13 @@ local function open(UI, player, state, case)
     SK.focus_state(us).focus = state.focus
     SK.balance_state(us).focus = state.focus
   end
-  if case.tab == "cells" then us.cells = { mode = "measured", view = case.view } end
+  if case.tab == "cells" then
+    if Export and case.name == "cells" and not state.results.cell_id then
+      state.results.cell_id = make_cell(player, game.get_surface(state.results.sidx))
+    end
+    us.cells = { mode = state.results.cell_id and case.name == "cells" and "capacity" or "measured",
+      view = case.view, selected = case.name == "cells" and state.results.cell_id or nil }
+  end
   if state.surface then us.surface = state.surface end
   UI.open(player)
 end
@@ -67,14 +98,29 @@ local function steps()
     list[#list + 1] = { "window", case }
     if Export then
       list[#list + 1] = { "flyout", case }
-      for _, id in ipairs(case.exports) do
-        list[#list + 1] = { "export", case, id }
-        list[#list + 1] = { "wait", case, id }
+      if not Config.baseline then
+        if clipboard and case.name == "sankey" then
+          list[#list + 1] = { "copy", case, "chart:sankeymatic" }
+          list[#list + 1] = { "copy_shot", case }
+          list[#list + 1] = { "close_copy", case }
+          list[#list + 1] = { "limit", case }
+          list[#list + 1] = { "close_copy", case }
+        elseif clipboard and case.name == "balance" then
+          for _, id in ipairs({"graph:csv", "graph:json"}) do
+            list[#list + 1] = { "copy", case, id }
+            list[#list + 1] = { "close_copy", case }
+          end
+          list[#list + 1] = { "custom", case }
+        end
+        for _, id in ipairs(case.exports) do
+          list[#list + 1] = { "export", case, id }
+          list[#list + 1] = { "wait", case, id }
+        end
+        list[#list + 1] = { "saved", case }
       end
-      list[#list + 1] = { "saved", case }
     end
   end
-  if Export then
+  if Export and not Config.baseline then
     local chart
     for _, case in ipairs(Config.cases) do if not chart and case.exports[1] == "chart:png" then chart = case end end
     if chart then
@@ -101,21 +147,89 @@ function actions.flyout(UI, player, state, case)
   if not window(player).ssk_export then
     click(UI, player, window(player).ssk_window_bar.ssk_export_button)
     assert(window(player).ssk_export, "The flyout did not open")
+    if clipboard and case.name == "sankey" then
+      local names = window(player).ssk_export.inner.names
+      local edit = names.save_label.field
+      edit.text = "BobAngel / ?"
+      assert(UI.on_text_changed { player_index = player.index, element = edit })
+      assert(names.file_name.field.text:find("^BobAngel_full_sankey_"), names.file_name.field.text)
+    end
     return false
   end
+  if clipboard and case.name == "balance" then
+    assert(window(player).ssk_export.inner.names.save_label.field.text == "BobAngel / ?", "Save label did not persist")
+  end
   shoot(player, "flyout-" .. case.name)
+  state.results.flyouts = true
   return true
 end
 -- An export is written as "source:format".
 local function parts(id) return id:match("^(%w+):(%w+)$") end
+local function option(player, source, format, action)
+  return assert(find(window(player).ssk_export, function(e)
+    return e.tags.ssk_ui == action and e.tags.source == source and e.tags.format == format
+  end), "Missing " .. action .. " option " .. source .. ":" .. format)
+end
+
+local function copy_dialog(player)
+  local dialog = assert(player.gui.screen[ExportUI.COPY_NAME], "Copy dialog did not open")
+  local box = dialog.inner.contents
+  assert(player.opened == dialog and box.read_only and not box.word_wrap, "Copy dialog does not own Escape or has wrong widget settings")
+  assert(window(player).ssk_export, "Opening Copy closed the flyout")
+  assert(box.text == copied, "Factorio changed the encoded text")
+  return dialog
+end
+
+function actions.copy(UI, player, state, _, id)
+  if not state.copy_tick then
+    local source, format = parts(id)
+    copied, printed, state.copy_tick = nil, {}, game.tick
+    click(UI, player, option(player, source, format, "export_copy"))
+    return false
+  end
+  assert(game.tick - state.copy_tick < 2400 and #printed == 0, "Copy failed: " .. serpent.line(printed))
+  if storage.exports then return false end
+  copy_dialog(player)
+  local copies = state.results.copies or {}
+  copies[id], state.results.copies = #copied, copies
+  state.copy_tick = nil
+  return true
+end
+function actions.copy_shot(_, player, _, case)
+  copy_dialog(player)
+  shoot(player, "copy-" .. case.name)
+  return true
+end
+function actions.close_copy(UI, player)
+  assert(UI.on_closed { player_index = player.index, element = copy_dialog(player) })
+  assert(player.opened == window(player) and not player.gui.screen[ExportUI.COPY_NAME], "Escape did not restore the main window")
+  return true
+end
+function actions.limit(_, player, state)
+  local text = string.rep(string.rep("x", 99) .. "\n", Export.COPY_LIMIT / 100)
+  Export.on_copy(player, "csv", text)
+  copy_dialog(player)
+  state.results.copy_limit_bytes = #text
+  return true
+end
+function actions.custom(UI, player)
+  local panel = window(player).ssk_export
+  local file = panel.inner.names.file_name.field
+  local suggested = file.text
+  file.text = "temporary"
+  click(UI, player, find(panel, function(e) return e.tags.ssk_ui == "export_reset" end))
+  assert(file.text == suggested, "Reset did not restore the suggested name")
+  file.text = "../Factory: Review?"
+  return true
+end
+
 local function begin(player, state, case, id)
   state.export = { case = case.name, id = id, tick = game.tick, before = objects(), peak = 0 }
   printed = {}
 end
 function actions.export(UI, player, state, case, id)
   local source, format = parts(id)
-  local button = assert(find(window(player).ssk_export, function(e) return e.tags.source == source and e.tags.format == format end),
-    "Missing option " .. id)
+  local button = option(player, source, format, "export_file")
   assert(button.enabled, "Disabled option " .. id .. " in " .. case.name)
   begin(player, state, case, id)
   click(UI, player, button)
@@ -143,6 +257,16 @@ function actions.wait(_, player, state)
   local message = printed[1]
   run.path = message[2]
   assert(message[1] == "production-flow.export-saved" and run.path, "Export failed: " .. serpent.line(message))
+  if clipboard and run.case == "sankey" then
+    assert(run.path:find("/BobAngel_full_sankey", 1, true) and run.path:match("_t%d+%."), run.path)
+  elseif clipboard and run.case == "balance" then
+    local source = parts(run.id)
+    local suffix = (format == "csv" or format == "json") and (source == "balance" and "_table" or "_flow") or ""
+    local extension = format == "sankeymatic" and "txt" or format
+    assert(run.path == "script-output/production-flow/Factory-Review" .. suffix .. "." .. extension, run.path)
+  elseif clipboard and run.case == "cells" then
+    assert(run.path:find("_cell_" .. state.results.cell_id .. "_Circuit-Line-A_", 1, true), run.path)
+  end
   run.canvas_chunks = 0
   local canvas = game.get_surface("ssk-canvas")
   if canvas then for _ in canvas.get_chunks() do run.canvas_chunks = run.canvas_chunks + 1 end end
@@ -202,6 +326,7 @@ function T.tick(UI)
   local step = plan[state.step]
   if not step then
     state.results.player, state.results.scale = player.name, player.display_scale
+    state.results.locale = player.locale
     state.results.multiplayer = game.is_multiplayer()
     helpers.write_file("export-native/results.json", helpers.table_to_json(state.results), false, player.index)
     log("EXPORT NATIVE PASS")

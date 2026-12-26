@@ -69,9 +69,23 @@ def prepare(args):
             shutil.rmtree(source)
     if source:
         manifest['protected_sha256'] = {p: h for p, h in manifest['protected_sha256'].items() if not Path(p).is_relative_to(source)}
+    protected = manifest['protected_sha256']
+    for name in ('mod-list.json', 'mod-settings.dat'):
+        path = args.mods / name
+        if path.is_file():
+            protected[str(path)] = digest(path)
+    for mod in manifest['selected_mods'].values():
+        path = Path(mod['source'])
+        if mod['sha256']:
+            protected[str(path)] = mod['sha256']
+        else:
+            protected.update({str(p): digest(p) for p in path.rglob('*') if p.is_file()})
+    config_path = stage / 'config.ini'
+    config_path.write_text(config_path.read_text().replace('[interface]\n', '[interface]\nshow-tips-and-tricks-notifications=false\n'))
     target = stage / 'mods/production-flow'
     shutil.copyfile(TESTS / 'export_native.lua', target / 'scripts/modded_gui.lua')
-    config = {'period': args.period, 'focus': args.focus, 'cases': [dict(CASES[name], name=name) for name in args.cases]}
+    config = {'period': args.period, 'focus': args.focus, 'baseline': bool(args.source_ref),
+              'cases': [dict(CASES[name], name=name) for name in args.cases]}
     (target / 'scripts/export_native_config.lua').write_text('return ' + lua(config) + '\n', encoding='utf-8')
     control = target / 'control.lua'
     code = control.read_text(encoding='utf-8')
@@ -79,6 +93,7 @@ def prepare(args):
     assert code.count(hook) == 1
     control.write_text(code.replace(hook, 'ModdedGui.translated(e); ' + hook), encoding='utf-8')
     manifest.update(source_ref=args.source_ref, cases=args.cases, multiplayer=args.multiplayer)
+    manifest['test_sha256'].update({name: digest(TESTS / name) for name in ('export_native.py', 'export_native.lua')})
     (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2))
     return stage, manifest
 
@@ -287,14 +302,33 @@ def compare_formats(exports):
 
 
 def validate(stage, output, args):
+    from PIL import Image
+
     results = json.loads((output / 'export-native/results.json').read_text())
-    expected = {f'{kind}-{case}.png' for case in args.cases for kind in (['window'] if args.source_ref else ['window', 'flyout', 'saved'])}
-    shots = {p.name: digest(p) for p in (output / 'export-native').glob('*.png')}
+    kinds = ['window']
+    if results.get('flyouts'):
+        kinds.append('flyout')
+    if not args.source_ref:
+        kinds.append('saved')
+    expected = {f'{kind}-{case}.png' for case in args.cases for kind in kinds}
+    if not args.source_ref and 'sankey' in args.cases:
+        expected.add('copy-sankey.png')
+        if results.get('copy_limit_bytes') != 200000 or not results.get('copies', {}).get('chart:sankeymatic'):
+            raise RuntimeError('SankeyMATIC copy or the native text-box size check failed')
+    if not args.source_ref and 'balance' in args.cases:
+        if not {'graph:csv', 'graph:json'} <= results.get('copies', {}).keys():
+            raise RuntimeError('Balance CSV or JSON copy failed')
+    shots = {}
+    for path in (output / 'export-native').glob('*.png'):
+        with Image.open(path) as screenshot:
+            if screenshot.size != (1920, 1080):
+                raise RuntimeError(f'Unexpected capture size: {path}: {screenshot.size}')
+        shots[path.name] = digest(path)
     if set(shots) != expected:
         raise RuntimeError(f'Unexpected captures: {sorted(set(shots) ^ expected)}')
     files = {p.relative_to(output).as_posix(): p for p in (output / 'production-flow').glob('*')} if not args.source_ref else {}
-    if results['scale'] != args.scale or len(files) != len(results['exports']):
-        raise RuntimeError(f"Scale {results['scale']}; {len(files)} files for {len(results['exports'])} exports")
+    if results['scale'] != args.scale or results['locale'] != args.language or len(files) != len(results['exports']):
+        raise RuntimeError(f"Locale {results['locale']}; scale {results['scale']}; {len(files)} files for {len(results['exports'])} exports")
     for export in results['exports'] if not args.source_ref else []:
         path = files[export['path'].removeprefix('script-output/')]
         export.update(file=str(path), sha256=digest(path), **CHECKS[path.suffix](path))
@@ -317,7 +351,7 @@ def main():
     parser.add_argument('--save', type=Path, default=LIBRARY / 'bobangel/factorio-2.1/2.1a/BobAngel.-.2.1a.zip')
     parser.add_argument('--mods', type=Path, help='Pinned mod profile (default: mods beside the save)')
     parser.add_argument('--exe', type=Path, default=FACTORIO)
-    parser.add_argument('--source-ref', help='Capture the windows of an immutable local Git ref instead')
+    parser.add_argument('--source-ref', help='Capture the windows and any Export flyouts of an immutable local Git ref')
     parser.add_argument('--cases', nargs='+', choices=CASES, default=['sankey', 'lanes', 'focus', 'balance', 'history'])
     parser.add_argument('--period', type=int, default=600)
     parser.add_argument('--focus', help='Material key for Focus and Balance (default: the busiest intermediate)')
