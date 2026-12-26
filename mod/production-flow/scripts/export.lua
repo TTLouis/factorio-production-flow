@@ -36,6 +36,8 @@ local FORMATS = { "png", "sankeymatic", "csv", "json" }
 local EXTENSIONS = { png = "png", sankeymatic = "txt", csv = "csv", json = "json" }
 local ENCODERS = { sankeymatic = Matic.encode, csv = Csv.encode, json = Json.encode }
 local PICTURE, TABLE = { "png", "sankeymatic" }, { "csv", "json" }
+-- What a chart's PNG shows beside the flows. A player's choice; nil is the first.
+Export.STYLES = { "compact", "cards", "tier_legend" }
 local PX = 1 / 32
 -- Live cameras use y = 0 and y = 8192, with redraw buffers above each band.
 -- PNGs start at y = 65536 and extend downward, at x = 0.
@@ -165,6 +167,48 @@ function Export.options(us)
   return rows
 end
 
+function Export.png_style(index)
+  return storage.export_png_styles and storage.export_png_styles[index] or Export.STYLES[1]
+end
+
+function Export.set_png_style(index, style)
+  local styles = storage.export_png_styles or {}
+  styles[index] = style ~= Export.STYLES[1] and style or nil
+  storage.export_png_styles = next(styles) and styles or nil
+end
+
+function Export.watermark(index)
+  local saved = storage.export_watermarks and storage.export_watermarks[index]
+  if saved then return saved.enabled, saved.text end
+  return true, ""
+end
+
+local function clean_watermark(text)
+  -- Match UTF-8 characters so the limit never cuts a character in half.
+  text = text:gsub("\194[\128-\160]", " "):gsub("\226\128[\168\169]", " ")
+    :gsub("[%c%s]+", " "):gsub("^ ", ""):gsub(" $", "")
+  local count = 0
+  for start in text:gmatch("()[^\128-\191][\128-\191]*") do
+    if count == 120 then return (text:sub(1, start - 1):gsub(" $", "")) end
+    count = count + 1
+  end
+  return text
+end
+
+function Export.set_watermark(index, enabled, text)
+  text = clean_watermark(text)
+  local watermarks = storage.export_watermarks or {}
+  if enabled and text == "" then watermarks[index] = nil
+  else watermarks[index] = { enabled = enabled, text = text } end
+  storage.export_watermarks = next(watermarks) and watermarks or nil
+end
+
+local function watermark_caption(text)
+  if text == nil then return nil end
+  local credit = Loc("export-watermark-credit")
+  return text == "" and credit or Loc("export-watermark-note", credit, text)
+end
+
 ---------------------------------------------------------------------------
 -- files
 ---------------------------------------------------------------------------
@@ -263,10 +307,22 @@ function Export.cancel_all()
   for _, index in ipairs(indices) do Export.cancel(index) end
 end
 
--- Deleting the chart surface destroys a drawing that was about to be captured.
+local function cancel_matching(matches)
+  for index, jobs in pairs(storage.exports or {}) do
+    for format, job in pairs(jobs) do
+      if matches(job) then remove(index, format) end
+    end
+  end
+end
+
+function Export.on_forces_merged(source_index, destination_index)
+  cancel_matching(function(job) return job.force_index == source_index or job.force_index == destination_index end)
+end
+
 function Export.on_surface_deleted(surface_index)
   local surface = game.surfaces[surface_index]
-  if surface and surface.name == Canvas.SURFACE then Export.cancel_all() end
+  if surface and surface.name == Canvas.SURFACE then Export.cancel_all(); return end
+  cancel_matching(function(job) return job.source_surface == surface_index end)
 end
 
 local function translate(player, job, strings)
@@ -315,7 +371,7 @@ local function paint(player, job, limit)
       local text = texts[i - #shapes - #sprites]
       keep(rendering.draw_text { surface = surface, players = players, text = text.text, target = at(text.x, text.y),
         color = text.color, font = text.font, scale = text.size / Scene.FONTS[text.font], alignment = text.align or "left",
-        vertical_alignment = "middle", use_rich_text = true, time_to_live = LIFETIME_TICKS })
+        vertical_alignment = "middle", use_rich_text = not text.literal, time_to_live = LIFETIME_TICKS })
     end
   end
   job.next = last + 1
@@ -335,8 +391,9 @@ end
 
 local function begin_scene(player, job)
   local setting = player.mod_settings["ssk-return-direction-markers"]
-  local scene = Scene.build(job.layout, job.chart, job.title, job.subtitle, setting and setting.value)
-  job.layout, job.chart, job.request = nil, nil, nil
+  local scene = Scene.build(job.layout, job.chart, job.title, job.subtitle, setting and setting.value, job.style,
+    watermark_caption(job.watermark))
+  job.layout, job.chart, job.request, job.watermark = nil, nil, nil, nil
   if not scene then return false end
   job.scene = scene
   translate(player, job, Scene.strings(scene))
@@ -362,7 +419,7 @@ local function step(player, job)
       end
       return true
     end
-    Scene.finish(job.scene, job.translated)
+    job.scene = Scene.finish(job.scene, job.translated)
     job.pending, job.translated = nil, nil
     job.phase, job.next, job.objects = "paint", 1, {}
   elseif job.phase == "paint" then
@@ -373,12 +430,19 @@ local function step(player, job)
   return false
 end
 
+local function job_force(player, job)
+  if not player or player.connected == false then return end
+  local force = ForceScope.view(player)
+  if force and force.valid ~= false and force.index == job.force_index then return force end
+end
+
 local function advance(index, format)
-  local job = storage.exports[index][format]
+  local jobs = storage.exports and storage.exports[index]
+  local job = jobs and jobs[format]
+  if not job then return end
   local player = game.get_player(index)
-  if not player or player.connected == false then return Export.cancel(index) end
-  -- A team that no longer exists leaves nothing to finish.
-  if ForceScope.run(ForceScope.view(player), step, player, job) ~= false then remove(index, format) end
+  local force = job_force(player, job)
+  if not force or ForceScope.run(force, step, player, job) ~= false then remove(index, format) end
 end
 
 function Export.on_tick()
@@ -388,7 +452,7 @@ function Export.on_tick()
     for format in pairs(jobs) do work[#work + 1] = { index, format } end
   end
   for _, entry in ipairs(work) do
-    if storage.exports and storage.exports[entry[1]] then advance(entry[1], entry[2]) end
+    advance(entry[1], entry[2])
   end
 end
 
@@ -410,6 +474,10 @@ function Export.on_string_translated(e)
     local job = jobs[format]
     local i = job and job.pending and job.pending[e.id]
     if i then
+      if not job_force(game.get_player(e.player_index), job) then
+        remove(e.player_index, format)
+        return true
+      end
       job.pending[e.id] = nil
       job.waiting = job.waiting - 1
       if e.translated then job.translated[i] = e.result end
@@ -465,15 +533,17 @@ local function run_table(player, us, source, format, job, names)
   if not data or #data.rows == 0 or format == "sankeymatic" and not Matic.drawable(data) then return false end
   local content = format == "sankeymatic" and "sankeymatic" or source == "balance" and "table"
     or source == "graph" and us.tab_id == "balance" and "flow" or (source == "history" or source == "trains") and source or nil
-  job.data, job.format = data, format
+  job.data, job.format, job.source_surface = data, format, data.surface
   if not job.copy then job.path = Export.path(us, content, EXTENSIONS[format], names) end
   data.view, data.subject, data.tick = view_name(us), content ~= "table" and select(2, view_name(us)) or nil, game.tick
   local strings = Csv.strings(data)
   if format == "sankeymatic" then
-    local notes = Matic.notes(show_title(us), show_subtitle(us, data.basis, data.recorded_seconds))
+    local notes = Matic.notes(show_title(us), show_subtitle(us, data.basis, data.recorded_seconds), watermark_caption(job.watermark))
     job.first_note, job.notes = #strings, #notes
     for _, note in ipairs(notes) do strings[#strings + 1] = note end
   end
+  if format == "json" or format == "sankeymatic" then data.watermark = job.watermark end
+  job.watermark = nil
   translate(player, job, strings)
   return true
 end
@@ -483,6 +553,8 @@ local function run_image(player, us, job, names)
   local L, chart = build_chart(player, us, { defer = defer })
   if not L then return false end
   job.layout, job.chart, job.path = L, chart, Export.path(us, nil, "png", names)
+  job.source_surface = us.sidx
+  job.style = Export.png_style(player.index)
   job.title, job.subtitle = show_title(us), show_subtitle(us, chart.basis, chart.recorded_seconds)
   if defer and defer.request then
     job.phase, job.request = "layout", defer.request
@@ -505,7 +577,8 @@ function Export.run(player, us, source, format, names, copy)
     message(player, Loc("export-busy"))
     return false
   end
-  local job = { tick = game.tick, copy = copy or nil }
+  local enabled, text = Export.watermark(player.index)
+  local job = { tick = game.tick, copy = copy or nil, watermark = enabled and text or nil, force_index = ForceScope.view(player).index }
   local started
   if format == "png" then started = run_image(player, us, job, names)
   else started = run_table(player, us, source, format, job, names) end

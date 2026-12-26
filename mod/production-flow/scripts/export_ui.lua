@@ -1,11 +1,12 @@
 -- The Export flyout under the window's title bar. It is part of the window, so
--- it moves and closes with it. Only the save label persists between openings.
+-- it moves and closes with it. The file name is reset when the flyout closes.
 local Loc = require("scripts.locale")
 local Export = require("scripts.export")
 
 local UI = {}
 UI.NAME = "ssk_export"
 UI.COPY_NAME = "ssk_export_copy"
+UI.STYLES = Export.STYLES
 local WIDTH, ROW_H, ROW_GAP, STATUS_H = 600, 28, 8, 56
 local BUTTON_W, BUTTON_GAP = 120, 8
 -- The vertical frame puts 4 px between its children.
@@ -14,6 +15,8 @@ local FRAME_GAP = 4
 local CAPTIONS = { png = Loc("export-png"), sankeymatic = Loc("export-sankeymatic"), csv = Loc("export-csv"), json = Loc("export-json") }
 local HELP = { png = Loc("export-png-help"), sankeymatic = Loc("export-sankeymatic-help"), csv = Loc("export-csv-help"),
   json = Loc("export-json-help") }
+
+local STYLE_CAPTIONS = { compact = Loc("export-style-compact"), cards = Loc("export-style-cards"), tier_legend = Loc("export-style-tier-legend") }
 
 local function signature(options)
   local parts = {}
@@ -44,6 +47,8 @@ end
 
 function UI.on_player_removed(index)
   if storage.export_save_names then storage.export_save_names[index] = nil end
+  Export.set_png_style(index, nil)
+  Export.set_watermark(index, true, "")
 end
 
 local function fields(panel)
@@ -56,12 +61,42 @@ local function custom_name(panel, file)
 end
 
 local function add_field(entries, name, caption, value, tooltip, width)
-  entries.add { type = "label", caption = caption }.style.width = 136
+  entries.add { type = "label", caption = caption, tooltip = tooltip }.style.width = 136
   local row = entries.add { type = "flow", name = name, direction = "horizontal" }
   row.style.vertical_align = "center"
   local field = row.add { type = "textfield", name = "field", text = value, tooltip = tooltip }
   field.style.width, field.style.height = width, ROW_H
   return row, field
+end
+
+-- Always listed, so the panel keeps its shape; views without a chart disable it.
+local function add_style(entries, options, index, width)
+  local enabled, reason, items, selected = false, Loc("export-no-chart"), {}, 1
+  for _, row in ipairs(options) do
+    for _, format in ipairs(row.formats) do
+      if format == "png" then enabled, reason = row.enabled, row.reason end
+    end
+  end
+  for i, style in ipairs(UI.STYLES) do
+    items[i] = STYLE_CAPTIONS[style]
+    if style == Export.png_style(index) then selected = i end
+  end
+  local tooltip = enabled and Loc("export-style-help") or reason
+  local caption = entries.add { type = "label", caption = Loc("export-style"), tooltip = tooltip }
+  caption.style.width = 136
+  local picker = entries.add { type = "drop-down", name = "png_style", items = items, selected_index = selected,
+    enabled = enabled, tooltip = tooltip, tags = { ssk_ui = "export_png_style" } }
+  picker.style.width, picker.style.height = width, ROW_H
+end
+
+local function add_watermark(entries, index, width)
+  local enabled, text = Export.watermark(index)
+  local toggle = entries.add { type = "checkbox", name = "watermark_toggle", state = enabled, caption = Loc("export-watermark"),
+    tooltip = Loc("export-watermark-help"), tags = { ssk_ui = "export_watermark_toggle" } }
+  toggle.style.width = 136
+  local field = entries.add { type = "textfield", name = "watermark_text", text = text, enabled = enabled,
+    tooltip = Loc("export-watermark-text-help"), tags = { ssk_ui = "export_watermark_text" } }
+  field.style.width, field.style.height = width, ROW_H
 end
 
 local function icon(parent, sprite, tooltip, tags, enabled)
@@ -110,6 +145,8 @@ function UI.open(window, us, player, custom)
   label_field.tags = { ssk_ui = "export_save_label" }
   local file_row = add_field(entries, "file_name", Loc("export-file-name"), custom or suggested, Loc("export-file-name-help"), field_w)
   icon(file_row, "utility/reset", Loc("export-file-name-reset"), { ssk_ui = "export_reset" })
+  add_style(entries, options, player.index, field_w)
+  add_watermark(entries, player.index, field_w)
   local rows = inner.add { type = "table", name = "rows", column_count = compact and 1 or 3 }
   rows.style.vertical_spacing, rows.style.horizontal_spacing = ROW_GAP, BUTTON_GAP
   for _, row in ipairs(options) do
@@ -141,7 +178,7 @@ function UI.open(window, us, player, custom)
   status.style.single_line = false
   status.style.top_margin, status.style.width = 8, content_w
   if not compact then status.style.height = STATUS_H end
-  local names_height = 2 * ROW_H + 4 + 8 + FRAME_GAP
+  local names_height = 4 * ROW_H + 3 * 4 + 8 + FRAME_GAP
   local height = 4 + 24 + 8 + 4 + 24 + names_height + #options * ROW_H + (#options - 1) * ROW_GAP + 8 + STATUS_H + 16
   if compact then
     height = math.min(window_h - 48, height + #options * 24)
@@ -185,10 +222,32 @@ function UI.reset(window)
 end
 
 function UI.on_text_changed(window, us, player, element)
-  if not UI.is_open(window) or element.tags.ssk_ui ~= "export_save_label" then return false end
+  if not UI.is_open(window) or not (element and element.valid) then return false end
+  local action = element.tags.ssk_ui
+  if action == "export_watermark_text" and element.enabled then
+    local enabled = Export.watermark(player.index)
+    Export.set_watermark(player.index, enabled, element.text)
+    return true
+  end
+  if action ~= "export_save_label" then return false end
   storage.export_save_names = storage.export_save_names or {}
   storage.export_save_names[player.index] = element.text ~= "" and element.text or nil
   UI.sync(window, us, player)
+  return true
+end
+
+function UI.on_checked(player, element)
+  if not (element and element.valid and element.tags.ssk_ui == "export_watermark_toggle") then return false end
+  local _, text = Export.watermark(player.index)
+  Export.set_watermark(player.index, element.state, text)
+  element.parent.watermark_text.enabled = element.state
+  return true
+end
+
+function UI.on_selection(player, element)
+  if element.tags.ssk_ui ~= "export_png_style" then return false end
+  local style = UI.STYLES[element.selected_index]
+  if style then Export.set_png_style(player.index, style) end
   return true
 end
 

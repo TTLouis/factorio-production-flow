@@ -63,8 +63,8 @@ function Matic.drawable(data)
 end
 
 -- Captions for Matic.encode, to be translated first.
-function Matic.notes(title, subtitle)
-  return { title, subtitle, Loc("export-matic-paste"), Loc("export-matic-units"), Loc("export-matic-returns"), Loc("export-matic-return") }
+function Matic.notes(title, subtitle, watermark)
+  return { title, subtitle, Loc("export-matic-paste"), Loc("export-matic-units"), Loc("export-matic-returns"), Loc("export-matic-return"), watermark }
 end
 
 -- notes[i] is the player's text for Matic.notes()[i], or false when it is missing.
@@ -91,6 +91,12 @@ function Matic.encode(data, translated, notes)
     if notes[i] and (i < 5 or #returns > 0) then
       lines[#lines + 1] = Loc.join("// ", (Csv.plain(notes[i]):gsub("[%c%s]+", " ")))
     end
+  end
+  if data.watermark ~= nil then
+    -- Keep the credit when the client could not return a translation.
+    local credit = "Generated from Production Flow by TTLouis"
+    local watermark = notes[7] or (data.watermark == "" and credit or Loc.join(credit, " · ", data.watermark))
+    lines[#lines + 1] = Loc.join("// ", (watermark:gsub("[%c%s]+", " ")))
   end
   local function block(entries)
     lines[#lines + 1] = ""

@@ -144,6 +144,10 @@ def raw_text_errors(source, name="source"):
         if name == "data.lua" and (value in ("PAGEUP", "PAGEDOWN") or
                                    re.fullmatch(r"SHIFT \+ mouse-wheel-(?:up|down)", value)):
             continue
+        if name.endswith("export_json.lua") and value in ("Production Flow", "TTLouis"):
+            continue  # Stable generator metadata.
+        if name.endswith("export_sankeymatic.lua") and value == "Generated from Production Flow by TTLouis":
+            continue  # Credit for files exported without a translation response.
         visible = re.sub(r'%%|%[-+ #0]*\d*(?:\.\d+)?[cdiouxXeEfgGqs]', '', value)
         visible = re.sub(r"\[[^\]]*\]", "", visible)
         if re.search(r"[A-Z]|[a-z][ ,:;\n][a-zA-Z]", visible):

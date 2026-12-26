@@ -539,6 +539,23 @@ format. `scripts/export.lua` runs them:
   `take_screenshot` with `by_player`, keeps the drawing for 60 ticks and then
   destroys it. The region starts at y = 65536, away from the live charts, and is
   visible only to the exporting player. No chunks are generated there.
+  The flyout's **PNG style** is each player's own choice, kept in
+  `storage.export_png_styles` (`nil` means `compact`) and never changed by the
+  size of the chart:
+  - `compact` draws the window's chart.
+  - `cards` puts a tooltip card at every node. `Cards.arrange` computes its own
+    columns and heights from the chart's tiers and links.
+  - `tier_legend` draws the compact chart with recipe badges (`R1`, `R2`, …)
+    and lists the cards under each tier. `Cards.widen` copies the layout and
+    adds room between columns whose cards need it, so ribbons keep their shape.
+- **Tooltip cards:** `scripts/export_cards.lua` holds the contents, the look and
+  both layouts. `Cards.collect` turns a chart into plain rows of text, icons and
+  rates. The job keeps those rows, sends each distinct caption for translation
+  once, and computes positions when the names arrive, because card widths depend
+  on them. Neither layout changes the chart it reads. A recipe with one product
+  has no node of its own, so its card goes with that product. "Made in" lists
+  the machines running the recipe on the surface or in the cell; without any, it
+  lists up to four that could craft it.
 - **CSV:** `scripts/export_csv.lua` builds the table. Names are translated for
   the exporting player first, then the file is written in one call with
   `for_player`. The two formats below write the same tables the same way.
@@ -571,6 +588,7 @@ Larger charts drop antialiasing first and then zoom.
 python tests/export_native.py
 python tests/export_native.py --source-ref HEAD
 python tests/export_native.py --multiplayer --cases sankey balance
+python tests/export_native.py --width 800 --height 600 --scale 1.5 --flyouts-only --cases sankey history
 ```
 
 The runner loads a private copy of a save from the workspace `test-saves/`

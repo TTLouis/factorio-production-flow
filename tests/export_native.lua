@@ -41,7 +41,7 @@ local function click(UI, player, element)
     shift = false, control = false, alt = false } ~= nil or true)
 end
 local function shoot(player, name)
-  game.take_screenshot { player = player, path = "export-native/" .. name .. ".png", resolution = { 1920, 1080 }, show_gui = true, force_render = true }
+  game.take_screenshot { player = player, path = "export-native/" .. name .. ".png", resolution = { Config.width, Config.height }, show_gui = true, force_render = true }
 end
 local function objects() return #rendering.get_all_objects(script.mod_name) end
 local function busiest(sidx, period)
@@ -53,19 +53,22 @@ local function busiest(sidx, period)
   return name
 end
 
+-- A cell of working assemblers, so its chart has several recipes.
 local function make_cell(player, surface)
+  local members, positions, count = {}, {}, 0
   for _, machine in ipairs(surface.find_entities_filtered {type = "assembling-machine", force = player.force, limit = 512}) do
-    if machine.get_recipe() then
-      local cells = storage.production_cells
-      local id, unit = cells.next_id, machine.unit_number
-      cells.records[id] = {id = id, name = "Circuit Line / #A", surface_index = surface.index,
-        members = {[unit] = machine}, positions = {[unit] = machine.position}}
-      cells.next_id = id + 1
-      Cells.reindex()
-      return id
+    if machine.get_recipe() and count < (Config.baseline and 1 or 24) then
+      local unit = machine.unit_number
+      members[unit], positions[unit], count = machine, machine.position, count + 1
     end
   end
-  error("No working assembler was found for the selected-cell fixture")
+  assert(count > 0, "No working assembler was found for the selected-cell fixture")
+  local cells = storage.production_cells
+  local id = cells.next_id
+  cells.records[id] = {id = id, name = "Circuit Line / #A", surface_index = surface.index, members = members, positions = positions}
+  cells.next_id = id + 1
+  Cells.reindex()
+  return id
 end
 
 local function open(UI, player, state, case)
@@ -98,7 +101,10 @@ local function steps()
     list[#list + 1] = { "window", case }
     if Export then
       list[#list + 1] = { "flyout", case }
-      if not Config.baseline then
+      if Config.flyouts_only and not Config.baseline and Config.width < 1000 then
+        list[#list + 1] = { "flyout_bottom", case }
+      end
+      if not Config.baseline and not Config.flyouts_only then
         if clipboard and case.name == "sankey" then
           list[#list + 1] = { "copy", case, "chart:sankeymatic" }
           list[#list + 1] = { "copy_shot", case }
@@ -117,10 +123,30 @@ local function steps()
           list[#list + 1] = { "wait", case, id }
         end
         list[#list + 1] = { "saved", case }
+        -- Last, so the factory runs as little as possible between the text formats.
+        if case.exports[1] == "chart:png" then
+          for _, style in ipairs(Config.styles) do
+            list[#list + 1] = { "style", case, style }
+            list[#list + 1] = { "wait", case, "chart:png" }
+          end
+          list[#list + 1] = { "default_style", case }
+        end
+        if Config.watermark_variants and case.name == "focus" then
+          for _, variant in ipairs({ "custom", "off" }) do
+            list[#list + 1] = { "watermark", case, variant }
+            list[#list + 1] = { "watermark_shot", case, variant }
+            for _, id in ipairs({ "chart:png", "chart:sankeymatic", "graph:json" }) do
+              local request = { id = id, variant = variant }
+              list[#list + 1] = { "watermark_export", case, request }
+              list[#list + 1] = { "wait", case, id }
+            end
+          end
+          list[#list + 1] = { "watermark", case, "default" }
+        end
       end
     end
   end
-  if Export and not Config.baseline then
+  if Export and not Config.baseline and not Config.flyouts_only then
     local chart
     for _, case in ipairs(Config.cases) do if not chart and case.exports[1] == "chart:png" then chart = case end end
     if chart then
@@ -147,20 +173,32 @@ function actions.flyout(UI, player, state, case)
   if not window(player).ssk_export then
     click(UI, player, window(player).ssk_window_bar.ssk_export_button)
     assert(window(player).ssk_export, "The flyout did not open")
-    if clipboard and case.name == "sankey" then
+    if clipboard and not Config.flyouts_only and case == Config.cases[1] then
       local names = window(player).ssk_export.inner.names
       local edit = names.save_label.field
       edit.text = "BobAngel / ?"
       assert(UI.on_text_changed { player_index = player.index, element = edit })
-      assert(names.file_name.field.text:find("^BobAngel_full_sankey_"), names.file_name.field.text)
+      assert(names.file_name.field.text:find("^BobAngel_"), names.file_name.field.text)
     end
     return false
   end
-  if clipboard and case.name == "balance" then
+  if clipboard and not Config.flyouts_only and case.name == "balance" then
     assert(window(player).ssk_export.inner.names.save_label.field.text == "BobAngel / ?", "Save label did not persist")
   end
   shoot(player, "flyout-" .. case.name)
   state.results.flyouts = true
+  return true
+end
+function actions.flyout_bottom(_, player, state, case)
+  local scroll = window(player).ssk_export.inner
+  assert(scroll.type == "scroll-pane" and scroll.horizontal_scroll_policy == "never")
+  if not state.flyout_scrolled then
+    scroll.scroll_to_bottom()
+    state.flyout_scrolled = true
+    return false
+  end
+  shoot(player, "flyout-bottom-" .. case.name)
+  state.flyout_scrolled = nil
   return true
 end
 -- An export is written as "source:format".
@@ -227,6 +265,64 @@ local function begin(player, state, case, id)
   state.export = { case = case.name, id = id, tick = game.tick, before = objects(), peak = 0 }
   printed = {}
 end
+local function choose_style(UI, player, style)
+  local panel = window(player).ssk_export
+  local picker = assert(find(panel, function(e) return e.tags.ssk_ui == "export_png_style" end), "No PNG style control")
+  assert(picker.enabled, "The PNG style control is disabled")
+  for i, name in ipairs(ExportUI.STYLES) do if name == style then picker.selected_index = i end end
+  assert(UI.on_selection { player_index = player.index, element = picker })
+  assert(Export.png_style(player.index) == style, "The PNG style was not saved")
+end
+-- Every style of a chart, through the real control and with its own file name.
+function actions.style(UI, player, state, case, style)
+  choose_style(UI, player, style)
+  window(player).ssk_export.inner.names.file_name.field.text = "style-" .. case.name .. "-" .. style
+  begin(player, state, case, "chart:png")
+  state.export.style = style
+  click(UI, player, option(player, "chart", "png", "export_file"))
+  assert(storage.exports, "The export did not start")
+  if style ~= "compact" and not state.saved_style then
+    state.saved_style = true
+    if not game.is_multiplayer() then game.auto_save("export-style-midway") end
+  end
+  return true
+end
+function actions.default_style(UI, player)
+  choose_style(UI, player, "compact")
+  click(UI, player, find(window(player).ssk_export, function(e) return e.tags.ssk_ui == "export_reset" end))
+  return true
+end
+
+function actions.watermark(UI, player, _state, _case, variant)
+  local names = window(player).ssk_export.inner.names
+  local toggle, field = names.watermark_toggle, names.watermark_text
+  toggle.state = variant ~= "off"
+  assert(UI.on_checked { player_index = player.index, element = toggle } and field.enabled == toggle.state)
+  if field.enabled then
+    field.text = variant == "custom" and ('  ' .. Config.watermark_note .. '  ') or ""
+    assert(UI.on_text_changed { player_index = player.index, element = field })
+  end
+  local enabled, text = Export.watermark(player.index)
+  assert(enabled == toggle.state and text == (variant == "default" and "" or Config.watermark_note))
+  return true
+end
+
+function actions.watermark_shot(_ui, player, _state, _case, variant)
+  shoot(player, "watermark-" .. variant)
+  return true
+end
+
+function actions.watermark_export(UI, player, state, case, request)
+  local names = window(player).ssk_export.inner.names
+  local source, format = parts(request.id)
+  names.file_name.field.text = "watermark-" .. request.variant
+  begin(player, state, case, request.id)
+  state.export.watermark_variant = request.variant
+  click(UI, player, option(player, source, format, "export_file"))
+  assert(storage.exports, "The watermark export did not start")
+  return true
+end
+
 function actions.export(UI, player, state, case, id)
   local source, format = parts(id)
   local button = option(player, source, format, "export_file")
@@ -257,7 +353,11 @@ function actions.wait(_, player, state)
   local message = printed[1]
   run.path = message[2]
   assert(message[1] == "production-flow.export-saved" and run.path, "Export failed: " .. serpent.line(message))
-  if clipboard and run.case == "sankey" then
+  if run.watermark_variant then
+    assert(run.path:find("/watermark-" .. run.watermark_variant .. ".", 1, true), run.path)
+  elseif run.style then
+    assert(run.path:find("/style-", 1, true), run.path)
+  elseif clipboard and run.case == "sankey" then
     assert(run.path:find("/BobAngel_full_sankey", 1, true) and run.path:match("_t%d+%."), run.path)
   elseif clipboard and run.case == "balance" then
     local source = parts(run.id)
@@ -306,6 +406,7 @@ function T.tick(UI)
     storage.export_native = state
     if player.cheat_mode ~= nil and player.opened then player.opened = nil end
     if game.tick_paused then game.tick_paused = false end
+    if Config.width < 1280 then player.mod_settings["ssk-allow-small-window"] = { value = true } end
   end
   if game.tick < state.next_tick then return end
   if not state.focus then
@@ -334,8 +435,9 @@ function T.tick(UI)
     return
   end
   if actions[step[1]](UI, player, state, step[2], step[3]) then
-    log("EXPORT NATIVE STEP " .. state.step .. "/" .. #plan .. " " .. step[1] .. " " .. step[2].name .. " " .. (step[3] or ""))
-    state.step, state.next_tick = state.step + 1, game.tick + (step[1] == "export" and 1 or 45)
+    local argument = type(step[3]) == "table" and step[3].id or step[3]
+    log("EXPORT NATIVE STEP " .. state.step .. "/" .. #plan .. " " .. step[1] .. " " .. step[2].name .. " " .. (argument or ""))
+    state.step, state.next_tick = state.step + 1, game.tick + ((step[1] == "export" or step[1] == "style") and 1 or 45)
   end
 end
 

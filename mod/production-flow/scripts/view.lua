@@ -2593,6 +2593,7 @@ local function pack_tracks(segments)
   for _, track in ipairs(tracks) do width = width + track.width + 6 end
   return tracks, width
 end
+V.pack_tracks = pack_tracks
 
 local FOCUS_LAYOUT_UNITS = 1280
 local FOCUS_LAYOUT_PHASES = 16

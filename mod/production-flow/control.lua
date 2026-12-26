@@ -46,6 +46,7 @@ end
 -- Re-baseline statistics because the engine may combine cumulative counters.
 if defines.events.on_forces_merged then
   script.on_event(defines.events.on_forces_merged, function(e)
+    Export.on_forces_merged(e.source_index, e.destination.index)
     UI.discard_all_hidden()
     Mining.invalidate(nil, nil, e.source_index, e.destination.index)
     local teams = storage.force_production
@@ -351,6 +352,7 @@ on_player_event(defines.events.on_player_changed_surface, function(e)
   UI.on_surface_changed(player)
 end)
 script.on_event(defines.events.on_player_changed_force, function(e)
+  Export.cancel(e.player_index)
   local player = game.get_player(e.player_index)
   if e.force and e.force.valid ~= false then ForceScope.run(e.force, Cells.cancel, player) end
   track(player.force)

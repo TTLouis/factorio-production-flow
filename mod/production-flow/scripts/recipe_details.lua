@@ -43,6 +43,7 @@ local function rate_of(rate, part, input)
   if input then return rate.normal * part.amount end
   return rate.normal * part.amount + rate.bonus * (part.prod or part.amount)
 end
+RD.rate_of = rate_of
 
 local function append_side(parts, list, input, rate, fmt)
   for i, part in ipairs(list) do
@@ -136,6 +137,30 @@ local function machines_for(context, recipe)
   end)
   group_cache[recipe] = groups
   return groups
+end
+RD.machine_groups = machines_for
+
+-- Machines that can craft a recipe, in the game's own order. Prototypes never
+-- change while a save is loaded, so every peer keeps the same list.
+local crafters = {}
+local CRAFTER_TYPES = { ["assembling-machine"] = true, furnace = true, ["rocket-silo"] = true }
+function RD.crafters(recipe)
+  if crafters[recipe] then return crafters[recipe] end
+  local list, seen, prototype = {}, {}, prototypes.recipe[recipe]
+  for _, category in ipairs(prototype and prototype.categories or {}) do
+    for name, entity in pairs(prototypes.get_entity_filtered { { filter = "crafting-category", crafting_category = category } }) do
+      if CRAFTER_TYPES[entity.type] and not entity.hidden and not seen[name] then
+        seen[name] = true
+        list[#list + 1] = entity
+      end
+    end
+  end
+  table.sort(list, function(a, b)
+    if a.order ~= b.order then return a.order < b.order end
+    return a.name < b.name
+  end)
+  crafters[recipe] = list
+  return list
 end
 
 local function machine_line(group)

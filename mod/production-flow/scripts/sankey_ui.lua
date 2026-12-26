@@ -1108,6 +1108,15 @@ local function draw_return_markers(y, stops, zoom, draw_sprite)
   end
 end
 
+local function return_caption(route)
+  local origin = route.sources[1]
+  local recipe = route.recipe and localised_name({ key = route.recipe, kind = "recipe" })
+  return route.fuel and Loc("cells-fuel-return", localised_name(origin), fmt(route.rate))
+    or recipe and Loc("sankey-return-recipe", recipe)
+    or route.catalyst and Loc("sankey-return-catalyst", localised_name(origin))
+    or Loc("sankey-return-flow", localised_name(origin), localised_name(route.targets[1].node))
+end
+
 local function draw_return(L, late, width, show_markers, zoom, overview_returns, i, route, draw_sprite)
     local y = L.return_y + (i - 1) * 28
     local origin = route.sources[1]
@@ -1142,12 +1151,7 @@ local function draw_return(L, late, width, show_markers, zoom, overview_returns,
       stop_at(from, "source")
       first, last = math.min(first, from), math.max(last, from)
     end
-    local destination = route.targets[1].node
-    local recipe = route.recipe and localised_name({ key = route.recipe, kind = "recipe" })
-    local caption = route.fuel and Loc("cells-fuel-return", localised_name(origin), fmt(route.rate))
-      or recipe and Loc("sankey-return-recipe", recipe)
-      or route.catalyst and Loc("sankey-return-catalyst", localised_name(origin))
-      or Loc("sankey-return-flow", localised_name(origin), localised_name(destination))
+    local caption = return_caption(route)
     for _, user in ipairs(route.targets) do
       local consumer = user.node
       local x, target_y = user.route_x or (consumer.x - offset), user.target_y or (consumer.y + consumer.h / 2)
@@ -1174,7 +1178,8 @@ end
 
 -- The PNG export draws the same layout without the window's GUI elements.
 SK.chart = { name = localised_name, sprite = sprite_for, base_key = base_key, color = ribbon_color, rate = node_rate,
-  usage = selected_usage, heading = column_heading, cell_inputs = cell_inputs, returns = draw_return }
+  usage = selected_usage, heading = column_heading, cell_inputs = cell_inputs, returns = draw_return,
+  return_caption = return_caption, return_markers = draw_return_markers, format = fmt }
 
 local function chart_selection(us)
   return us.sel or (us.view == "focus" and us.focus or nil)

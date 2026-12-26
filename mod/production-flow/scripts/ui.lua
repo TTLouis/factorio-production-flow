@@ -1464,6 +1464,7 @@ function UI.on_click(e)
 end
 
 function UI.change_observed_force(player, force)
+  Export.cancel(player.index)
   local open = UI.is_open(player)
   local old = ustate(player.index)
   local tab, period, surface = old.tab_id, old.period, old.surface
@@ -1511,6 +1512,7 @@ function UI.on_selection(e)
   if not el or el.valid == false then return false end
   local tags = el.tags
   if not tags or next(tags) == nil then return false end
+  if ExportUI.on_selection(game.get_player(e.player_index), el) then return true end
   if tags.ssk_ui == "observed_force" then
     local player = game.get_player(e.player_index)
     if not ForceScope.spectator(player) then return true end
@@ -1662,6 +1664,7 @@ function UI.on_hover(e, entering)
 end
 
 function UI.on_checked(e)
+  if ExportUI.on_checked(game.get_player(e.player_index), e.element) then return true end
   local u0 = ustate(e.player_index)
   if u0.tab_id=="transfers" and SERockets.available() and SELogisticsUI.on_checked(e,u0.se_logistics or {}) then
     UI.refresh(game.get_player(e.player_index))

@@ -38,8 +38,11 @@ CASES = {
     'transfers': dict(tab='transfers', exports=tables('transfers')),
     'trains': dict(tab='cells', view='train_history', exports=tables('trains')),
     'cells': dict(tab='cells', exports=CHART + GRAPH),
+    'cells_all': dict(tab='cells', exports=['chart:png']),
 }
+STYLES = ['compact', 'cards', 'tier_legend']
 DONE = 'EXPORT NATIVE PASS'
+WATERMARK_NOTE = 'Audit [item=iron-plate] [tag] "review"'
 
 
 def lua(value):
@@ -51,8 +54,8 @@ def lua(value):
 
 
 def prepare(args):
-    options = argparse.Namespace(save=args.save, mods=args.mods, exe=args.exe, scale=args.scale, language=args.language, width=1920,
-        height=1080, warm_seconds=0, viewport=False, reuse_recorded_history=True, inspect=None, inspect_expanded=[])
+    options = argparse.Namespace(save=args.save, mods=args.mods, exe=args.exe, scale=args.scale, language=args.language, width=args.width,
+        height=args.height, warm_seconds=0, viewport=False, reuse_recorded_history=True, inspect=None, inspect_expanded=[])
     source = None
     if args.source_ref:
         source = TESTS / 'out' / f'export-source-{os.getpid()}'
@@ -85,6 +88,8 @@ def prepare(args):
     target = stage / 'mods/production-flow'
     shutil.copyfile(TESTS / 'export_native.lua', target / 'scripts/modded_gui.lua')
     config = {'period': args.period, 'focus': args.focus, 'baseline': bool(args.source_ref),
+              'width': args.width, 'height': args.height, 'styles': args.styles, 'flyouts_only': args.flyouts_only,
+              'watermark_variants': args.watermark_variants, 'watermark_note': WATERMARK_NOTE,
               'cases': [dict(CASES[name], name=name) for name in args.cases]}
     (target / 'scripts/export_native_config.lua').write_text('return ' + lua(config) + '\n', encoding='utf-8')
     control = target / 'control.lua'
@@ -111,7 +116,7 @@ def launch(stage, name, config, command):
 
 def run(stage, args):
     """Returns the folder that holds the exporting player's files."""
-    client = ['--window-size', '1920x1080', '--disable-audio', '--disable-migration-window', '--force-graphics-preset', 'low']
+    client = ['--window-size', f'{args.width}x{args.height}', '--disable-audio', '--disable-migration-window', '--force-graphics-preset', 'low']
     processes, write_data = [], stage
     deadline = time.monotonic() + args.timeout
 
@@ -208,12 +213,16 @@ def require_acyclic(edges, path):
         raise RuntimeError(f'The flows form a loop: {path}')
 
 
-def check_json(path):
+def check_json(path, variant=None):
     def no_constant(name):
         raise ValueError(f'{name} is not JSON')
     data = json.loads(path.read_bytes().decode('utf-8'), parse_constant=no_constant)
-    if data['version'] != 1 or set(data['meta']) != GRAPH_META:
-        raise RuntimeError(f"Unexpected header: {path}: {data['meta']}")
+    meta = data['meta']
+    expected = {} if variant == 'off' else {'generator': 'Production Flow', 'mod_author': 'TTLouis'}
+    if variant == 'custom':
+        expected['watermark'] = WATERMARK_NOTE
+    if data['version'] != 1 or set(meta) != GRAPH_META | expected.keys() or any(meta[k] != v for k, v in expected.items()):
+        raise RuntimeError(f"Unexpected header: {path}: {meta}")
     result = {'format': data['format'], 'bytes': path.stat().st_size}
     if data['format'] == 'production-flow-table':
         if not data['rows'] or any(set(row) != set(data['columns']) for row in data['rows']):
@@ -234,7 +243,7 @@ def check_json(path):
     return dict(result, nodes=len(nodes), links=len(links), returns=sum(k['kind'] == 'return' for k in links))
 
 
-def check_sankeymatic(path):
+def check_sankeymatic(path, credit, template, variant=None):
     """Read the file with the line patterns of SankeyMATIC's own parser (constants.js, sankeymatic.js)."""
     comment = re.compile(r"^(?:'|//)")
     setting = re.compile(r'^((?:\w+\s*){1,2}) (#?[\w.-]+)$', re.A)
@@ -243,6 +252,11 @@ def check_sankeymatic(path):
     back = re.compile(r'^// [^:]+: (.+) \[([\d.]+)\] (.+)$')
     colors, flows, notes, returns = {}, [], [], []
     text = path.read_bytes().decode('utf-8')
+    header = text.partition('\n\n')[0].splitlines()
+    watermark = [line for line in header if 'Production Flow' in line and 'TTLouis' in line]
+    expected = template.replace('__1__', credit).replace('__2__', WATERMARK_NOTE) if variant == 'custom' else credit
+    if watermark != ([] if variant == 'off' else ['// ' + expected]):
+        raise RuntimeError(f'Unexpected watermark: {path}: {watermark}')
     for line in filter(None, text.split('\n')):
         if comment.match(line):
             (returns if back.match(line) else notes).append(line)
@@ -269,15 +283,12 @@ def check_sankeymatic(path):
     return {'nodes': len(colors), 'links': len(flows), 'returns': len(returns), 'bytes': path.stat().st_size}
 
 
-CHECKS = {'.png': check_png, '.csv': check_csv, '.json': check_json, '.txt': check_sankeymatic}
-
-
 def compare_formats(exports):
     """The three text formats of one chart or table hold the same data.
 
     The factory keeps running between two exports, so rates and order may shift.
     """
-    found = {(e['case'], e['id']): e for e in exports}
+    found = {(e['case'], e['id']): e for e in exports if not e.get('style') and not e.get('watermark_variant')}
     for (case, name), table in found.items():
         source, kind = name.split(':')
         other = found.get((case, source + ':json')) if kind == 'csv' else None
@@ -308,31 +319,47 @@ def validate(stage, output, args):
     kinds = ['window']
     if results.get('flyouts'):
         kinds.append('flyout')
-    if not args.source_ref:
+        if args.flyouts_only and not args.source_ref and args.width < 1000:
+            kinds.append('flyout-bottom')
+    full = not args.source_ref and not args.flyouts_only
+    if full:
         kinds.append('saved')
     expected = {f'{kind}-{case}.png' for case in args.cases for kind in kinds}
-    if not args.source_ref and 'sankey' in args.cases:
+    if full and 'sankey' in args.cases:
         expected.add('copy-sankey.png')
         if results.get('copy_limit_bytes') != 200000 or not results.get('copies', {}).get('chart:sankeymatic'):
             raise RuntimeError('SankeyMATIC copy or the native text-box size check failed')
-    if not args.source_ref and 'balance' in args.cases:
+    if full and 'balance' in args.cases:
         if not {'graph:csv', 'graph:json'} <= results.get('copies', {}).keys():
             raise RuntimeError('Balance CSV or JSON copy failed')
+    if args.watermark_variants:
+        expected.update({'watermark-custom.png', 'watermark-off.png'})
     shots = {}
     for path in (output / 'export-native').glob('*.png'):
         with Image.open(path) as screenshot:
-            if screenshot.size != (1920, 1080):
+            if screenshot.size != (args.width, args.height):
                 raise RuntimeError(f'Unexpected capture size: {path}: {screenshot.size}')
         shots[path.name] = digest(path)
     if set(shots) != expected:
         raise RuntimeError(f'Unexpected captures: {sorted(set(shots) ^ expected)}')
-    files = {p.relative_to(output).as_posix(): p for p in (output / 'production-flow').glob('*')} if not args.source_ref else {}
+    files = {p.relative_to(output).as_posix(): p for p in (output / 'production-flow').glob('*')} if full else {}
     if results['scale'] != args.scale or results['locale'] != args.language or len(files) != len(results['exports']):
         raise RuntimeError(f"Locale {results['locale']}; scale {results['scale']}; {len(files)} files for {len(results['exports'])} exports")
-    for export in results['exports'] if not args.source_ref else []:
-        path = files[export['path'].removeprefix('script-output/')]
-        export.update(file=str(path), sha256=digest(path), **CHECKS[path.suffix](path))
-    if not args.source_ref:
+    if full:
+        catalog = ROOT / 'mod/production-flow/locale' / args.language / 'locale.cfg'
+        watermark_locale = dict(re.findall(r'^export-watermark-(credit|note)=(.*)$', catalog.read_text(encoding='utf-8'), re.M))
+        for export in results['exports']:
+            path = files[export['path'].removeprefix('script-output/')]
+            variant = export.get('watermark_variant')
+            if path.suffix == '.png':
+                checked = check_png(path)
+            elif path.suffix == '.csv':
+                checked = check_csv(path)
+            elif path.suffix == '.json':
+                checked = check_json(path, variant)
+            else:
+                checked = check_sankeymatic(path, watermark_locale['credit'], watermark_locale['note'], variant)
+            export.update(file=str(path), sha256=digest(path), **checked)
         compare_formats(results['exports'])
     if args.multiplayer:
         if not results['multiplayer']:
@@ -357,10 +384,17 @@ def main():
     parser.add_argument('--focus', help='Material key for Focus and Balance (default: the busiest intermediate)')
     parser.add_argument('--scale', type=float, default=1)
     parser.add_argument('--language', default='en')
+    parser.add_argument('--width', type=int, default=1920)
+    parser.add_argument('--height', type=int, default=1080)
+    parser.add_argument('--styles', nargs='*', choices=STYLES, default=STYLES, help='PNG styles to export for each chart')
+    parser.add_argument('--flyouts-only', action='store_true', help='Capture the windows and flyouts without exporting')
+    parser.add_argument('--watermark-variants', action='store_true', help='Also export Focus with a custom note and with the watermark off')
     parser.add_argument('--multiplayer', action='store_true', help='Use a headless server and one client')
     parser.add_argument('--port', type=int, default=34297)
     parser.add_argument('--timeout', type=int, default=600)
     args = parser.parse_args()
+    if args.watermark_variants and ('focus' not in args.cases or args.source_ref or args.flyouts_only):
+        parser.error('--watermark-variants requires a Focus export from the working tree')
     args.save = args.save.resolve()
     args.mods = (args.mods or args.save.parent / 'mods').resolve()
     started = time.monotonic()
@@ -374,7 +408,7 @@ def main():
         if changed:
             raise RuntimeError(f'Original save, profile or source changed: {changed}')
     for export in results['exports']:
-        print({k: export[k] for k in ('case', 'id', 'path', 'ticks', 'peak', 'size', 'rows', 'nodes', 'links', 'returns', 'bytes') if k in export})
+        print({k: export[k] for k in ('case', 'id', 'style', 'path', 'ticks', 'peak', 'size', 'rows', 'nodes', 'links', 'returns', 'bytes') if k in export})
     print(f"PASS {len(results['exports'])} exports and {len(results['screenshots_sha256'])} captures in "
         f"{time.monotonic() - started:.0f} s; originals unchanged. {results['materials']} materials on {results['surface']}")
 

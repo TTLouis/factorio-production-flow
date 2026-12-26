@@ -52,10 +52,19 @@ function Json.encode(data, translated)
   local meta = { view = data.view, subject = data.subject, surface_id = data.surface or nil,
     surface_name = data.surface and Csv.value(data, first, "surface_name", translated) or nil,
     period_seconds = data.period_seconds, recorded_seconds = data.recorded_seconds, basis = data.basis or first.basis or "measured", tick = data.tick }
+  local meta_fields = { "view", "subject", "surface_id", "surface_name", "period_seconds", "recorded_seconds", "basis", "tick" }
+  if data.watermark ~= nil then
+    meta.generator, meta.mod_author = "Production Flow", "TTLouis"
+    meta_fields[#meta_fields + 1] = "generator"
+    meta_fields[#meta_fields + 1] = "mod_author"
+    if data.watermark ~= "" then
+      meta.watermark = data.watermark
+      meta_fields[#meta_fields + 1] = "watermark"
+    end
+  end
   local parts = { scalar("format") .. ":" .. scalar(data.graph and "production-flow-graph" or "production-flow-table"),
     scalar("version") .. ":" .. scalar(VERSION),
-    scalar("meta") .. ":" .. object({ "view", "subject", "surface_id", "surface_name", "period_seconds", "recorded_seconds", "basis", "tick" },
-      function(field) return meta[field] end) }
+    scalar("meta") .. ":" .. object(meta_fields, function(field) return meta[field] end) }
   if data.graph then
     local nodes, links = {}, {}
     for _, row in ipairs(data.rows) do
