@@ -39,6 +39,15 @@ return function(handlers, nth, new_root)
 
   local function panel() return screen.ssk_main.ssk_inner.ssk_tabs.content_sankey.ssk_chart end
   local function plot() return SK.scroll_pane(panel()).ssk_canvas end
+  local function select_output(api, output)
+    local key = "item/cache-output-" .. output
+    local canvas = plot()
+    local target = assert(find(canvas, function(e) return e.tags.ssk_sk == "node" and e.tags.key == key end))
+    local job = storage.sk_draws and storage.sk_draws.jobs[index]
+    assert(api.on_click{element=target, player_index=index})
+    assert(storage.ui[index].sel == key and storage.sk_render[index].selected == key)
+    assert(plot() == canvas and target.valid and (storage.sk_draws and storage.sk_draws.jobs[index]) == job)
+  end
   local function live_objects(layer)
     local count = 0
     for _, object in ipairs(layer and layer.objs or {}) do if object.valid then count = count + 1 end end
@@ -106,7 +115,7 @@ return function(handlers, nth, new_root)
     end
   end
   local function check_storage()
-    for _, field in ipairs({ "ui", "ui_hidden", "ui_disposing", "sk_parked", "sk_render", "sk_retired", "sk_draws", "canvas" }) do
+    for _, field in ipairs({ "ui", "ui_hidden", "ui_disposing", "sk_parked", "sk_render", "sk_retired", "sk_draws", "sk_inspections", "canvas" }) do
       if storage[field] then serializable(storage[field], {}, field) end
     end
   end
@@ -169,6 +178,8 @@ return function(handlers, nth, new_root)
     Canvas.clear = clear
     assert(UI.on_hover({ element = hovered, player_index = index }, true) and storage.sk_hover[index] == hovered)
     UI.on_hover({ element = hovered, player_index = index }, false)
+    select_output(UI, 2)
+    select_output(UI, 1)
 
     -- An old chart with unchanged rates is checked once and kept.
     switch("balance")
@@ -185,10 +196,20 @@ return function(handlers, nth, new_root)
     switch("sankey")
     assert(SK.draw_pending(index) and not SK.draw_blocks_input(index) and not loading() and plot() == canvas,
       "An outdated chart must update in the background")
+    local selected_during_draw
     while SK.draw_pending(index) do
       assert(not loading() and first.valid)
+      local job = storage.sk_draws.jobs[index]
+      if job.card and job.card.phase and not selected_during_draw then
+        select_output(UI, 2)
+        local summary = panel().ssk_body.ssk_sidebar.ssk_selected_material
+        assert(summary.tags.key == us.sel, "The visible inspector must update before the replacement publishes")
+        selected_during_draw = true
+      end
       step()
     end
+    assert(selected_during_draw and storage.sk_render[index].selected == "item/cache-output-2")
+    assert(panel().ssk_body.ssk_sidebar.ssk_selected_material.tags.key == us.sel)
     assert(plot() ~= canvas and #plot().children > 0 and us.chart_viewport.x == x and us.chart_viewport.y == y)
     finish()
     assert(not canvas.valid and not first.valid, "The replaced chart must be released")
@@ -349,6 +370,7 @@ return function(handlers, nth, new_root)
     assert(Fresh ~= UI and not Fresh.is_open(p))
     Fresh.open(p)
     assert(Fresh.is_open(p) and plot() == canvas and not loading(), "A loaded save must reopen the hidden chart")
+    select_output(Fresh, 2)
     Fresh.close(p)
     Fresh = reload()
     local due = storage.ui_hidden[index].expires

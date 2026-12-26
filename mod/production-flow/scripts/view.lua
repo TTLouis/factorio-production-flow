@@ -1618,7 +1618,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
           end
         end
         for k in pairs(L.nodes) do
-          if k:sub(1, 7) == "recipe/" then add_obs(k:sub(8)) end
+          if k:sub(1, 7) == "recipe/" then add_obs(k:sub(8):gsub("#.*$", "")) end
         end
         if L.details and L.details.rates then
           for rname in pairs(L.details.rates) do add_obs(rname) end
@@ -1627,7 +1627,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
     end
     L.render_fingerprint = Budget.fingerprint(signature, L, {
       minimum_evidence, has_mining and L.seconds, source and source.empty, L.column_labels, L.all_tiers, L.details and L.details.rates,
-      L.details and RecipeDetails.machine_counts(L.details), us.sel, us.pinned, us.show_labels,
+      L.details and RecipeDetails.machine_counts(L.details), (source or us.neighborhood) and us.sel, us.pinned, us.show_labels,
       us.chart_zoom, us.chart_fit, us.renderer, us.color_mode, player.display_scale, us.detailed_ribbons,
       player.mod_settings["ssk-return-direction-markers"] and player.mod_settings["ssk-return-direction-markers"].value,
       stock_known, stock_snap, status_snap,

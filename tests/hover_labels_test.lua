@@ -5,7 +5,7 @@ local c = player.gui.screen.add { type = "flow", name = "ssk_hover_test", direct
 local function collect(el, result)
   result = result or { icons = {}, bars = {}, labels = {}, toggles = {} }
   if el.tags.ssk_label then result.labels[el.tags.ssk_label] = el end
-  if el.tags.ssk_sk == "node" then
+  if el.tags.ssk_sk == "node" and el.type ~= "label" then
     local bucket = el.tags.part == "bar" and result.bars or result.icons
     bucket[el.tags.key] = el
   end
@@ -88,8 +88,7 @@ for _, renderer in ipairs({ "sprites", "poly" }) do
   assert(SK.on_hover(event(bar), false))
   assert(us.sel == nil and before == route(storage.sk_render[1]), "hover moved layout or selection")
   -- Clicking a bar pins its label; another hover restores the pinned chain on exit.
-  assert(SK.on_click(event(bar), us) == "rebuild" and us.sel == key)
-  SK.fill(player, c, us, 1000, 700, false)
+  assert(SK.on_click(event(bar), us) == "none" and us.sel == key)
   elements = collect(c)
   assert(elements.labels[key].visible, "selected label must stay visible")
   assert(not elements.labels["item/plastic-bar"].visible, "unselected label leaked")
@@ -120,8 +119,7 @@ for _, renderer in ipairs({ "sprites", "poly" }) do
   SK.fill(player, c, us, 1000, 700, false)
   elements = collect(c)
   assert(elements.labels[key].visible and LOC(elements.bars[key].tooltip[6]):find("items/s", 1, true))
-  assert(SK.on_click(event(elements.icons[key]), us) == "rebuild" and not us.sel)
-  SK.fill(player, c, us, 1000, 700, false)
+  assert(SK.on_click(event(elements.icons[key]), us) == "none" and not us.sel)
   assert(not collect(c).labels[key].visible, "second click must unpin")
   assert(not collect(c).icons[unrelated].style.draw_grayscale_picture,
     "Clearing the selected node must restore unrelated icons")

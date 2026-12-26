@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[1]
 TESTS = ROOT / 'tests'
 EXE = Path('D:/SteamLibrary/steamapps/common/Factorio/bin/x64/Factorio.exe')
 PROFILE = Path(os.environ['APPDATA']) / 'Factorio'
+# The release immediately before Full Sankey caching. HEAD can already cache windows.
+PRE_CACHE_RELEASE = 'v0.4.22'
 
 
 def digest(path):
@@ -141,7 +143,8 @@ def candidate(root, renderer, recipes):
     notes['expired'] = phase(stage, renderer, 'expired', 'saves/_autosave-cache-expired.zip', ['cache-left'])
     notes['parked'] = phase(stage, renderer, 'parked', 'saves/_autosave-cache-parked.zip')
     notes['upgrade'] = phase(stage, renderer, 'upgrade', hidden, ['cache-upgrade'], label='upgrade', version='9.9.9')
-    notes['downgrade'] = phase(stage, renderer, 'downgrade', hidden, ['cache-downgrade'], source_ref='HEAD', version='0.0.1')
+    notes['downgrade'] = phase(stage, renderer, 'downgrade', hidden, ['cache-downgrade'],
+        source_ref=PRE_CACHE_RELEASE, version='0.0.1')
     notes['upgrade-again'] = phase(stage, renderer, 'upgrade', 'saves/_autosave-cache-downgrade.zip', ['cache-upgrade-again'],
         label='upgrade-again', from_open=True)
     sizes = {p.name: p.stat().st_size for p in sorted((stage / 'saves').glob('*.zip'))}
@@ -152,8 +155,9 @@ def candidate(root, renderer, recipes):
 def released(root, recipes):
     """The same fixture on the unchanged release, for Before images and an old save with an open window."""
     stage = prepare(root, 'before')
-    create(stage, 'gui', source_ref='HEAD', before=True, recipes=recipes)
-    notes = {'first': phase(stage, 'gui', 'first', 'fixture.zip', ['cache-old-open'], source_ref='HEAD', before=True, recipes=recipes)}
+    create(stage, 'gui', source_ref=PRE_CACHE_RELEASE, before=True, recipes=recipes)
+    notes = {'first': phase(stage, 'gui', 'first', 'fixture.zip', ['cache-old-open'],
+        source_ref=PRE_CACHE_RELEASE, before=True, recipes=recipes)}
     notes['upgrade'] = phase(stage, 'gui', 'upgrade', 'saves/_autosave-cache-old-open.zip', ['cache-upgrade-from-release'],
         label='upgrade-from-release', version='9.9.9', from_open=True)
     return {'notes': notes}

@@ -40,8 +40,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   end
   local upstream, unrelated="item/copper-ore","item/plastic-bar"
   local upstream_color, unrelated_color=overview_color(upstream),overview_color(unrelated)
-  assert(SK.on_click(event(find(c,"node","item/electronic-circuit")),us)=="rebuild")
-  SK.fill(player,c,us,1600,850,false)
+  assert(SK.on_click(event(find(c,"node","item/electronic-circuit")),us)=="none")
   assert(storage.sk_render[1].selected=="item/electronic-circuit")
   assert(overview_color(upstream)==upstream_color and overview_color(unrelated)==S.bar(P.DIM),
     "The overview must keep the full upstream chain coloured and dim unrelated nodes")
@@ -53,8 +52,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   assert(overview_color(unrelated)==S.bar(P.DIM),"Hovering must keep the overview on the pinned selection")
   SK.on_hover(event(node),false)
   assert(storage.sk_render[1].selected==us.sel)
-  SK.on_click(event(find(c,"center_selection")),us)
-  SK.fill(player,c,us,1600,850,false)
+  assert(SK.on_click(event(find(c,"center_selection")),us)=="pan")
   assert(us.chart_viewport and not us.center_pending)
   L=V.build(player,us,us.chart_layout_width,850)
   for k,n in pairs(L.nodes) do assert(n.top==before[k][1] and n.x==before[k][2],"pin/center must not reflow") end
@@ -76,9 +74,10 @@ for _,renderer in ipairs({"poly","sprites"}) do
   local layout=V.build(player,us,us.chart_layout_width,360)
   local tip=LOC(assert(find(pane,"node",key)).tooltip)
   assert(tip:find("Made by",1,true) and tip:find("Used by",1,true) and tip:find("items/s",1,true))
-  assert(SK.on_click(event(assert(find(c,"overview_jump",key))),us)=="rebuild")
+  local canvas = pane.ssk_canvas
+  assert(SK.on_click(event(assert(find(c,"overview_jump",key))),us)=="pan")
+  assert(us.sel==key and pane.ssk_canvas==canvas and not us.center_pending,"overview node must select and center")
   SK.fill(player,c,us,900,360,false)
-  assert(us.sel==key and not us.center_pending,"overview node must select and center")
   local side=c.ssk_body.ssk_sidebar.ssk_selected_material
   local scroll=side.ssk_selected_scroll
   local card=scroll.ssk_rate_card_body
@@ -91,8 +90,7 @@ for _,renderer in ipairs({"poly","sprites"}) do
   assert(selected_rates:find("transport belt",masked,true),selected_rates)
   local more=assert(find(side,"selection_actions"))
   assert(not more.toggled and not find(side,"hide") and find(side,"deselect"))
-  SK.on_click(event(more),us)
-  SK.fill(player,c,us,900,360,false)
+  assert(SK.on_click(event(more),us)=="none")
   assert(more.toggled and scroll.ssk_selection_menu.visible and find(side,"hide") and find(side,"move_group") and find(side,"new_group"),
     "chart edits must open from the selected material")
   assert(not find(c.ssk_bar,"hide") and not find(c.ssk_bar,"move_group"))

@@ -1275,8 +1275,10 @@ function UI.on_click(e)
   local chart = chart_state(us)
   local previous = chart.focus
   local r = SK.on_click(e, chart)
-  if r then
-    if r ~= "none" then
+  if r and r ~= "focus_material" then
+    if r == "pan" then
+      sync_scroll_thumbs(player)
+    elseif r ~= "none" then
       local action = tags.ssk_sk
       local graph_only = action == "zoom_in" or action == "zoom_out" or action == "zoom_fit"
         or action == "center_selection" or action == "reflow"
@@ -1284,7 +1286,7 @@ function UI.on_click(e)
     end
     return true
   end
-  local a = el.tags and el.tags.ssk_ui
+  local a = r == "focus_material" and "sankey_material_tab" or tags.ssk_ui
   if ForceScope.spectator(player) and (a == "cells" or a == "cell_new" or a == "cell_edit"
     or a == "cell_subdivide" or a == "cell_delete") then return true end
   if not a then return false end
@@ -1433,7 +1435,7 @@ function UI.on_click(e)
     if balance_entry_record(sidx, id, el.tags.key)
       and CellsUI.toggle_favourite(player, {sidx = sidx}, id, el.tags.force_scope) then UI.refresh(player) end
   elseif a == "sankey_material_tab" and (us.tab_id == "sankey" or us.tab_id == "focus") then
-    local key, target = el.tags.key, el.tags.target
+    local key, target = tags.key, r == "focus_material" and "focus" or tags.target
     if type(key) ~= "string" then return true end
     local kind, name = key:match("^(%a+)/(.+)$")
     if (kind ~= "item" and kind ~= "fluid") or not prototypes[kind][name] then return true end
@@ -1441,11 +1443,13 @@ function UI.on_click(e)
     local fx = target == "balance" and SK.balance_state(us) or SK.focus_state(us)
     if us.tab_id == target then
       local previous = fx.focus
-      if SK.select_focus(fx, key) then refresh_material(player, fx, previous, false) end
+      if SK.select_focus(fx, key) then refresh_material(player, fx, previous, false)
+      elseif r == "focus_material" and fx.sel then fx.sel = nil; refresh_material(player, fx, previous, false) end
       return true
     end
     if target == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
-    if SK.select_focus(fx, key) then fx.pinned = nil end
+    if SK.select_focus(fx, key) then fx.pinned = nil
+    elseif r == "focus_material" then fx.sel = nil end
     if target == "balance" then us.bal_mode = "flow" end
     show_tab(player, us, target)
   elseif a == "focus_item" or a == "bal_material" then
@@ -1934,6 +1938,7 @@ end
 function UI.step_chart_draws(tick)
   local player = SK.step_draws(tick)
   if player then sync_scroll_thumbs(player) end
+  SK.step_inspections(tick)
   for index in pairs(storage.ui_disposing or {}) do
     if not SK.retiring(index) then
       local owner = game.get_player(index)

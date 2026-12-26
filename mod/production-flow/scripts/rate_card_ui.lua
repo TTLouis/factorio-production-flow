@@ -414,7 +414,8 @@ local function begin_body(body, sidx, key, period, width, options, force, work)
   if cell then
     made, used, rates = cell_totals(cell, key, period, capacity)
   else
-    local model = options.model or Model.build(sidx, period)
+    local model = options.model
+    if not model and (not options.read_balance or not options.recipe_rates) then model = Model.build(sidx, period) end
     local read = options.read_balance or Balance.material_reader(sidx, model, true)
     row = read(key)
     made, used = row.prod, row.cons

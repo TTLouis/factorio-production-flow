@@ -22,7 +22,7 @@ BUILTIN={'base','elevated-rails','quality','recycler','space-age'}
 def digest(p):
     with p.open('rb') as stream:return hashlib.file_digest(stream,'sha256').hexdigest()
 
-def prepare(args):
+def prepare(args, source=None):
     rail=getattr(args,'cells_rail',False)
     prefix='cells-rail-se-' if rail else 'modded-gui-'
     stage=TESTS/'out'/(prefix+datetime.now().strftime('%Y%m%d-%H%M%S-%f'))
@@ -48,7 +48,7 @@ def prepare(args):
         if p.is_dir():shutil.copytree(p,mods/p.name)
         else:shutil.copy2(p,mods/p.name)
         selected[name]={'version':version,'source':str(p),'sha256':digest(p) if p.is_file() else None}
-    source=ROOT/'mod/production-flow';target=mods/'production-flow'
+    source=source or ROOT/'mod/production-flow';target=mods/'production-flow'
     shutil.copytree(source,target,ignore=shutil.ignore_patterns('tools'))
     hashes={p.relative_to(source).as_posix():digest(p) for p in source.rglob('*') if p.is_file() and 'tools' not in p.relative_to(source).parts}
     info=json.loads((source/'info.json').read_text())

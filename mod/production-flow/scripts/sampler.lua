@@ -1119,12 +1119,23 @@ function Sm.status_machine(unit, sidx, force, recipe, category)
   local rec = force_data.machines[unit]
   local e = rec and rec.e
   if e and e.valid and e.surface_index == sidx and e.force_index == force
-     and status_categories[e.status] == category and Sm.current_recipe(e) == recipe then
+     and (not category or status_categories[e.status] == category) and Sm.current_recipe(e) == recipe then
     return e
   end
 end
 
 function Sm.find_status_machine(sidx, force, recipe, category)
+  if not category then
+    local force_data = ForceScope.data()
+    for _, unit in ipairs(force_data.mlist or {}) do
+      local rec = force_data.machines[unit]
+      if rec and rec.r == recipe and rec.s == sidx then
+        local e = Sm.status_machine(unit, sidx, force, recipe)
+        if e then return e end
+      end
+    end
+    return
+  end
   local recipes = Sm.machine_status(sidx, force)
   local row = recipes and recipes[recipe]
   local issue = row and row.issues[category]

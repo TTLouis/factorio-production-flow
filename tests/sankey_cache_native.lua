@@ -320,6 +320,9 @@ steps.reload = {
     handler("on_gui_click", { element = storage.sk_render[p.index].node_visuals[key].icon, player_index = p.index,
       name = 0, tick = game.tick, button = defines.mouse_button_type.left, alt = false, control = false, shift = false })
     assert(us.sel == key, "The loaded chart must still respond to clicks")
+    local render = storage.sk_render[p.index]
+    assert(canvas(p) == s.canvas and not SK.draw_pending(p.index) and render.selected == key
+      and render.node_visuals[key].icon.toggled, "Selection after load must update the saved chart in place")
     return 5
   end,
   function(p, s) if SK.draw_pending(p.index) or SK.retiring(p.index) then return true end; return 5 end,

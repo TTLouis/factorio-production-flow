@@ -135,15 +135,31 @@ function M.close(player)
   M.on_player_removed(player.index)
 end
 
-local function refresh_rows(panel, node, surface, force, widths)
+local function refresh_rows(panel, node, surface, force, widths, recipe)
   local rows, warming = Sampler.machine_status(surface, force)
   panel.ssk_machine_hint.caption = warming and Loc("machine-status-first-pass-in-progress-refresh-as-more")
     or Loc("machine-status-latest-observations-across-machines-refresh-to-update")
   panel.ssk_machine_notice.visible = false
   local list = panel.ssk_machine_scroll.ssk_machine_rows
   list.clear()
-  add_recipes(list, Loc("balance-producers"), node.producers, rows or {}, widths)
-  add_recipes(list, Loc("balance-consumers"), node.consumers, rows or {}, widths)
+  if recipe then
+    local actions = list.add{type="flow", direction="horizontal"}
+    actions.style.vertical_align = "center"
+    actions.add{type="sprite-button", style="tool_button", sprite="utility/search",
+      tooltip=Loc("machine-status-find-recipe-machine"), tags={ssk_machine_status="preview", recipe=recipe}}
+    actions.add{type="label", caption=Loc("machine-status-find-recipe-machine")}
+    add_recipes(list, Loc("machine-status-recipe"), {recipe}, rows or {}, widths)
+  else
+    add_recipes(list, Loc("balance-producers"), node.producers, rows or {}, widths)
+    add_recipes(list, Loc("balance-consumers"), node.consumers, rows or {}, widths)
+  end
+end
+
+local function status_target(key)
+  local graph = Graph.get()
+  local recipe = type(key) == "string" and key:match("^recipe/(.+)$")
+  if recipe and graph.recipes[recipe] then return graph.recipes[recipe], recipe end
+  return graph.nodes[key]
 end
 
 function M.open(player, surface, material)
@@ -158,14 +174,14 @@ function M.open(player, surface, material)
   panel.style.horizontally_stretchable = true
   local note = panel.add { type = "label", name = "ssk_machine_notice", style = "red_label", visible = false }
   note.style.single_line, note.style.maximal_width = false, width - 40
-  local graph = Graph.get()
-  local node = graph.nodes[material]
+  local node, recipe = status_target(material)
   if not node then
     panel.add { type = "label", caption = Loc("machine-status-select-an-item-or-fluid-to-see") }
     return f
   end
   local scope = panel.add { type = "label", style = "caption_label",
-    caption = Loc("material-on-surface", caption(node.type, node.name), Surfaces.rich(game.surfaces[surface])) }
+    caption = Loc("material-on-surface", caption(recipe and "recipe" or node.type, recipe or node.name),
+      Surfaces.rich(game.surfaces[surface])) }
   scope.style.single_line, scope.style.maximal_width = false, width - 40
   local hint = panel.add { type = "label", name = "ssk_machine_hint", style = "grey_label" }
   hint.style.single_line, hint.style.maximal_width = false, width - 40
@@ -180,7 +196,7 @@ function M.open(player, surface, material)
   scroller.style.maximal_height = math.max(56, height - 180)
   local list = scroller.add { type = "flow", name = "ssk_machine_rows", direction = "vertical" }
   list.style.vertical_spacing = 8
-  refresh_rows(panel, node, surface, f.tags.force, widths)
+  refresh_rows(panel, node, surface, f.tags.force, widths, recipe)
   return f
 end
 
@@ -305,13 +321,13 @@ function M.on_click(player, element, close_all)
   elseif action == "refresh" and status then
     local scope = status.tags
     local panel = status.ssk_machine_panel
-    local node = Graph.get().nodes[scope.material]
+    local node, recipe = status_target(scope.material)
     local width, height = dimensions(player, 610, 530)
     local scroll = panel and panel.ssk_machine_scroll
     if scroll and node and game.surfaces[scope.surface] and scope.force == ForceScope.view_index(player)
       and width == scope.width and height == scope.height then
       close_preview(player)
-      refresh_rows(panel, node, scope.surface, scope.force, columns(width))
+      refresh_rows(panel, node, scope.surface, scope.force, columns(width), recipe)
     else
       M.open(player, scope.surface, scope.material)
     end

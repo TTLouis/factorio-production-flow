@@ -108,8 +108,8 @@ local function find(e, field, value)
   end
 end
 
-storage.graph = { nodes = { ["item/iron-plate"] = { type = "item", name = "iron-plate",
-  producers = { "iron-plate", "iron-plate" }, consumers = { "gear" } } } }
+storage.graph = { recipes = { ["iron-plate"] = {}, gear = {} }, nodes = { ["item/iron-plate"] = {
+  type = "item", name = "iron-plate", producers = { "iron-plate", "iron-plate" }, consumers = { "gear" } } } }
 prototypes = { item = {}, recipe = {} }
 local screen = element {}
 local main = screen.add { name = "ssk_main" }
@@ -154,6 +154,15 @@ assert(StatusUI.on_click(player, inspect))
 jump = find(screen.ssk_machine_preview, "ssk_machine_status", "jump")
 assert(StatusUI.on_click(player, jump, function(p) StatusUI.close(p); main.destroy() end))
 assert(player.centered_on == starved and not main.valid and not screen.ssk_machine_status and not screen.ssk_machine_preview)
+
+local exact = StatusUI.open(player, 1, "recipe/gear")
+assert(find(exact, "ssk_machine_age", "gear") and not find(exact, "ssk_machine_age", "iron-plate"))
+blocked.state = status.working
+local find_recipe = find(exact, "ssk_machine_status", "preview")
+assert(find_recipe and find_recipe.tags.recipe == "gear" and not find_recipe.tags.issue)
+assert(StatusUI.on_click(player, find_recipe) and screen.ssk_machine_preview)
+local locate = find(screen.ssk_machine_preview, "ssk_machine_status", "jump")
+assert(StatusUI.on_click(player, locate, StatusUI.close) and player.centered_on == blocked)
 
 starved.state = status.working
 blocked.state = status.low_power
