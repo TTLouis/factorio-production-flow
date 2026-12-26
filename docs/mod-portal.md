@@ -96,6 +96,10 @@ Hover a material bar to preview its rates. Enable **Detailed Full Sankey ribbons
 
 Click the **Export** button beside **?** in the title bar to save the current view as a **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** file in `script-output/production-flow/`, or copy text exports in-game. Choose between **Compact** PNGs, inline Factorio-style **Tooltip cards** (ingredients, crafting time, products, and running machines), or a **Chart + tier tooltips** layout aligned under each tier column. You can set a remembered save label, edit filenames, and toggle or customize the export watermark.
 
+![Exported Balance Flow PNG using inline Tooltip cards shows Cellulose fiber recipes, ingredients, products, and running machines](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/45-export-tooltip-cards.png)
+
+![Exported Focus PNG using Chart + tier tooltips pairs a compact eight-tier chain with tier-aligned recipe tooltips underneath](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/46-export-tier-tooltips.png)
+
 ### How the calculations work
 
 - **Made, Used and Net.** Made and Used are changes in Factorio's production counters for the selected surface, divided by the recorded duration. Net is Made minus Used. The default period is ten minutes. While a period fills, rates use the history recorded so far. That history survives saving and loading.

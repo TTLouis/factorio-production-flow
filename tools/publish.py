@@ -140,7 +140,7 @@ def page(source):
         require((source / "docs/screenshots" / name).is_file(), "Description screenshot is missing")
         if name not in images:
             images.append(name)
-    require(0 < len(images) <= 10, "Expected between one and ten gallery images")
+    require(0 < len(images) <= 12, "Expected between one and twelve gallery images")
     return short, description, images
 
 
