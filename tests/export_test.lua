@@ -205,6 +205,9 @@ return function(handlers)
   assert(doc.flows[2].color == "#445566" and not doc.flows[1].color and doc.colors["Lime (x) (fluid/lime-2)"] == "#112233", "A flow states its colour when it differs")
   assert(doc.flows[4].target == "item/blank" and doc.flows[5].source == "Plate" and doc.flows[5].target == "Plate 2" and not doc.colors.Unused)
   assert(written:find("\n// Return: Plate [4] Lime\n", 1, true) and doc.returns[1].rate == 4, "A return flow is a comment")
+  local untranslated = Matic.encode(graph, {}, { false, false, false, false, false, false })
+  assert(untranslated:find("\n// Plate [4] Lime\n", 1, true) and not untranslated:find("// return", 1, true),
+    "A missing return translation leaves the flow as an unlabelled comment")
   graph.rows[#graph.rows], graph.rows[#graph.rows - 1] = nil, nil
   assert(#matic(Matic.encode(graph, {}, { "Title", false, "Paste", "Units", "Loops", "Return" })).comments == 3, "Loops are only explained when there are some")
 
@@ -377,6 +380,40 @@ return function(handlers)
   assert(not window().ssk_export, "Reopening the window starts without the flyout")
   assert(#files == 0 and #shots == 0 and #drawn == 0 and not storage.exports, "Opening and refreshing must never write or draw an export")
 
+  do
+    local resolution, scale = player.display_resolution, player.display_scale
+    local compact = player.mod_settings["ssk-allow-small-window"]
+    player.mod_settings["ssk-allow-small-window"] = { value = true }
+    for _, case in ipairs({ { 800, 600, 493 }, { 654, 600, 396 } }) do
+      player.display_resolution, player.display_scale = { width = case[1], height = case[2] }, 1.5
+      UI.close(player, true)
+      UI.open(player)
+      assert(window().style.width == case[3])
+      click(bar_button())
+      local panel = window().ssk_export
+      local entries = panel.inner.names
+      local content_w = panel.inner.status.style.width
+      assert(panel.style.width + panel.style.left_margin <= case[3] and panel.style.left_margin >= 0
+        and panel.style.top_margin >= 0 and panel.style.bottom_margin >= 0 and panel.inner.style.padding >= 0
+        and entries.style.bottom_margin >= 0 and panel.inner.status.style.top_margin >= 0)
+      assert(panel.style.height <= window().style.height - 48 and panel.inner.horizontal_scroll_policy == "never")
+      assert(136 + 8 + entries.file_name.field.style.width + 4 + 28 <= content_w, "Both filename controls fit")
+      for _, group in ipairs(panel.inner.rows.children) do
+        local actions = group.children[2]
+        local used = actions.style.horizontal_spacing
+        for _, pair in ipairs(actions.children) do
+          used = used + pair.children[1].style.width + 4 + pair.children[2].style.width
+        end
+        assert(used <= content_w and #actions.children == 2, "Both format pairs fit on the action row")
+      end
+      assert(window().ssk_inner.visible == false)
+      click(bar_button())
+      assert(window().ssk_inner.visible and not window().ssk_export, "Closing the compact flyout restores the view")
+    end
+    player.display_resolution, player.display_scale = resolution, scale
+    player.mod_settings["ssk-allow-small-window"] = compact
+  end
+
   -- PNG ----------------------------------------------------------------------
   local function assert_saved(value, path, seen)
     local kind = type(value)
@@ -439,6 +476,36 @@ return function(handlers)
   open("balance", { pick = "item/iron-plate" })
   export_png("balance_iron%-plate")
   assert(kinds.sprite > 3)
+
+  do
+    -- Give the screenshot and both live camera bands overlapping X ranges.
+    open("sankey")
+    local wide, height = 20000, 900
+    local original_layer = Canvas.exchange(1, { objs = {} })
+    clear()
+    Canvas.begin(player, wide, height)
+    local first = drawn[1].args
+    local live_layer = Canvas.set_aside(1)
+    Canvas.begin(player, wide, height)
+    local second = drawn[2].args
+    local build = Scene.build
+    Scene.build = function(...)
+      local scene = build(...)
+      scene.x1 = scene.x0 + wide
+      return scene
+    end
+    clear(); click(bar_button()); click(option("chart", "png")); settle()
+    Scene.build = build
+    local shot = assert(shots[1])
+    local half_w, half_h = shot.resolution[1] / shot.zoom * PX / 2, shot.resolution[2] / shot.zoom * PX / 2
+    assert(2 * half_w / PX > 16384)
+    for _, band in ipairs({ first, second }) do
+      assert(shot.position[1] + half_w > band.left_top[1] and shot.position[1] - half_w < band.right_bottom[1])
+      assert(shot.position[2] - half_h > band.right_bottom[2] and drawn[1].args.left_top[2] > band.right_bottom[2],
+        "The screenshot and its drawing both stay below the live camera bands")
+    end
+    Canvas.clear(1); Canvas.clear(1, nil, live_layer); Canvas.exchange(1, original_layer)
+  end
 
   -- Lifecycle ----------------------------------------------------------------
   open("sankey")
@@ -789,6 +856,7 @@ return function(handlers)
   assert(#shots == 1 and shots[1].path:find("^production%-flow/cells_") and live() == 0)
   local _, cell_graph, cell_chart = check_graph("cells", { cells = { mode = "capacity" } })
   assert(cell_graph.meta.basis == "full_speed" and cell_graph.meta.recorded_seconds == NULL)
+  assert(cell_chart.comments[2]:find(LOC({ "production-flow.cells-mode-capacity" }), 1, true))
   assert(cell_chart.colors['=Cable, "A"'] and cell_chart.colors.Circuits, "Cells keep their names")
   offers(CHART .. GRAPH)
   storage.ui[1].cells.selected = 1
@@ -801,6 +869,25 @@ return function(handlers)
   UI.refresh(player, false, true)
   if storage.ui[1].cells.view == "map" then
     assert(not option("chart", "png").enabled and not option("graph", "csv").enabled, "The map has nothing to export")
+  end
+  do
+    local rate_sources, coverage = Sampler.rate_sources, Sampler.coverage
+    local last = math.floor(game.tick / 60) * 60
+    records[1].since = last - 30 * 60
+    Sampler.rate_sources = function(_, period)
+      local first = last - period * 60
+      return { { first = first, last = last, duration = period * 60, known = true,
+        bin = { cell = { [1] = { ["copper-cable"] = { c = 45, n = 45 } } } } } }, first
+    end
+    Sampler.coverage = function() return 600 end
+    open("cells", { cells = { mode = "measured", selected = 1 } })
+    assert(parse(export_text("graph", "csv"))[1].recorded_seconds == "30")
+    assert(json(export_text("graph", "json")).meta.recorded_seconds == 30)
+    local recorded_caption = LOC({ "production-flow.ui-recorded", Sampler.duration(30), Sampler.duration(600) })
+    assert(matic(export_text("chart", "sankeymatic")).comments[2]:find(recorded_caption, 1, true))
+    clear(); click(option("chart", "png")); settle()
+    assert(#shots == 1 and drawn[#drawn].args.text:find(recorded_caption, 1, true))
+    Sampler.rate_sources, Sampler.coverage = rate_sources, coverage
   end
   UI.close(player)
   storage.production_cells, storage.cell_units, storage.cell_shared_units = cells, units, shared
@@ -821,9 +908,41 @@ return function(handlers)
   local flow = parse(Csv.encode(Csv.platform(player, { period = 600, sidx = 1 }), {}))
   assert(#flow == 2 and flow[1].platform_name == "Hub" and flow[1].direction == "loaded" and flow[1].count == "400"
     and flow[2].id == "copper-plate" and flow[2].direction == "unloaded")
-  local events, event_header = parse(Csv.encode(Csv.platform(player, { period = 600, sidx = 1, transfers = { view = "history" } }), {}))
-  assert(#events == 1 and events[1].end_tick == "60" and event_header[4] == "start_tick")
   Transfers.platform_view = platform_view
+  do
+    local force = player.force
+    local ledger, platforms = storage.transfers, force.platforms
+    local hub = { valid = true, index = 101 }
+    local origin, destination = { id = "nauvis", surface = player.surface }, { id = "hub", surface = hub }
+    force.platforms = { { valid = true, index = hub.index, name = "Hub", surface = hub } }
+    -- Two visits within the same time bucket, with arrivals in both directions.
+    storage.transfers = { first = 1, count = 3, recording_start = 0, dropped = {}, history = {
+      { tick = 120, force = force, from = origin, to = destination, exchange_id = "visit-a", items = { ["iron-plate"] = 10 } },
+      { tick = 130, force = force, from = destination, to = origin, exchange_id = "visit-a", items = { ["copper-plate"] = 5 } },
+      { tick = 140, force = force, from = origin, to = destination, exchange_id = "visit-b", items = { ["iron-plate"] = 20 } },
+    } }
+    local now = game.tick
+    game.tick = 600
+    local filters = { view = "history", axis = "time", platform = hub.index }
+    local function history()
+      return parse(Csv.encode(Csv.platform(player, { period = 600, sidx = 1, transfers = filters }), {}))
+    end
+    local buckets, columns = history()
+    assert(#buckets == 2 and buckets[1].count == "30" and buckets[1].exchange == nil and columns[4] == "start_tick")
+    filters.axis = "events"
+    local events = history()
+    assert(#events == 3 and events[1].exchange == "visit-a:hub:nauvis" and events[2].exchange == events[1].exchange
+      and events[3].exchange == "visit-b:hub:nauvis")
+    assert(events[1].start_tick == "120" and events[1].end_tick == "130" and events[1].count == "10"
+      and events[2].direction == "unloaded" and events[3].count == "20")
+    filters.exchange = events[1].exchange
+    local selected = history()
+    assert(#selected == 2 and selected[1].exchange == filters.exchange and selected[2].exchange == filters.exchange)
+    filters.from, filters.to = "another-origin", "nauvis"
+    local filtered = history()
+    assert(#filtered == 1 and filtered[1].direction == "unloaded" and filtered[1].id == "copper-plate")
+    game.tick, storage.transfers, force.platforms = now, ledger, platforms
+  end
   local shipments = parse(Csv.encode(Csv.shipments({ seconds = 60, records = {
     { key = "7", method = "rocket", direction = "out", status = "done", tick = 10, arrival_tick = 40, sent = { { name = "iron-plate", count = 5 }, { name = "iron-plate", count = 2 } },
       received = { { name = "iron-plate", count = 6 } } },

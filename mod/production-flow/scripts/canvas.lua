@@ -13,7 +13,8 @@ local C = {}
 C.SURFACE = "ssk-canvas"
 local PX = 1 / 32
 local REGION = 512 -- tiles between player regions (one region = 16k px wide)
--- A finished Full Sankey keeps its drawing while other tabs draw this far below it.
+-- Live charts start at y = 0 or y = 8192, with redraw buffers above each band.
+-- PNG exports start at y = 65536 in export.lua.
 local OTHER_BAND = 8192
 -- The engine returns this limit when unlimited (zero) dimensions are assigned.
 local MAP_LIMIT = 2000000

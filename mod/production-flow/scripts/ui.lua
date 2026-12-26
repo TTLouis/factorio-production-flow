@@ -603,6 +603,7 @@ local function destroy_window(player)
   SK.cancel_draw(index)
   SK.discard_retired(index)
   SK.drop_parked(index)
+  SK.clear_window_state(index)
   Canvas.clear(index)
   forget_hidden(index)
   if us then us.window_key, us.window_tab = nil, nil end
@@ -715,10 +716,7 @@ local function clear_view(index)
   for _,field in ipairs({"ui","canvas","material_picker"}) do
     if storage[field] then storage[field][index]=nil end
   end
-  if storage.sk_render then
-    storage.sk_render[index]=nil
-    storage.sk_render[Loc.join(index,":focus")]=nil
-  end
+  SK.clear_window_state(index)
 end
 
 function UI.on_player_removed(index)

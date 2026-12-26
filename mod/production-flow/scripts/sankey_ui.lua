@@ -2645,6 +2645,16 @@ function SK.step_inspections(tick)
   if not next(inspections) then storage.sk_inspections = nil end
 end
 
+function SK.clear_window_state(index)
+  for _, field in ipairs({ "sk_render", "sk_inspections" }) do
+    local states = storage[field]
+    if states then
+      states[index], states[render_key(index, "focus")] = nil, nil
+      if field == "sk_inspections" and not next(states) then storage[field] = nil end
+    end
+  end
+end
+
 local function staged_selection(inspector)
   if not (inspector and inspector.valid) then return end
   local summary = inspector.ssk_selected_material
@@ -2908,7 +2918,14 @@ function SK.retire_window(index, c)
   local camera = parked and parked.camera
   if parked then forget_parked(index) end
   local side = canvas and c.ssk_body and c.ssk_body.ssk_sidebar
+  local active = storage.canvas and storage.canvas[index]
+  if active and #active.objs > 0 then
+    storage.canvas[index] = nil
+    if camera then retire_layers(index, nil, nil, nil, camera) end
+    camera = active
+  end
   if canvas or camera then retire_layers(index, canvas, side, nil, camera) end
+  SK.clear_window_state(index)
 end
 
 local function chart_readers(player, job)

@@ -464,7 +464,7 @@ function Flow.build(selected, opts)
     table.sort(ids)
     stage = Flow.stages(ids, records, { [parent_id] = remainder })
   end
-  local entries = {}
+  local entries, coverage = {}, nil
   for _, id in ipairs(ids) do
     local record = records[id]
     local surface = game.surfaces[record.surface_index]
@@ -485,6 +485,7 @@ function Flow.build(selected, opts)
           rates, seconds, requested = Flow.measured_rates(record, opts.period, true, since, srcs, pstart)
         end
         graph.requested = requested
+        coverage = math.min(coverage or seconds, seconds)
         if seconds + 1 < requested then graph.newest = math.min(graph.newest or seconds, seconds) end
       end
       local net = net_flows(rates, fuels)
@@ -521,6 +522,9 @@ function Flow.build(selected, opts)
       end
     end
   end
+  -- Keep the parent's common measurement window. All Cells uses the shortest
+  -- recorded window across the cells it combines.
+  graph.seconds = graph.seconds or coverage
   Flow.link_stages(graph, entries)
   if parent_id and records[parent_id].ports then
     -- Keep internal transfers while limiting external imports and exports to

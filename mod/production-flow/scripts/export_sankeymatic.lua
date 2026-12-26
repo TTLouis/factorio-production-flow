@@ -77,7 +77,9 @@ function Matic.encode(data, translated, notes)
     local rate = row.record ~= "node" and amount(row)
     if rate then
       local flow = Loc.join(names[row.source], " [", rate, "] ", names[row.target])
-      if row.record == "return" then returns[#returns + 1] = Loc.join("// ", notes[6] or "return", ": ", flow)
+      if row.record == "return" then
+        local prefix = notes[6] and notes[6] ~= "" and Loc.join(notes[6], ": ") or ""
+        returns[#returns + 1] = Loc.join("// ", prefix, flow)
       else
         drawn[row.source], drawn[row.target] = true, true
         if row.color and row.color ~= colors[row[side]] then flow = Loc.join(flow, " ", row.color) end

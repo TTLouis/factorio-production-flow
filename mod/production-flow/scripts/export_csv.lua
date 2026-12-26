@@ -308,22 +308,28 @@ function Csv.platform(player, us)
   local state = us.transfers or {}
   local period = period_of(us)
   local history = state.view == "history"
-  local result = Transfers.platform_view(ForceScope.view(player), game.tick, period,
-    { platform = state.platform, view = history and "history" or "flow", show_all_production = state.show_all_production })
+  local events = history and state.axis == "events"
+  local filters = history and state
+    or { platform = state.platform, view = "flow", show_all_production = state.show_all_production }
+  local result = Transfers.platform_view(ForceScope.view(player), game.tick, period, filters)
   local platform = result.platform and result.platform.name or nil
   local data = table_of("platform_name", "direction", "location_name", "start_tick", "end_tick", "id", "name", "count", "pods")
   if not history then data = table_of("platform_name", "direction", "location_name", "id", "name", "count", "pods") end
-  local function items(direction, entry, location, bucket)
+  if events then data.columns[#data.columns + 1] = "exchange" end
+  local function items(direction, entry, location, interval)
     for _, item in ipairs(entry.items or {}) do
       data.rows[#data.rows + 1] = { platform_name = platform, direction = direction, location_name = location,
-        start_tick = bucket and bucket.start_tick, end_tick = bucket and bucket.end_tick,
+        start_tick = interval and interval.start_tick, end_tick = interval and interval.end_tick,
+        exchange = events and interval.key or nil,
         id = item.name, name = prototype_name("item", item.name), count = item.count, pods = entry.pods }
     end
   end
   if history then
-    for _, bucket in ipairs(result.buckets) do
-      items("loaded", bucket.loaded, nil, bucket)
-      items("unloaded", bucket.unloaded, nil, bucket)
+    for _, interval in ipairs(events and result.exchanges or result.buckets) do
+      if not events or not result.exchange or interval.key == result.exchange then
+        items("loaded", interval.loaded, nil, interval)
+        items("unloaded", interval.unloaded, nil, interval)
+      end
     end
   else
     for _, route in ipairs(result.loading) do items("loaded", route, (Transfers.describe(route.endpoint))) end

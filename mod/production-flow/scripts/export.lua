@@ -37,8 +37,9 @@ local EXTENSIONS = { png = "png", sankeymatic = "txt", csv = "csv", json = "json
 local ENCODERS = { sankeymatic = Matic.encode, csv = Csv.encode, json = Json.encode }
 local PICTURE, TABLE = { "png", "sankeymatic" }, { "csv", "json" }
 local PX = 1 / 32
--- Live charts stay within a few hundred tiles of y = 0, at x = 512 per player.
-Export.ORIGIN_Y = 8192
+-- Live cameras use y = 0 and y = 8192, with redraw buffers above each band.
+-- PNGs start at y = 65536 and extend downward, at x = 0.
+Export.ORIGIN_Y = 65536
 local PAINT_PER_TICK = 300
 -- A client on a server returns its names in one batch, seconds later for a long
 -- table. A player who leaves ends the job, so this limit is only a safeguard.
@@ -104,7 +105,10 @@ local function build_chart(player, us, options)
   end
   if chart.basis == "measured" then
     local period = us.period or Sampler.DEFAULT_PERIOD
-    chart.recorded_seconds = math.min(period, Sampler.coverage(us.sidx, period))
+    if graph then chart.recorded_seconds = graph.seconds
+    else chart.recorded_seconds = math.min(period, Sampler.coverage(us.sidx, period)) end
+  else
+    chart.recorded_seconds = nil
   end
   -- A table holds every material once, without the image's size limit.
   if options.table then chart.split_raw, chart.every_node = false, true end
@@ -449,10 +453,10 @@ local function table_data(player, us, source)
 end
 
 -- The surface, and the period the rates cover.
-local function show_subtitle(us)
+local function show_subtitle(us, basis, recorded_seconds)
   local period = us.period or Sampler.DEFAULT_PERIOD
-  local rates = us.tab_id == "cells" and CellsUI.mode(us.cells) == "capacity" and Loc("cells-mode-capacity")
-    or Loc("ui-recorded", Sampler.duration(math.min(period, Sampler.coverage(us.sidx, period))), Sampler.duration(period))
+  local rates = basis == "full_speed" and Loc("cells-mode-capacity")
+    or Loc("ui-recorded", Sampler.duration(recorded_seconds or 0), Sampler.duration(period))
   return Loc.join(Su.rich(game.surfaces[us.sidx]), " · ", rates)
 end
 
@@ -466,7 +470,7 @@ local function run_table(player, us, source, format, job, names)
   data.view, data.subject, data.tick = view_name(us), content ~= "table" and select(2, view_name(us)) or nil, game.tick
   local strings = Csv.strings(data)
   if format == "sankeymatic" then
-    local notes = Matic.notes(show_title(us), show_subtitle(us))
+    local notes = Matic.notes(show_title(us), show_subtitle(us, data.basis, data.recorded_seconds))
     job.first_note, job.notes = #strings, #notes
     for _, note in ipairs(notes) do strings[#strings + 1] = note end
   end
@@ -479,7 +483,7 @@ local function run_image(player, us, job, names)
   local L, chart = build_chart(player, us, { defer = defer })
   if not L then return false end
   job.layout, job.chart, job.path = L, chart, Export.path(us, nil, "png", names)
-  job.title, job.subtitle = show_title(us), show_subtitle(us)
+  job.title, job.subtitle = show_title(us), show_subtitle(us, chart.basis, chart.recorded_seconds)
   if defer and defer.request then
     job.phase, job.request = "layout", defer.request
     return true

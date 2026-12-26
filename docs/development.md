@@ -537,7 +537,7 @@ format. `scripts/export.lua` runs them:
   drawing operations. A job in `storage.exports` draws them over several ticks
   as rendering objects on the hidden `ssk-canvas` surface, calls
   `take_screenshot` with `by_player`, keeps the drawing for 60 ticks and then
-  destroys it. The region starts at y = 8192, away from the live charts, and is
+  destroys it. The region starts at y = 65536, away from the live charts, and is
   visible only to the exporting player. No chunks are generated there.
 - **CSV:** `scripts/export_csv.lua` builds the table. Names are translated for
   the exporting player first, then the file is written in one call with

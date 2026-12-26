@@ -126,6 +126,11 @@ return function(handlers, nth, new_root)
     end
     -- The scheduler drops its own empty record on its next turn.
     assert(not (storage.sk_draws and next(storage.sk_draws.jobs)), message .. ": leaked a drawing")
+    local focus_key = index .. ":focus"
+    for _, field in ipairs({ "sk_render", "sk_inspections" }) do
+      local states = storage[field]
+      assert(not states or (not states[index] and not states[focus_key]), message .. ": leaked storage." .. field)
+    end
     assert(active() == 0, message .. ": leaked camera objects")
     for _, name in ipairs({ "ssk_scroll_thumb_x", "ssk_scroll_thumb_y" }) do assert(not screen[name], message) end
   end
@@ -372,6 +377,13 @@ return function(handlers, nth, new_root)
     assert(Fresh.is_open(p) and plot() == canvas and not loading(), "A loaded save must reopen the hidden chart")
     select_output(Fresh, 2)
     Fresh.close(p)
+    local layer = storage.canvas and storage.canvas[index]
+    local objects = live_objects(layer)
+    assert((objects > 72) == camera, "The camera fixture needs more than one retirement batch")
+    local focus_key = index .. ":focus"
+    storage.sk_render[focus_key] = { selection = { canvas = canvas } }
+    storage.sk_inspections = storage.sk_inspections or {}
+    storage.sk_inspections[focus_key] = { player = index, canvas = canvas, body = canvas }
     Fresh = reload()
     local due = storage.ui_hidden[index].expires
     Fresh.expire_hidden(due - 1)
@@ -379,17 +391,24 @@ return function(handlers, nth, new_root)
     game.tick = due
     Fresh.expire_hidden(due)
     assert(not storage.ui_hidden and storage.ui_disposing[index] and SK.retiring(index) and not Fresh.is_open(p))
+    assert(live_objects(layer) == objects, "Expiry must enqueue the active camera without destroying its objects")
     check_storage()
     -- Expired charts go in batches, also across a save in the middle.
     Fresh = reload()
-    local slices = 0
+    local slices, camera_batches = 0, 0
     while screen.ssk_main do
       game.tick = game.tick + 1
       Fresh.step_chart_draws(game.tick)
       slices = slices + 1
+      local remaining = live_objects(layer)
+      if remaining < objects then
+        assert(objects - remaining <= 72 and (screen.ssk_main or remaining == 0), "Expiry must respect the camera retirement budget")
+        camera_batches = camera_batches + 1
+      end
+      objects = remaining
       assert(slices < 400)
     end
-    assert(slices > 1 and not canvas.valid)
+    assert(slices > 1 and not canvas.valid and objects == 0 and (camera_batches > 1) == camera)
     assert_gone("Expiry")
 
     -- The registered housekeeping event expires windows, and reopening during cleanup starts over.
