@@ -1,4 +1,16 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.4.23
+Date: 2026-12-26
+  Features:
+    - Export charts and tables from the new Export button beside Help. Save PNG images, SankeyMATIC text, CSV, or JSON directly to script-output/production-flow/, or copy text exports in-game. Thanks to Letarumavza for suggesting PNG and CSV exports.
+    - Choose a PNG style in the Export panel: Compact, inline Factorio-style recipe tooltip cards, or a compact chart with tier-aligned recipe tooltips underneath. Add a remembered save label, edit filenames, and toggle or customize the export watermark.
+    - Select recipes directly in Full Sankey and Focus to inspect their craft rate, formula, running machines, ingredients, and products without rebuilding the chart.
+  Gui:
+    - Choose where to place the Production Flow button in Per-player mod settings: Top left (default), Shortcut bar, Both, or No button (with /sankey always available). Thanks to Maxorio for suggesting the shortcut bar option.
+  Optimizations:
+    - Full Sankey stays built when you switch tabs or briefly close and reopen the window, showing your chart and scroll position immediately instead of reloading.
+    - Selecting nodes in Full Sankey updates highlights and details in place without redrawing the whole chart.
+---------------------------------------------------------------------------------------------------
 Version: 0.4.22
 Date: 2026-12-23
   Bugfixes:
