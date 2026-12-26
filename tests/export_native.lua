@@ -345,6 +345,10 @@ function actions.wait(_, player, state)
   local phase = job and job[format] and job[format].phase
   if phase then run[phase .. "_ticks"] = (run[phase .. "_ticks"] or 0) + 1 end
   assert(game.tick - run.tick < 2400, "The export did not finish")
+  if storage.export_retired then
+    run.cleanup_ticks = (run.cleanup_ticks or 0) + 1
+    return false
+  end
   if storage.exports then return false end
   run.after, run.ticks = objects(), game.tick - run.tick
   assert(run.after == run.before, "Temporary drawings were left behind: " .. run.before .. " -> " .. run.after)

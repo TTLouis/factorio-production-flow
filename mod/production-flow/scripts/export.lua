@@ -42,12 +42,12 @@ local PX = 1 / 32
 -- Live cameras use y = 0 and y = 8192, with redraw buffers above each band.
 -- PNGs start at y = 65536 and extend downward, at x = 0.
 Export.ORIGIN_Y = 65536
-local PAINT_PER_TICK = 300
+local PAINT_PER_TICK, DESTROY_PER_TICK = 150, 150
 -- A client on a server returns its names in one batch, seconds later for a long
 -- table. A player who leaves ends the job, so this limit is only a safeguard.
 local TRANSLATION_TICKS = 1800
 -- A client that is catching up takes its screenshot late, so the drawing stays
--- for a second. The lifetime only matters if a job is lost.
+-- for a second. Leave enough lifetime for the paint, hold and cleanup batches.
 local HOLD_TICKS, LIFETIME_TICKS = 60, 3600
 local ZOOM = 2
 -- Engine limits: 16384 px per side, or 8192 px with antialiasing. Antialiased
@@ -273,23 +273,63 @@ end
 ---------------------------------------------------------------------------
 -- jobs
 ---------------------------------------------------------------------------
-local function destroy_objects(job)
-  for _, object in ipairs(job.objects or {}) do
-    if object.valid then object.destroy() end
+local function retire(index, objects)
+  if not objects or #objects == 0 then return end
+  local retired = storage.export_retired
+  if not retired then
+    storage.export_retired = { [index] = objects }
+    return
   end
-  job.objects = nil
+  local list = retired[index]
+  if list then
+    for _, object in ipairs(objects) do list[#list + 1] = object end
+  else
+    retired[index] = objects
+  end
+end
+
+local function drain_player_retired(index, limit)
+  local retired = storage.export_retired
+  local list = retired and retired[index]
+  if not list then return 0 end
+  local last = #list
+  local stop = limit >= last and 1 or last - limit + 1
+  for i = last, stop, -1 do
+    local object = list[i]
+    if object.valid then object.destroy() end
+    list[i] = nil
+  end
+  local removed = last - stop + 1
+  if #list == 0 then
+    retired[index] = nil
+    if not next(retired) then storage.export_retired = nil end
+  end
+  return removed
+end
+
+local function drain_retired(limit)
+  local retired = storage.export_retired
+  if not retired then return end
+  local indices = {}
+  for index in pairs(retired) do indices[#indices + 1] = index end
+  table.sort(indices)
+  local remaining = limit
+  for _, index in ipairs(indices) do
+    if remaining <= 0 then break end
+    remaining = remaining - drain_player_retired(index, remaining)
+  end
 end
 
 local function remove(index, format)
   local jobs = storage.exports and storage.exports[index]
   if not jobs or not jobs[format] then return end
-  destroy_objects(jobs[format])
+  retire(index, jobs[format].objects)
   jobs[format] = nil
   if not next(jobs) then storage.exports[index] = nil end
   if not next(storage.exports) then storage.exports = nil end
 end
 
--- Drops every unfinished export of a player and the objects it drew.
+-- Drops every unfinished export of a player and schedules its drawings for cleanup.
 function Export.cancel(index)
   for _, format in ipairs(FORMATS) do remove(index, format) end
 end
@@ -302,9 +342,15 @@ function Export.cancel_copy(index)
 end
 
 function Export.cancel_all()
-  local indices = {}
-  for index in pairs(storage.exports or {}) do indices[#indices + 1] = index end
-  for _, index in ipairs(indices) do Export.cancel(index) end
+  for _, jobs in pairs(storage.exports or {}) do
+    for _, job in pairs(jobs) do
+      for _, object in ipairs(job.objects or {}) do
+        if object.valid then object.destroy() end
+      end
+    end
+  end
+  storage.exports = nil
+  drain_retired(math.huge)
 end
 
 local function cancel_matching(matches)
@@ -400,6 +446,12 @@ local function begin_scene(player, job)
   return true
 end
 
+local function waiting_for_canvas(index, job)
+  -- Each player's drawings are visible only to that player. A new PNG waits
+  -- only until that player's own retired drawings have cleared the origin.
+  return job.phase == "paint" and job.next == 1 and storage.export_retired ~= nil and storage.export_retired[index] ~= nil
+end
+
 -- One bounded step. Returns true when the job is finished.
 local function step(player, job)
   if job.phase == "layout" then
@@ -423,7 +475,7 @@ local function step(player, job)
     job.pending, job.translated = nil, nil
     job.phase, job.next, job.objects = "paint", 1, {}
   elseif job.phase == "paint" then
-    if paint(player, job, PAINT_PER_TICK) then capture(player, job) end
+    if not waiting_for_canvas(player.index, job) and paint(player, job, PAINT_PER_TICK) then capture(player, job) end
   elseif job.phase == "hold" then
     return game.tick >= job.release
   end
@@ -446,23 +498,27 @@ local function advance(index, format)
 end
 
 function Export.on_tick()
+  if not storage.exports and not storage.export_retired then return end
+  drain_retired(DESTROY_PER_TICK)
   if not storage.exports then return end
-  local work = {}
-  for index, jobs in pairs(storage.exports) do
-    for format in pairs(jobs) do work[#work + 1] = { index, format } end
-  end
-  for _, entry in ipairs(work) do
-    advance(entry[1], entry[2])
+  local indices = {}
+  for index in pairs(storage.exports) do indices[#indices + 1] = index end
+  table.sort(indices)
+  for _, index in ipairs(indices) do
+    for _, format in ipairs(FORMATS) do
+      if storage.exports and storage.exports[index] and storage.exports[index][format] then advance(index, format) end
+    end
   end
 end
 
--- No ticks run while a scenario or command holds the game paused. Finish the
--- file as soon as its text arrives; the drawing is removed on the next tick.
+-- No ticks run while a scenario or command holds the game paused. Clear this
+-- player's retired drawings first so a paused export never stalls or overlaps.
 local function finish_paused(index, format)
   while game.tick_paused do
     local jobs = storage.exports and storage.exports[index]
     local job = jobs and jobs[format]
     if not job or job.phase == "hold" or (job.phase == "translate" and job.waiting > 0) then return end
+    if waiting_for_canvas(index, job) then drain_player_retired(index, math.huge) end
     advance(index, format)
   end
 end

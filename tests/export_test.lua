@@ -274,17 +274,21 @@ return function(handlers)
     return object
   end
   game.take_screenshot = function(args)
-    for _, entry in ipairs(drawn) do assert(entry.object.valid, "The drawing must exist when the image is taken") end
+    local index = args.by_player.index
+    local job = storage.exports[index].png
+    for _, object in ipairs(job.objects) do assert(object.valid, "The drawing must exist when the image is taken") end
+    assert(not (storage.export_retired and storage.export_retired[index]), "A screenshot must exclude that player's retired drawings")
     shots[#shots + 1] = args
   end
   helpers.write_file = function(path, data, append, index) files[#files + 1] = { path = path, data = data, append = append, index = index } end
   player.print = function(caption) printed[#printed + 1] = LOC(caption) end
   player.connected = true
-  player.request_translations = function(list)
+  local function queue_translations(player_index, list)
     local ids = {}
-    for i, text in ipairs(list) do ids[i] = next_id; requests[#requests + 1] = { id = next_id, text = text }; next_id = next_id + 1 end
+    for i, text in ipairs(list) do ids[i] = next_id; requests[#requests + 1] = { player_index = player_index, id = next_id, text = text }; next_id = next_id + 1 end
     return ids
   end
+  player.request_translations = function(list) return queue_translations(1, list) end
   local function deliver()
     local pending = requests
     requests = {}
@@ -292,7 +296,7 @@ return function(handlers)
     for _, request in ipairs(pending) do
       local result = long_translation or LOC(request.text)
       long_translation = nil
-      handlers.on_string_translated { player_index = 1, id = request.id, translated = true, result = result, localised_string = request.text }
+      handlers.on_string_translated { player_index = request.player_index or 1, id = request.id, translated = true, result = result, localised_string = request.text }
     end
   end
   local function tick()
@@ -302,7 +306,7 @@ return function(handlers)
   end
   local function settle(limit)
     for _ = 1, limit or 400 do
-      if not storage.exports then return end
+      if not storage.exports and not storage.export_retired then return end
       tick()
     end
     error("Export did not finish")
@@ -644,7 +648,7 @@ return function(handlers)
         if entry.kind == "text" then texts[#texts + 1] = LOC(a.text) end
       end
       for _ = 1, 400 do
-        if not storage.exports then break end
+        if not storage.exports and not storage.export_retired then break end
         tick()
         if storage.exports then assert_saved(storage.exports, "exports", {}) end
       end
@@ -880,6 +884,108 @@ return function(handlers)
   -- Lifecycle ----------------------------------------------------------------
   open("sankey")
   click(bar_button())
+  local function budgeted_tick()
+    local before, total = live(), #drawn
+    tick()
+    local created = #drawn - total
+    local destroyed = before + created - live()
+    assert(created <= 150 and destroyed <= 150, "Each tick creates and destroys at most 150 drawings")
+    return created, destroyed
+  end
+  local function large_png()
+    click(option("chart", "png"))
+    local job = storage.exports[1].png
+    for _ = 1, 400 do
+      if job.phase == "paint" then break end
+      budgeted_tick()
+    end
+    assert(job.phase == "paint")
+    for _ = 1, 600 do job.scene.shapes[#job.scene.shapes + 1] = job.scene.shapes[1] end
+    return job
+  end
+  local function check_retired(index)
+    index = index or 1
+    local list = storage.export_retired and storage.export_retired[index]
+    assert(not Export.pending(index) and list and #list > 150)
+    assert_saved(storage.export_retired, "export_retired", {})
+    for key, object in pairs(list) do
+      assert(type(key) == "number" and key % 1 == 0 and key >= 1 and key <= #list and object.destroy)
+    end
+  end
+  local function drain()
+    local ticks = 0
+    while storage.export_retired do
+      budgeted_tick()
+      ticks = ticks + 1
+      assert(ticks < 20, "Retired drawings did not drain")
+    end
+    assert(ticks > 1 and live() == 0, "Retired drawings drain over multiple ticks without leaking")
+  end
+  clear()
+  local large = large_png()
+  local paint_ticks = 0
+  while large.phase == "paint" do
+    local created = budgeted_tick()
+    assert(created > 0)
+    paint_ticks = paint_ticks + 1
+  end
+  assert(paint_ticks > 4 and #shots == 1)
+  local held = live()
+  while storage.exports do budgeted_tick() end
+  check_retired()
+  assert(live() == held, "Hold expiry retires the entire drawing")
+  local retired_one = storage.export_retired[1]
+  retired_one[#retired_one].destroy()
+  local _, destroyed = budgeted_tick()
+  assert(destroyed == 149, "An invalid object still consumes one cleanup slot")
+  drain()
+
+  for _, cancel in ipairs({
+    function() Export.cancel(1) end,
+    function() handlers.on_player_left_game { player_index = 1 } end,
+  }) do
+    clear()
+    local job = large_png()
+    budgeted_tick(); budgeted_tick()
+    assert(job.phase == "paint" and live() == 300 and #shots == 0)
+    cancel()
+    check_retired()
+    assert(live() == 300)
+    drain()
+    assert(#shots == 0, "The cancelled export never takes a screenshot")
+    UI.open(player, { width = 1600, height = 860 })
+    if not window().ssk_export then click(bar_button()) end
+  end
+
+  clear()
+  large = large_png()
+  for _ = 1, 4 do budgeted_tick() end
+  assert(large.phase == "paint" and #shots == 0)
+  Export.cancel(1)
+  check_retired()
+  click(option("chart", "png"))
+  assert(storage.export_retired and Export.pending(1), "A new export starts while old drawings drain")
+  for _ = 1, 400 do
+    if not storage.exports and not storage.export_retired then break end
+    budgeted_tick()
+  end
+  assert(#shots == 1 and live() == 0 and not storage.export_retired, "Both exports finish without leaking")
+
+  local surfaces = game.surfaces
+  game.surfaces = setmetatable({ [77] = { name = Canvas.SURFACE, index = 77 } }, { __index = surfaces })
+  for _, cancel_all in ipairs({ Export.cancel_all, function() Export.on_surface_deleted(77) end }) do
+    clear()
+    large_png()
+    budgeted_tick(); budgeted_tick()
+    Export.cancel(1)
+    check_retired()
+    click(option("chart", "png"))
+    assert(Export.pending(1))
+    cancel_all()
+    assert(live() == 0 and not storage.exports and not storage.export_retired, "Global cancellation clears jobs and retired drawings immediately")
+  end
+  game.surfaces = surfaces
+
   local function until_held()
     clear(); click(option("chart", "png"))
     for _ = 1, 400 do if #shots > 0 then return end; tick() end
@@ -889,12 +995,12 @@ return function(handlers)
   click(option("chart", "png"))
   assert(printed[#printed] == LOC({ "production-flow.export-busy" }) and #shots == 1, "A second image waits for the first")
   handlers.on_player_left_game { player_index = 1 }
-  assert(live() == 0 and not storage.exports, "Leaving destroys the drawing")
+  assert(live() > 0 and not storage.exports and storage.export_retired, "Leaving retires the drawing")
+  settle()
   UI.open(player, { width = 1600, height = 860 }); click(bar_button()); until_held()
   UI.close(player)
   assert(live() > 0); settle(); assert(live() == 0, "Closing the window still cleans up")
   UI.open(player, { width = 1600, height = 860 }); click(bar_button()); until_held()
-  local surfaces = game.surfaces
   game.surfaces = setmetatable({ [77] = { name = Canvas.SURFACE, index = 77 } }, { __index = surfaces })
   Export.on_surface_deleted(77)
   game.surfaces = surfaces
@@ -902,15 +1008,59 @@ return function(handlers)
   until_held(); Export.cancel_all()
   assert(live() == 0 and not storage.exports, "A configuration change drops the job")
   until_held(); player.connected = false; tick(); player.connected = true
+  settle()
   assert(live() == 0 and not storage.exports, "A disconnected player's job ends")
   -- Names that never arrive must not hold the image back forever.
   translate = false; clear(); click(option("chart", "png")); settle(2200); translate = true
   assert(#shots == 1 and live() == 0, "Missing translations fall back to the game's own text")
-  -- No tick runs while the game is paused.
+  -- No tick runs while the game is paused, including when retired drawings exist.
   clear(); game.tick_paused = true; click(option("chart", "png")); deliver()
   assert(#shots == 1 and live() > 0, "A paused game still exports")
   game.tick_paused = nil; settle()
   assert(live() == 0)
+
+  clear()
+  large = large_png()
+  budgeted_tick(); budgeted_tick()
+  Export.cancel(1)
+  check_retired(1)
+  local prior_retired = live()
+  assert(prior_retired == 300 and #shots == 0)
+  game.tick_paused = true
+  click(option("chart", "png")); deliver()
+  assert(#shots == 1 and not (storage.export_retired and storage.export_retired[1]),
+    "Paused export clears this player's retired drawings and completes without ticking")
+  assert(live() > 0 and live() < prior_retired, "Only the new paused drawing remains live")
+  game.tick_paused = nil; settle()
+  assert(live() == 0 and not storage.export_retired)
+
+  -- Two players: cancelling player 1's export must not delay player 2's first paint tick.
+  do
+    local original_get_player = game.get_player
+    local peer = setmetatable({ index = 2, name = "peer", connected = true, surface = player.surface, force = player.force,
+      mod_settings = player.mod_settings, print = function() end,
+      request_translations = function(list) return queue_translations(2, list) end }, { __index = player })
+    game.get_player = function(index) return index == 2 and peer or original_get_player(index) end
+    clear()
+    large_png()
+    for _ = 1, 3 do budgeted_tick() end
+    Export.cancel(1)
+    check_retired(1)
+    local peer_us = { tab_id = "focus", sidx = 1, period = 600, fx = { focus = "item/iron-plate" } }
+    assert(Export.run(peer, peer_us, "chart", "png"))
+    local peer_job = storage.exports[2].png
+    for _ = 1, 400 do
+      if peer_job.phase == "paint" then break end
+      budgeted_tick()
+    end
+    assert(peer_job.phase == "paint" and storage.export_retired and storage.export_retired[1],
+      "Player 2 reaches paint while player 1 still has retired drawings")
+    local created = budgeted_tick()
+    assert(created > 0 and (#shots == 1 or peer_job.next > 1), "Player 2 paints immediately despite player 1's retired queue")
+    settle()
+    assert(#shots == 1 and live() == 0 and not storage.exports and not storage.export_retired)
+    game.get_player = original_get_player
+  end
 
   do
     local ForceScope = TREQ("scripts.force_scope")
@@ -936,7 +1086,9 @@ return function(handlers)
       assert(job.phase == "paint" and #shots == 0 and live() > 0)
     end
     local function cancelled(what)
-      assert(not storage.exports and live() == 0, what .. " leaves no job or drawings")
+      assert(not storage.exports, what .. " leaves no job")
+      settle()
+      assert(live() == 0 and not storage.export_retired, what .. " leaves no drawings")
       deliver(); tick()
       assert(#shots == 0 and #files == 0, what .. " cannot write after cancellation")
     end
