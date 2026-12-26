@@ -4,7 +4,7 @@ This file supplies the next Mod Portal description. The screenshots are native F
 
 ## Short description
 
-Trace production and stock with interactive Sankey charts. Group machines into production cells, track train cargo, and follow shipments in Space Age and Space Exploration.
+Trace production and stock with interactive Sankey charts, export charts and data, group machines into production cells, track train cargo, and follow shipments in Space Age and Space Exploration.
 
 ## Mod page description
 
@@ -78,7 +78,9 @@ Use **Back**, **Forward** or **Last visits** to revisit materials in Focus. Zoom
 
 ![Focus traces the recipes connected to electronic circuits](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/35-focus-circuit.png)
 
-**Full Sankey** shows recipe flows across one surface. Click a material bar to pin its rate card, or click it in the chart overview to jump to it. The card shows Made, Used and Net history and the recipes making and using the material. Recent history stays visible if the bar drops out of the chart. Open **Focus**, **Balance** or **Machines** from the card, or use its three-dot menu for chart edits.
+**Full Sankey** shows recipe flows across one surface. Click a material bar to pin its rate card, click a recipe bar in Full Sankey or Focus to inspect its craft rate, formula, running machines, ingredients and products, or click a material in the chart overview to jump to it. The card shows Made, Used and Net history and the recipes making and using the material. Recent history stays visible if the bar drops out of the chart. Open **Focus**, **Balance** or **Machines** from the card, or use its three-dot menu for chart edits.
+
+Under **Settings → Mod settings → Per player**, **Production Flow button** can keep the window button at the top left, move it to the shortcut bar, show both, or hide it (`/sankey` always works). Full Sankey also stays built across tab switches and short window closes so you can return without waiting for a redraw.
 
 Alt-click a material to open its rate history in a flyout. Pin multiple flyouts to compare materials and fold them when you need more chart space. Click a machine or drill icon in the Full Sankey rate card to preview it and jump to it in remote view.
 
@@ -89,6 +91,10 @@ Large **Cells Flow** and **Full Sankey** charts show up to 150 nodes and 300 lin
 Hover a material bar to preview its rates. Enable **Detailed Full Sankey ribbons** in per-player mod settings to see recipe details when hovering over a ribbon. Thin return arrows show flows that loop back, such as recycling or circulating catalysts.
 
 ![Full Sankey shows the chart overview and a pinned material rate card](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/42-full-sankey-breakdown.png)
+
+### Export charts and data
+
+Click the **Export** button beside **?** in the title bar to save the current view as a **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** file in `script-output/production-flow/`, or copy text exports in-game. Choose between **Compact** PNGs, inline Factorio-style **Tooltip cards** (ingredients, crafting time, products, and running machines), or a **Chart + tier tooltips** layout aligned under each tier column. You can set a remembered save label, edit filenames, and toggle or customize the export watermark.
 
 ### How the calculations work
 

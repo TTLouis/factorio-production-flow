@@ -34,8 +34,16 @@ the layout of dense charts are still being refined.
 - **Full Sankey.** Explore the recipe network on the selected surface. The Chart
   overview outlines the visible area as you pan and zoom. Click a material in
   the overview to jump to it. Selecting a material pins its rate card and dims
-  unrelated nodes and flows. The card keeps recent history visible after the
-  bar drops out of the current period.
+  unrelated nodes and flows; selecting a recipe in Full Sankey or Focus opens
+  its craft rate, formula, running machines, ingredients and products. The card
+  keeps recent history visible after the bar drops out of the current period,
+  and Full Sankey stays cached across tab switches and brief window closes.
+- **Export.** Click the **Export** button beside **?** in the title bar to save
+  the open view as a **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** file in
+  `script-output/production-flow/`, or copy text exports in-game. Pick **Compact**
+  PNGs, inline Factorio-style **Tooltip cards**, or **Chart + tier tooltips**
+  aligned under each tier, with a remembered save label, editable filenames, and
+  an optional custom watermark.
 
 The button that opens the window sits at the top left. Under **Settings → Mod
 settings → Per player**, **Production Flow button** can move it to the shortcut
