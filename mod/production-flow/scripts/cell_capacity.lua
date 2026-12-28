@@ -48,11 +48,17 @@ end
 
 -- Full-speed crafts and estimated burner demand, grouped by fuel and recipe.
 -- A stopped burner uses an unambiguous fuel from the cell's products or inputs.
-function Capacity.start_rates(members, shared, inputs, estimate_fuel)
+function Capacity.start_rates(members, shared, inputs, estimate_fuel, force, surface_index)
   local recipes = storage.graph and storage.graph.recipes
   return { members = members, shared = shared, inputs = inputs, rates = {}, fuels = {}, burners = {},
+    force = force, surface_index = surface_index,
     units = recipes and sorted_keys(members) or {}, at = 1,
     index = recipes and estimate_fuel and (storage.cell_burner_prototypes or Capacity.index()) }
+end
+
+local function readable(machine, work)
+  if work.surface_index then return Selection.in_scope(machine, work.force, work.surface_index) end
+  return machine.valid ~= false
 end
 
 function Capacity.step_rates(work, limit)
@@ -65,7 +71,7 @@ function Capacity.step_rates(work, limit)
     if not (shared and shared[unit]) then
       local machine = members[unit]
       local name, force_recipe
-      if machine.valid ~= false then name, force_recipe = Sampler.current_recipe(machine) end
+      if readable(machine, work) then name, force_recipe = Sampler.current_recipe(machine) end
       local recipe = recipes[name]
       if recipe and recipe.energy > 0 then
         local normal = machine.crafting_speed / recipe.energy
@@ -99,7 +105,7 @@ function Capacity.step_rates(work, limit)
     local entry = burners[work.burner_at]
     work.burner_at, limit = work.burner_at + 1, limit - 1
     local machine, burner = entry.machine, entry.burner
-    local fuel = machine.valid ~= false and fuel_for(machine, burner, work.candidates)
+    local fuel = readable(machine, work) and fuel_for(machine, burner, work.candidates)
     if fuel and fuel.fuel_value > 0 and burner.effectivity > 0 then
       local energy = machine.prototype.get_max_energy_usage(machine.quality) * 60
       local usage = energy * math.max(0.2, 1 + (machine.consumption_bonus or 0))

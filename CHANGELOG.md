@@ -6,6 +6,25 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.5.23 — 2026-12-28
+
+### Features
+
+- See live Electricity rows in Balance for standalone grids on the selected surface, including Space Age platforms. Open Flow for a grid Sankey or History for generation, consumption, accumulator charge and live supply satisfaction. Use Map locations on the map button to jump to the grid’s landmark pole or a cluster of generators.
+- Select a power plant in Cells. Auto detects the cell type, and you can choose Production or Electricity production yourself. The new Power tab shows rated capacity, measured generation, output load, full-speed draw, connected grids, accumulator charge, steam thermal energy, equipment heat and a Map overview. Internal startup grids, such as wind or solar grids that run the pumps, stay visible without affecting external generation totals or hiding the Output load bar when the main generators have readings.
+- Trace power plants in Cells Flow in Measured or Capacity mode. Follow reactors, heat, boilers, heat exchangers, steam, steam and condenser turbines, solar panels, fusion reactors and generators, burner generators, fuel cells and spent fuel. Toggle Heat and Steam as intermediates in the cell editor.
+- Inspect electricity, heat and power equipment’s material flows in Balance with Cell machines only or Cells as entries. Open Flow to inspect cell power or History to see a connected grid’s electricity readings. Balance table CSV exports power and heat rates in watts (W) in both cell modes. Stored energy uses joules (J).
+
+### Gui
+
+- Balance uses the same Flow and History inspector tabs in every mode. In Cells as entries, the History tab shows per-cell material rates from crafting machines.
+- Sankey charts now use 24 colors, up from 16, with more contrast between neighboring flows in medium and large charts.
+- Power cards use vanilla bevels and section dividers, with scrollbars starting below fixed headers. The toolbar is vertically centered and numeric columns have more room at 150% UI scale.
+
+### Optimizations
+
+- Large Cells overviews build and draw across several ticks in All and subdivision views. Charts stay cached across tab switches, avoiding stalls of several hundred milliseconds when opening Cells in large factories such as Krastorio 2 with Space Exploration.
+
 ## 0.4.23 — 2026-12-26
 
 ### Features

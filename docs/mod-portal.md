@@ -4,7 +4,7 @@ This file supplies the next Mod Portal description. The screenshots are native F
 
 ## Short description
 
-Show off your factory with interactive Sankey charts. Export a shareable PNG with Factorio-style recipe cards showing ingredients, products, and running machines. Running low on green circuits? See which recipes use the most and how long your stock will last. Track train cargo and follow shipments in Space Age and Space Exploration.
+Find production shortages, inspect electric grids, and group machines into cells. Export interactive Sankey views as shareable PNGs with Factorio-style recipe cards. Track train cargo and shipments in Space Age and Space Exploration.
 
 ## Mod page description
 
@@ -27,6 +27,10 @@ Open **Tips and tricks → Production Flow** for animated lessons on creating a 
 - **Train stops** shows stock in linked chests and tanks, which trains are scheduled, approaching or stopped, and how many trains the stop can accept. Select a train to preview it or jump to it.
 - **Train History** shows when trains loaded or unloaded and how much cargo changed during recorded automatic visits. Switch between elapsed time and individual exchanges, then expand a visit to see amounts by item quality and fluid.
 - **Train rates** show the material rate and train frequency needed to keep up. Hover a rate in Train Stops or Train History to see the calculation with your current numbers.
+
+Select power equipment to create an **Electricity production** cell. Open **Power** for rated and measured generation, load, full-speed draw, connected grids, stored energy and a map overview. A dedicated wind or solar network that starts the pumps appears as **Internal** so you can find it while keeping its generation out of the plant’s external output. In **Flow**, trace the equipment, heat, steam and fuel behind that output in **Measured** or **Capacity** mode.
+
+Large **All** and subdivision overviews build in stages to keep the game responsive. Their charts stay cached while you switch tabs.
 
 Machines upgraded or rebuilt in the same spot can rejoin their cell. In Space Exploration, cells can follow a spaceship during launch or landing when their machines move together.
 
@@ -51,6 +55,8 @@ Click the material slot to search for an item or fluid. Browse familiar item cat
 Switch to **History** to compare Made, Used, Net, estimated use by product and chest stock for the same material. Green markers on the stock chart show confirmed imports from Space Age or Space Exploration. Hover to line up the charts at one point in time. Choose a production period from one minute to 1,000 hours.
 
 ![Balance History aligns production rates, net rate and chest stock](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/31-balance-history.png)
+
+Select an **Electricity** row to inspect a standalone grid on the selected surface or a Space Age platform. **Flow** shows generation and demand. **History** charts generation, consumption and accumulator charge and shows live supply satisfaction. Use the map button’s **Map locations** to jump to the landmark pole or a generator cluster. **Cell machines only** and **Cells as entries** also show electricity, heat and power equipment’s material flows. Cell electricity history covers a connected grid. Per-cell material history covers crafting machines only.
 
 ### Follow platform cargo in Space Age
 
@@ -88,13 +94,15 @@ The chart overview shows the visible area as you pan and zoom. Scroll horizontal
 
 Large **Cells Flow** and **Full Sankey** charts show up to 150 nodes and 300 links. Use **Refresh** to update an oversized chart. Enable **Bypass Sankey size limit** in the save’s map mod settings to draw the full chart on refresh.
 
-Hover a material bar to preview its rates. Enable **Detailed Full Sankey ribbons** in per-player mod settings to see recipe details when hovering over a ribbon. Thin return arrows show flows that loop back, such as recycling or circulating catalysts.
+The 24-color Sankey palette gives neighboring flows more contrast in dense charts. Hover a material bar to preview its rates. Enable **Detailed Full Sankey ribbons** in per-player mod settings to see recipe details when hovering over a ribbon. Thin return arrows show flows that loop back, such as recycling or circulating catalysts.
 
 ![Full Sankey shows the chart overview and a pinned material rate card](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/42-full-sankey-breakdown.png)
 
 ### Export charts and data
 
-Click the **Export** button beside **?** in the title bar to save the current view as a **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** file in `script-output/production-flow/`, or copy text exports in-game. Choose between **Compact** PNGs, inline Factorio-style **Tooltip cards** (ingredients, crafting time, products, and running machines), or a **Chart + tier tooltips** layout aligned under each tier column. You can set a remembered save label, edit filenames, and toggle or customize the export watermark.
+Click the **Export** button beside **?** in the title bar to see which exports are available for the current view. Save **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** files in `script-output/production-flow/`, or copy text exports in-game. Choose between **Compact** PNGs, inline Factorio-style **Tooltip cards** (ingredients, crafting time, products, and running machines), or a **Chart + tier tooltips** layout aligned under each tier column. You can set a remembered save label, edit filenames, and toggle or customize the export watermark.
+
+Balance table **CSV** includes power rates in **Cell machines only** and **Cells as entries**. Standalone electricity grid rows and their **Flow** and **History** tabs are live in-game views.
 
 ![Exported Balance Flow PNG using inline Tooltip cards shows Cellulose fiber recipes, ingredients, products, and running machines](https://raw.githubusercontent.com/TTLouis/factorio-production-flow/main/docs/screenshots/45-export-tooltip-cards.png)
 

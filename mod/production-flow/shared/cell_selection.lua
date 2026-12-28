@@ -8,6 +8,11 @@ local Selection = {
   buffer_types = { "container", "logistic-container", "storage-tank" },
 }
 
+function Selection.in_scope(entity, force, surface_index)
+  return entity.valid and entity.force == force
+    and (entity.surface_index or (entity.surface and entity.surface.index)) == surface_index
+end
+
 local generators = { "generator", "solar-panel", "burner-generator", "fusion-generator" }
 local reserves = { "accumulator", "storage-tank", "boiler", "fusion-reactor" }
 local heat_buffers = { "reactor", "heat-pipe", "heat-interface" }

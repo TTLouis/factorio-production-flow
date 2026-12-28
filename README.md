@@ -21,7 +21,11 @@ the layout of dense charts are still being refined.
 - **Balance.** Find shortages and explore what makes and uses the selected item
   or fluid. Open **+N others** in a crowded Flow column to browse the remaining
   connections. Switch from Flow to History to compare production, use, net rate
-  and chest stock on the same timeline.
+  and chest stock on the same timeline. Select an **Electricity** row for a live
+  grid, including grids on Space Age platforms. **Flow** links generators to
+  consumers, and **History** charts generation, consumption and accumulator charge
+  alongside live supply satisfaction. Use the map button’s **Map locations** to
+  jump to the grid’s landmark pole or a generator cluster.
 - **Transfers.** Follow confirmed Space Age cargo deliveries by platform, or
   browse Space Exploration cargo rocket and delivery cannon routes, items and
   shipment history.
@@ -30,7 +34,13 @@ the layout of dense charts are still being refined.
 - **Cells.** Group machines into production cells and subdivisions, compare
   measured throughput with capacity, and follow linked train stops, their
   buffer stock, and cargo history. Hover a train-rate label or value to see
-  what it means and how it was calculated.
+  what it means and how it was calculated. Select power equipment to create an
+  **Electricity production** cell. The **Power** tab shows rated and measured
+  generation, full-speed draw, connected grids, energy reserves and a map overview.
+  **Internal** startup grids stay visible while generators dedicated to them are
+  left out of the cell’s external output. Use **Flow** to trace power and fuel in
+  **Measured** or **Capacity** mode. Large **All** and subdivision overviews build
+  in stages and stay cached across tab switches.
 - **Full Sankey.** Explore the recipe network on the selected surface. The Chart
   overview outlines the visible area as you pan and zoom. Click a material in
   the overview to jump to it. Selecting a material pins its rate card and dims
@@ -38,12 +48,14 @@ the layout of dense charts are still being refined.
   its craft rate, formula, running machines, ingredients and products. The card
   keeps recent history visible after the bar drops out of the current period,
   and Full Sankey stays cached across tab switches and brief window closes.
-- **Export.** Click the **Export** button beside **?** in the title bar to save
-  the open view as a **PNG**, **SankeyMATIC** text, **CSV**, or **JSON** file in
-  `script-output/production-flow/`, or copy text exports in-game. Pick **Compact**
+- **Export.** Click the **Export** button beside **?** in the title bar to see
+  the available **PNG**, **SankeyMATIC** text, **CSV**, and **JSON** exports. Save
+  files in `script-output/production-flow/` or copy text exports in-game. Pick **Compact**
   PNGs, inline Factorio-style **Tooltip cards**, or **Chart + tier tooltips**
   aligned under each tier, with a remembered save label, editable filenames, and
-  an optional custom watermark.
+  an optional custom watermark. Balance table **CSV** includes power rates in
+  **Cell machines only** and **Cells as entries**. Standalone electricity grid
+  rows and their **Flow** and **History** tabs are live in-game views.
 
 The button that opens the window sits at the top left. Under **Settings → Mod
 settings → Per player**, **Production Flow button** can move it to the shortcut
@@ -63,6 +75,7 @@ Click a machine icon in the Full Sankey side card to preview a matching machine 
 
 For a mined material, **Resource patches** compares what working drills can produce now with the measured average for the selected period. Use a patch's map button to visit it. If there are more than eight patches, open the additional list to find the rest. See [how the estimates work](docs/calculations.md#resource-patches).
 
+The 24-color Sankey palette helps distinguish neighboring flows in dense charts.
 Destination/source colors, hover highlighting, pinned selections, optional labels,
 Fit and Center help you explore the charts. Automatic updates preserve selectors and
 row positions; use the **Refresh table** icon to reapply list ordering and filters. The **?**
@@ -70,6 +83,11 @@ button opens in-game help for controls, calculations, alerts and stock.
 Choose a **Period** from one minute to 1,000 hours. The default is ten minutes.
 History survives saving and loading. A warm-up indicator shows how much time
 has been recorded so far.
+
+In **Balance**, switch to **Cell machines only** or **Cells as entries** to see
+electricity, heat and power equipment’s material flows. The inspector uses **Flow**
+and **History** in both modes. Electricity history for a cell follows a connected grid.
+Per-cell material history covers crafting machines only.
 
 ![Balance History shows production rates, net rate and chest stock](docs/screenshots/31-balance-history.png)
 ![Transfers shows cargo loaded and unloaded by a space platform](docs/screenshots/32-transfers-export.png)

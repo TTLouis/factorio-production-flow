@@ -241,6 +241,43 @@ return function(handlers)
   assert(not Flow.build(nil, capacity_scope).links[cell(7) .. ">" .. electricity], "Overview honors saved power ports")
   records[7].ports.outputs[Power.electricity] = true
 
+  do
+    local transferred = record(55, 0, 1)
+    power_ports(transferred, {}, {Power.electricity})
+    local other_force = {index = 2, name = "Other force", valid = true}
+    local function add_machine()
+      local member = machine(1)
+      transferred.members[member.unit_number] = member
+      return member
+    end
+    local retained = add_machine()
+    local craft_force, craft_surface = add_machine(), add_machine()
+    local solar_force, solar_surface = solar(2e6, transferred), solar(3e6, transferred)
+    solar(1e6, transferred)
+    local work = Flow.start_overview(nil, capacity_scope, {transferred.id})
+    assert(not Flow.step_overview(work, 54) and work.phase == "members" and work.at == 2)
+    local scanned = assert(work.rows[transferred.id])
+    assert(scanned.members[craft_force.unit_number] and scanned.members[craft_surface.unit_number]
+      and scanned.power_members[solar_force.unit_number] and scanned.power_members[solar_surface.unit_number])
+
+    game.tick = game.tick + 1
+    craft_force.force, solar_force.force = other_force, other_force
+    craft_surface.surface_index, solar_surface.surface_index = 2, 2
+    reads, generation_reads = 0, 0
+    local graph
+    for _ = 1, 5 do
+      graph = Flow.step_overview(work, Flow.MEMBER_BUDGET)
+      if graph then break end
+      game.tick = game.tick + 1
+    end
+    assert(graph, "The overview must finish after the ownership changes")
+    assert(reads == 1 and generation_reads == 1, "The deferred rate phase must only read equipment still in scope")
+    local craft_rate = retained.crafting_speed * 2 / storage.graph.recipes["copper-cable"].energy
+    rate(graph, cell(transferred.id), material("item/copper-cable", "output"), craft_rate)
+    rate(graph, cell(transferred.id), electricity, 1)
+    records[transferred.id] = nil
+  end
+
   expected = Flow.build(nil, { mode = "measured", period = 60, surface = 1 })
   check_root(expected, "measured")
   local expected_size = 0

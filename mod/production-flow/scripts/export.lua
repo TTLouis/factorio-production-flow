@@ -159,8 +159,11 @@ function Export.options(us)
   if us.tab_id == "balance" then
     local grid = us.bal_electricity_selected or us.bal_cell_power_selected
     if us.bal_mode == "history" then
-      local has_material = not grid and us.bal_fx ~= nil and us.bal_fx.focus ~= nil
-      add("history", TABLE, Loc("export-history-data"), has_material, grid and Loc("export-no-data") or Loc("export-pick-material"))
+      local power_only = us.bal_history_power_only
+      local available = not grid and not power_only and us.bal_fx ~= nil and us.bal_fx.focus ~= nil
+      local reason = power_only and Loc("balance-cell-history-power-unavailable")
+        or grid and Loc("export-no-data") or Loc("export-pick-material")
+      add("history", TABLE, Loc("export-history-data"), available, reason)
     else
       add("graph", TABLE, Loc("export-graph-data"), ready, grid and Loc("export-no-data") or Loc("export-pick-material"))
     end

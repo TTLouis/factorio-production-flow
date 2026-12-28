@@ -280,6 +280,7 @@ end
 function Csv.history(us, key, cell)
   local h
   if cell then h = History.cell_history(us.period, key, cell) else h = History.build(us.sidx, us.period, key) end
+  if h.power_only then return end
   local kind, id = key_parts(key)
   local data = table_of("record", "kind", "id", "name", "cell_name", "start_tick", "end_tick", "seconds_ago", "produced", "consumed", "net",
     "unit", "stock", "use_id", "use_rate")
@@ -287,6 +288,7 @@ function Csv.history(us, key, cell)
   local function row(record, first, last, values)
     values.record, values.kind, values.id, values.name = record, kind, id, prototype_name(kind, id)
     values.cell_name, values.start_tick, values.end_tick, values.seconds_ago = cell and cell.name or nil, first, last, (now - last) / 60
+    values.rate_scope = cell and "crafting_machines" or nil
     data.rows[#data.rows + 1] = values
   end
   local unit = rate_unit(kind == "fluid")
@@ -304,7 +306,9 @@ function Csv.history(us, key, cell)
   for _, point in ipairs(h.stock or {}) do
     row(point.measured and "stock_measured" or "stock_estimated", nil, point.tick, { stock = point.count })
   end
-  return finish(data, us, h.seconds)
+  finish(data, us, h.seconds)
+  if cell then data.columns[#data.columns + 1] = "rate_scope" end
+  return data
 end
 
 ---------------------------------------------------------------------------

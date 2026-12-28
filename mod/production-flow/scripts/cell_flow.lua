@@ -8,6 +8,7 @@ local Electricity = require("scripts.electricity")
 local Ratio = require("scripts.cell_ratio")
 local Sampler = require("scripts.sampler")
 local Loc = require("scripts.locale")
+local Selection = require("shared.cell_selection")
 
 local Flow = {}
 
@@ -504,6 +505,7 @@ local CELL_COST = 48
 function Flow.start_overview(parent, opts, ids, stage)
   local scope = Flow.records()[parent or opts.scope]
   return { parent = parent, ids = ids or Flow.scope_ids(opts.surface, parent or opts.scope), tick = game.tick,
+    force = ForceScope.force(),
     stage = stage, opts = opts, at = 1, phase = "members", seen = {}, shared = {}, assigned = {},
     rows = {}, ports = {}, entries = {}, sources = {}, grids = {}, since = scope and scope.since or 0,
     graph = { nodes = {}, links = {}, overlap = false, mode = opts.mode == "capacity" and "capacity" or "measured" } }
@@ -527,7 +529,7 @@ end
 local function collect_members(job, record, limit, is_parent)
   local scan = job.scan
   if not scan then
-    scan = { members = {}, missing = 0 }
+    scan = { members = {}, missing = 0, surface_index = record.surface_index }
     if next(record.power_members or {}) then scan.grid_scan = ElectricityBalance.start_cell_grid_scan(record) end
     job.scan = scan
   end
@@ -580,7 +582,8 @@ local function collect_power_rates(job, row, limit, measured_mode, chosen, exclu
           if parent.internal[unit] then row.internal[unit] = true end
         end
       end
-      job.power_work = PowerFlow.start_rates(row.power_members, measured_mode, chosen, excluded, row.internal)
+      job.power_work = PowerFlow.start_rates(row.power_members, measured_mode, chosen, excluded, row.internal,
+        job.force, row.surface_index)
     end
     limit, job.power_result = PowerFlow.step_rates(job.power_work, limit)
     if job.power_result then job.power_work = nil end
@@ -590,7 +593,8 @@ end
 
 local function collect_legacy_ports(job, record, limit)
   local row = job.rows[record.id]
-  local display_power = { row.power_display_unit and row.power_members[row.power_display_unit] }
+  local display = row.power_display_unit and row.power_members[row.power_display_unit]
+  local display_power = { display and Selection.in_scope(display, job.force, record.surface_index) and display or nil }
   local needs_ports = not record.ports and record.id ~= job.parent
   if record.display_item == nil or needs_ports then
     local power
@@ -599,7 +603,8 @@ local function collect_legacy_ports(job, record, limit)
       if not power then return limit, false end
     end
     local with_fuel = record.display_item == nil
-    job.rate_work = job.rate_work or Capacity.start_rates(row.members, nil, record.ports and record.ports.inputs, with_fuel)
+    job.rate_work = job.rate_work or Capacity.start_rates(row.members, nil, record.ports and record.ports.inputs,
+      with_fuel, job.force, record.surface_index)
     local rates, fuels
     limit, rates, fuels = Capacity.step_rates(job.rate_work, limit)
     if not rates then return limit, false end
@@ -684,7 +689,8 @@ local function collect_rates(job, record, limit, whole)
     limit, power = collect_power_rates(job, row, limit, graph.mode == "measured", chosen, excluded)
     if not power then return limit, false end
   end
-  job.rate_work = job.rate_work or Capacity.start_rates(row.members, excluded, chosen, graph.mode == "capacity")
+  job.rate_work = job.rate_work or Capacity.start_rates(row.members, excluded, chosen, graph.mode == "capacity",
+    job.force, record.surface_index)
   local rates, fuels
   limit, rates, fuels = Capacity.step_rates(job.rate_work, limit)
   if rates then

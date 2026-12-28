@@ -3,6 +3,9 @@ local ForceScope = require("scripts.force_scope")
 local Sampler = require("scripts.sampler")
 local Graph = require("scripts.graph")
 local Transport = require("scripts.transport_flows")
+local Cells = require("scripts.cells")
+local PowerFlow = require("scripts.cell_power_flow")
+local ElectricityBalance = require("scripts.electricity_balance")
 
 local H = { OTHER = "other", LABS = "labs" }
 local TICKS_PER_SECOND = 60
@@ -718,6 +721,27 @@ local function spread_cell_sources(sources, poll_ticks, read_end)
   return result
 end
 
+local function cell_power_material(cell, key)
+  if not next(cell.power_members or {}) then return false end
+  local members = Cells.power_members(cell)
+  if not next(members) then return false end
+  local _, internal = ElectricityBalance.cell_connections(cell)
+  local power = PowerFlow.ports(members, cell.ports and cell.ports.inputs, internal)
+  return power.inputs[key] or power.outputs[key]
+end
+
+local function cell_crafts_material(cell, outputs, inputs, points)
+  for _, point in ipairs(points) do
+    if point.seconds > 0 and (point.made > 0 or point.used > 0) then return true end
+  end
+  if not next(outputs) and not next(inputs) then return false end
+  for _, machine in pairs(Cells.members(cell)) do
+    local recipe = Sampler.current_recipe(machine)
+    if outputs[recipe] or inputs[recipe] then return true end
+  end
+  return false
+end
+
 -- An individual production cell's recorded crafts, with no surface stock or
 -- transport data. Shared crafts use the same exclusive attribution as Balance.
 function H.cell_history(period, key, cell)
@@ -725,7 +749,15 @@ function H.cell_history(period, key, cell)
   local outputs, inputs = cell_material_amounts(Graph.get(), key)
   local recipes = candidate_recipes(key)
   local sources = cell_history_sources(cell, result.start_tick, result.end_tick, outputs, inputs, recipes)
-  result.points, result.usage_totals, result.seconds = rate_points(result, sources, nil, result.start_tick)
+  local points, usage_totals, seconds = rate_points(result, sources, nil, result.start_tick)
+  if cell_power_material(cell, key) then
+    result.power_material = true
+    if not cell_crafts_material(cell, outputs, inputs, points) then
+      result.power_only = true
+      return result
+    end
+  end
+  result.points, result.usage_totals, result.seconds = points, usage_totals, seconds
   result.usage_keys = ranked_uses(result.usage_totals)
   local has_other = group_uses(result.points, result.usage_keys, result.usage_totals)
   local plot_points = result.points

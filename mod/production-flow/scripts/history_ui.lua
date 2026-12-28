@@ -148,7 +148,7 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
   scroll.style.height = scroll_height
   scroll.style.margin = SCROLL_INSET
   local body = scroll.add { type = "flow", name = "ssk_history_body", direction = "vertical",
-    tags = { ssk_history_layout = "scoped_heading" } }
+    tags = { ssk_history_layout = "scoped_rates" } }
   body.style.width = chart_width
   -- Match the reserved scrollbar width on the left so plot gutters stay even.
   body.style.left_margin = SCROLLBAR_WIDTH
@@ -159,6 +159,8 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
   label(rate, "ssk_history_rate_caption", Loc("history-rate-history"), "caption_label")
   spacer(rate)
   small(rate, "ssk_history_rate_legend", "")
+  local scope = label(body, "ssk_history_rate_scope", "", "grey_label", chart_width)
+  scope.style.single_line, scope.visible = false, false
   body.add { type = "flow", name = "ssk_history_rate_plot", direction = "vertical" }
   local rate_state = small(body, "ssk_history_rate_state", "", chart_width)
   rate_state.style.single_line = false
@@ -746,7 +748,7 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   local scroll_height = math.max(1, panel_height - toolbar_height - 2 * SCROLL_INSET)
   local scroll = panel.ssk_history_scroll
   local body = scroll and scroll.ssk_history_body
-  if not body or body.tags.ssk_history_layout ~= "scoped_heading" then
+  if not body or body.tags.ssk_history_layout ~= "scoped_rates" then
     panel.clear()
     build(panel, width, chart_width, toolbar_height, scroll_height)
     body = panel.ssk_history_scroll.ssk_history_body
@@ -795,9 +797,15 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   legend.caption = electricity and Loc.join(swatch(MADE), " ", h.made_label, "   ", swatch(USED), " ", h.used_label)
     or Loc("history-made-used", rate_prefix, swatch(MADE), swatch(USED), units)
   legend.tooltip = rolling_tip or Loc("history-rates-per-recorded-chart-bucket")
+  local power_only = h and h.power_only == true
+  local rate_scope = body.ssk_history_rate_scope
+  rate_scope.visible = h and h.power_material == true and not power_only or false
+  rate_scope.caption = rate_scope.visible and Loc("balance-cell-history-crafting-only") or ""
+  legend.visible = not power_only
   local rate_state = body.ssk_history_rate_state
   rate_state.visible = not active
-  rate_state.caption = electricity and h.empty_rate or not key and Loc("history-select-a-material-above-or-from-the")
+  rate_state.caption = power_only and Loc("balance-cell-history-power-unavailable")
+    or electricity and h.empty_rate or not key and Loc("history-select-a-material-above-or-from-the")
     or not rates and Loc("history-collecting-production-history-rates-appear-once-sampling")
     or Loc("history-no-recorded-production-or-consumption-for-this")
   local coverage = readout.ssk_history_coverage
@@ -893,6 +901,7 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
   -- space for the coverage and usage rows when they are shown.
   local chart_space = scroll_height - 132
   if cell then chart_space = chart_space - 24 end -- Keep both linked stock lines in view.
+  if rate_scope.visible then chart_space = chart_space - 40 end
   if readout.visible then chart_space = chart_space - 24 end
   if usage.visible then chart_space = chart_space - 46 end
   local rate_height = 0
@@ -954,6 +963,7 @@ function H.fill(player, panel, us, key, width, panel_height, toolbar_height, opt
     and previous.key == key and previous.period == us.period and previous.surface == us.sidx then
     highlight(view, target)
   end
+  return h
 end
 
 return H

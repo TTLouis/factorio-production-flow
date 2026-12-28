@@ -69,8 +69,7 @@ function Cells.prune_transport_adjustments()
 end
 
 local function eligible(entity, surface_index, types)
-  return entity.valid and types[entity.type] and entity.unit_number
-    and (entity.surface_index or entity.surface.index) == surface_index and entity.force == ForceScope.force()
+  return Selection.in_scope(entity, ForceScope.force(), surface_index) and types[entity.type] and entity.unit_number
 end
 
 local function live_members(entities, surface_index, types)

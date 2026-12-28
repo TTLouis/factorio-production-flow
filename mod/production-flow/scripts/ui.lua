@@ -348,13 +348,25 @@ local function primary_grid(surface, entry)
     end
     return grids[1], #grids
   end
-  local best
-  local grids = ElectricityBalance.networks(surface, ForceScope.force())
-  for _, grid in ipairs(grids) do
-    if not best or (grid.generated_w or -1) > (best.generated_w or -1)
-      or ((grid.generated_w or -1) == (best.generated_w or -1) and grid.id < best.id) then best = grid end
+  local force, records = ForceScope.force(), CellFlow.records()
+  local cache, seen, count = {}, {}, 0
+  local external, internal
+  local function preferred(grid, best)
+    local generation = grid.generated_w or -1
+    local best_generation = best and (best.generated_w or -1)
+    return not best or generation > best_generation or (generation == best_generation and grid.id < best.id)
   end
-  return best, #grids
+  for _, id in ipairs(CellFlow.scope_ids(surface.index)) do
+    for _, grid in ipairs(ElectricityBalance.cell_grids(records[id], surface, force, cache)) do
+      if not seen[grid.id] then seen[grid.id], count = true, count + 1 end
+      if grid.internal then
+        if preferred(grid, internal) then internal = grid end
+      elseif preferred(grid, external) then
+        external = grid
+      end
+    end
+  end
+  return external or internal, count
 end
 
 local function fill_cell_power_history(player, panel, us, key, entry, height, only_auto)
@@ -367,10 +379,10 @@ local function fill_cell_power_history(player, panel, us, key, entry, height, on
   else
     grid, count = primary_grid(surface, entry)
     if not grid then
-      message = Loc(entry and "elec-bal-cell-disconnected" or "elec-bal-no-grids")
+      message = Loc(entry and "elec-bal-cell-disconnected" or "elec-bal-cells-disconnected")
     elseif count > 1 then
       message = Loc("elec-bal-cell-primary-grid", grid.row_caption, count)
-    elseif entry then
+    else
       message = Loc("elec-bal-cell-grid-history")
     end
   end
@@ -491,6 +503,7 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
   -- Export follows the rendered entry even when a filter hides the saved selection.
   us.bal_history_cell_id = showing_history and entry and entry.id or nil
+  us.bal_history_power_only = nil
   local cell_scope = entries or us.bal_cell_capacity == true
   local tooltip_scope = grid and "grid" or entry and "entry" or cell_scope and "cells" or "surface"
   local tags = modes.tags
@@ -531,7 +544,9 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   if PowerFlow.port(fx.focus) then fx.focus, fx.sel = nil, nil end
   if showing_history then
     local options = entry and { cell = entry, stock = linked_stock } or entries and { surface_scope = true } or nil
-    HistoryUI.fill(player, modes.ssk_history_panel, us, fx.focus, us.bal_chart_w, inspector_height, SK.toolbar_height(fx), options)
+    local history = HistoryUI.fill(player, modes.ssk_history_panel, us, fx.focus, us.bal_chart_w, inspector_height,
+      SK.toolbar_height(fx), options)
+    us.bal_history_power_only = history and history.power_only or nil
     MaterialPicker.update_balance_jump(balance_heading(modes, "history"), fx.focus, jump, name, true)
     return
   end

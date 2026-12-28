@@ -307,6 +307,8 @@ local Grids = TREQ("scripts.electricity_balance")
 local Balance = TREQ("scripts.balance")
 local Csv = TREQ("scripts.export_csv")
 local Sampler = TREQ("scripts.sampler")
+local History = TREQ("scripts.history")
+local Export = TREQ("scripts.export")
 local old_find, old_surface_valid, old_force_index = surface.find_entities_filtered, surface.valid, player.force.index
 local old_poles, old_rates, old_precision = storage.balance_electricity_poles, Sampler.cell_rates, defines.flow_precision_index
 local old_balance_rows = Balance.rows
@@ -629,6 +631,48 @@ click(zoom)
 assert(state.bal_cell_power_fx.chart_zoom)
 history(tabs, 2)
 assert(tabs.ssk_history_panel.ssk_cell_power_history.ssk_history_toolbar and history_reads > 0)
+do
+  local panel = tabs.ssk_history_panel
+  local main_stats = main_sub.parent_network.statistics
+  local internal_flow, other_flow = internal_sub.parent_network.flow_last_tick, other_sub.parent_network.flow_last_tick
+  internal_flow.secondary_output, internal_flow.secondary_output_usage = 9000, 1
+  other_flow.secondary_output, other_flow.secondary_output_usage = 10000, 1
+  internal_sub.parent_network.statistics, other_sub.parent_network.statistics = main_stats, main_stats
+  local function selected_grid(id)
+    local info = assert(panel.ssk_cell_power_history).tags.ssk_electricity_history
+    assert(info.scope:find("/" .. id .. "/" .. id, 1, true), "Aggregate History selected the wrong grid")
+  end
+  UI.refresh(player)
+  selected_grid(0)
+  assert(panel.ssk_cell_power_info.caption[3] == 2, "Count each connected grid only once")
+
+  machine.electric_networks = {other_sub}
+  other_flow.secondary_output = main_sub.parent_network.flow_last_tick.secondary_output
+  UI.refresh(player)
+  selected_grid(0) -- Both external grids produce the same amount.
+  other_flow.secondary_output = 10000
+  UI.refresh(player)
+  selected_grid(20)
+
+  turbine.electric_networks, accumulator.electric_networks, machine.electric_networks = {}, {}, {}
+  UI.refresh(player)
+  selected_grid(14) -- The bootstrap grid is the only connection left.
+  solar.electric_networks, wind.electric_networks = {}, {}
+  child.power_members = members(condenser)
+  condenser.electric_networks = {other_sub}
+  storage.production_cells.records[child.id] = child
+  UI.refresh(player)
+  assert(not panel.ssk_cell_power_history and panel.ssk_cell_power_info.visible
+    and panel.ssk_cell_power_info.caption[1] == "production-flow.elec-bal-cells-disconnected",
+    "A subdivision's connection must not stand in for disconnected top-level cells")
+  storage.production_cells.records[child.id] = nil
+  condenser.electric_networks = nil
+  turbine.electric_networks, accumulator.electric_networks, machine.electric_networks = {main_sub}, {main_sub}, {main_sub}
+  solar.electric_networks, wind.electric_networks = {internal_sub}, {internal_sub}
+  internal_flow.secondary_output, internal_flow.secondary_output_usage = 100, 0
+  other_flow.secondary_output, other_flow.secondary_output_usage = 100, 0
+  internal_sub.parent_network.statistics, other_sub.parent_network.statistics = nil, nil
+end
 history(tabs, 1)
 select_power("focus_item", Power.heat)
 history(tabs, 2)
@@ -664,6 +708,71 @@ do
   state.bal_cell_full_speed = true
   UI.refresh(player)
   select_power("bal_cell_entry", Power.electricity, plant.id)
+end
+do
+  local key = "fluid/water"
+  local old_tick, old_bins, old_rings = game.tick, storage.bins, storage.rings
+  local old_get_recipe = machine.get_recipe
+  local recipe = "empty-water-barrel"
+  game.tick, storage.rings = 60, {}
+  storage.bins = { [0] = { id = 0, stat = { [surface.index] = {} }, rec = {} } }
+  condenser_cell.since = 0
+  storage.production_cells.records[condenser_cell.id] = condenser_cell
+  UI.refresh(player)
+  select_power("bal_cell_entry", key, condenser_cell.id)
+  history(tabs, 2)
+  local function body() return tabs.ssk_history_panel.ssk_history_scroll.ssk_history_body end
+  local function history_option()
+    for _, option in ipairs(Export.options(state)) do
+      if option.source == "history" then return option end
+    end
+  end
+  local unavailable = History.cell_history(state.period, key, condenser_cell)
+  assert(unavailable.power_only and unavailable.seconds == 0 and #unavailable.points == 0,
+    "Measured surface coverage must not create zero-rate buckets for a condenser")
+  assert(body().ssk_history_rate_state.visible
+    and body().ssk_history_rate_state.caption[1] == "production-flow.balance-cell-history-power-unavailable")
+  assert(not body().ssk_history_net_section.visible and not history_option().enabled)
+  assert(not Csv.history(state, key, condenser_cell) and not Export.run(player, state, "history", "csv"))
+
+  local function expect_crafting_history(produced)
+    UI.refresh(player)
+    local hybrid_history = History.cell_history(state.period, key, condenser_cell)
+    assert(hybrid_history.power_material and not hybrid_history.power_only and hybrid_history.seconds == 1,
+      "A current recipe or recorded crafts must keep Hybrid History available")
+    close_to(hybrid_history.points[#hybrid_history.points].made, produced)
+    assert(body().ssk_history_rate_scope.visible
+      and body().ssk_history_rate_scope.caption[1] == "production-flow.balance-cell-history-crafting-only")
+    assert(body().ssk_history_net_section.visible and history_option().enabled)
+    local data = Csv.history(state, key, condenser_cell)
+    local rate_rows = 0
+    for _, row in ipairs(data.rows) do
+      assert(row.rate_scope == "crafting_machines")
+      if row.record == "rate" then
+        rate_rows = rate_rows + 1
+        close_to(row.produced, produced)
+        close_to(row.consumed, 0)
+      end
+    end
+    assert(rate_rows == 1, "Hybrid CSV must report only the covered crafting rate bucket")
+  end
+
+  machine.get_recipe = function() return { name = recipe } end
+  condenser_cell.members = members(machine)
+  expect_crafting_history(0)
+  storage.bins[0].cell = { [condenser_cell.id] = { [recipe] = { c = 2, n = 2 } } }
+  expect_crafting_history(100)
+
+  machine.get_recipe = function() return nil end
+  expect_crafting_history(100)
+  game.tick = (state.period + 1) * 60
+  assert(History.cell_history(state.period, key, condenser_cell).power_only,
+    "Recorded crafts outside the selected window must leave power equipment History unavailable")
+
+  machine.get_recipe, condenser_cell.members = old_get_recipe, {}
+  storage.production_cells.records[condenser_cell.id] = nil
+  game.tick, storage.bins, storage.rings = old_tick, old_bins, old_rings
+  history(tabs, 1)
 end
 local group_picker = find(balance_ui, function(el) return el.tags.ssk_ui == "bal_group" end)
 local group_index

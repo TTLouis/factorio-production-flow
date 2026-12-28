@@ -206,8 +206,9 @@ local function describe(entity, measured, chosen, catalog)
   return stage
 end
 
-function Power.start_rates(members, measured, chosen, excluded, internal_only)
+function Power.start_rates(members, measured, chosen, excluded, internal_only, force, surface_index)
   return { members = members, units = sorted_keys(members or {}), measured = measured, chosen = chosen,
+    force = force, surface_index = surface_index,
     excluded = excluded, internal_only = internal_only, at = 1, stages = {}, ranks = {{}, {}, {}}, capacity = {{}, {}, {}},
     rank = 3, stage_at = 1, demand = {}, upstream = {}, result = { inputs = {}, outputs = {}, fuels = {}, net = {}, produced = {}, consumed = {}, factors = {}, estimated = {},
       rated_w = 0, generated_w = 0, unmeasured = 0 } }
@@ -273,7 +274,8 @@ function Power.step_rates(work, limit)
     local unit = work.units[work.at]
     work.at, limit = work.at + 1, limit - 1
     local entity = work.members[unit]
-    if entity.valid and stages[entity.type] and not (work.excluded and work.excluded[unit])
+    if entity.valid and (not work.surface_index or Selection.in_scope(entity, work.force, work.surface_index))
+      and stages[entity.type] and not (work.excluded and work.excluded[unit])
       and not (work.internal_only and work.internal_only[unit] and Selection.generators[entity.type]) then
       if not work.catalog and entity.prototype and entity.prototype.burner_prototype then work.catalog = fuel_catalog() end
       local stage = describe(entity, work.measured, work.chosen, work.catalog)
