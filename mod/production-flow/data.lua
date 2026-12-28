@@ -165,7 +165,7 @@ data.raw["gui-style"].default.ssk_rate_card_scroll = {
 
 local cell_selection = require("shared.cell_selection")
 local window_shortcut = require("shared.window_shortcut")
-local cell_description = {"", {"production-flow.cells-tool-description"}, "\n", {"production-flow.cells-tips-link"}}
+local cell_description = {"", {"production-flow.elec-cell-tool-description"}, "\n", {"production-flow.cells-tips-link"}}
 data:extend {{
   type = "selection-tool",
   name = cell_selection.tool,

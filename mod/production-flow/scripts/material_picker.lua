@@ -1,3 +1,4 @@
+local PowerFlow = require("scripts.cell_power_flow")
 local Loc = require("scripts.locale")
 -- Material selector using vanilla filter-group controls, ordered subgroup rows
 -- and native item slots. Its searchable contents include only items and fluids.
@@ -23,6 +24,8 @@ end
 
 local function label(key)
   local kind, name = key:match("^(%a+)/(.+)$")
+  local power = PowerFlow.port(key)
+  if power then return Loc.join("[img=" .. power.sprite .. "] ", power.localised_name) end
   local proto = prototypes[kind] and prototypes[kind][name]
   return { "", Loc.join("[", kind, "=", name, "] "),
     proto and proto.localised_name or name:gsub("%-", " ") }
@@ -41,6 +44,7 @@ end
 local function valid_for(key, target)
   if type(key) ~= "string" then return false end
   local kind, name = key:match("^(%a+)/(.+)$")
+  if target == "cell" and PowerFlow.port(key) then return true end
   if target == "cell" and kind == "recipe" then
     return prototypes.recipe and prototypes.recipe[name] ~= nil
   end
@@ -76,7 +80,8 @@ end
 
 function P.update_button(button, key, target)
   if not valid_for(key, target) then key = nil end
-  button.sprite = key or "utility/search"
+  local power = key and PowerFlow.port(key)
+  button.sprite = power and power.sprite or key or "utility/search"
   button.tags = { ssk_picker = "open", target = target, current = key or "" }
   if target == "cell" then
     button.tooltip = key and Loc("cells-display-item-current", label(key)) or Loc("cells-display-item-tip")

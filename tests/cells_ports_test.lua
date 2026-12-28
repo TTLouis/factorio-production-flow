@@ -435,6 +435,8 @@ local nutrient_chamber
 for i, name in ipairs({ "bioflux", "bioflux", "bioflux", "nutrients-from-bioflux" }) do
   local e = biochamber(40.5 + i * 4, name, true)
   e.productivity_bonus = 0.5
+  if i == 1 then e.burner = { currently_burning = { name = prototypes.item.nutrients, quality = "normal" } } end
+  if i == 2 then e.burner = { currently_burning = prototypes.item.nutrients } end
   bioflux_cell.members[e.unit_number] = e
   if name == "nutrients-from-bioflux" then nutrient_chamber = e end
 end

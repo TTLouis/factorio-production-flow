@@ -532,11 +532,17 @@ local function test_material_colors()
       nodes[key], col[i] = n, n
     end
     V.assign_colors({ nodes = nodes, cols = { col } }, { color_mode = mode, neighborhood = true })
-    for _, n in ipairs(col) do assert(n.color == base.color, "alias must have the same color as the real material") end
+    for i, n in ipairs(col) do
+      if mode == "contrast" then
+        assert(i == 1 or n.color ~= col[i - 1].color, "Adjacent nodes must use distinct contrast colours")
+      else
+        assert(n.color == base.color, "alias must have the same color as the real material")
+      end
+    end
   end
   assert(P.material(focus) == P.material(focus .. "#input"))
-  assert(P.GREY == 17 and P.tint(P.GREY).a == 0.25 and table.concat(P.rgb(P.GREY), ",") == "160,160,160",
-    "the existing grey index and tint must stay stable for other charts")
+  assert(P.GREY == P.NCAT + 1 and P.tint(P.GREY).a == 0.25 and table.concat(P.rgb(P.GREY), ",") == "160,160,160",
+    "The grey swatch follows the categorical palette and retains its tint")
   assert(P.tint(P.INSPECTOR_FOLDED).a == 1 and table.concat(P.rgb(P.INSPECTOR_FOLDED), ",") == "150,150,150",
     "the folded swatch and ribbon need an opaque neutral grey")
 end

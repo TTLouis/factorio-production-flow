@@ -19,7 +19,7 @@ local function order(a, b)
 end
 
 local function factor(node, fluid_scale)
-  return (node.kind == "fluid" or node.flow_kind == "fluid") and fluid_scale or 1
+  return not node.power_flow and (node.kind == "fluid" or node.flow_kind == "fluid") and fluid_scale or 1
 end
 
 -- Work on the display graph. Preserve exact rates for all surviving edges.

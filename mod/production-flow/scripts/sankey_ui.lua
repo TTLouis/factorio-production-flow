@@ -86,7 +86,7 @@ end
 local function rt(key)
   local t, n = string.match(key, "^(%a+)/(.+)$")
   if t == "group" then return "▣" end
-  if t == "utility" then return Loc.join("[img=", key, "]") end
+  if not t or t == "utility" then return Loc.join("[img=", key, "]") end
   return Loc.join("[", t, "=", n, "]")
 end
 
@@ -235,6 +235,7 @@ local function mining_tooltip(n, seconds)
 end
 
 local function ribbon_tooltip(link, recipe_icons)
+  if link.tooltip then return link.tooltip end
   if link.transport then return transport_tooltip(link.transport,true) end
   local function name(node)
     return { "", rt(sprite_for(node)), " ", localised_name(node) }
@@ -590,7 +591,10 @@ local function settings_panel(c, us, L, W, viewH, allow_auto_update)
     end
   end
   local actions = line("")
-  if not full then button(actions, Loc("sankey-center"), "center_selection", Loc("sankey-center-the-selected-material")) end
+  if not full then
+    button(actions, Loc("sankey-center"), "center_selection",
+      Loc(us.is_electricity_chart and "elec-chart-center-tip" or "sankey-center-the-selected-material"))
+  end
   reflow_button(actions)
   button(actions, Loc("sankey-unpin"), "unpin", full and Loc("sankey-clear-the-pinned-highlight-click-a-node") or Loc("sankey-clear-the-pinned-chain-highlight"))
   if full then button(actions, Loc("sankey-reset-layout"), "reset_layout", Loc("sankey-forget-manual-ordering-hidden-items-and-collapsed")) end
@@ -601,6 +605,10 @@ local function settings_panel(c, us, L, W, viewH, allow_auto_update)
   panel.style.width, panel.style.height = width, height
   panel.style.left_margin = math.max(0, W - width - 24)
   panel.style.top_margin, panel.style.bottom_margin = top, -(top + height)
+end
+
+function SK.cell_settings(c, chart, width, height, measured)
+  settings_panel(c, chart, nil, width, height, measured)
 end
 
 local function material_caption(key)
@@ -1186,7 +1194,7 @@ local function chart_selection(us)
 end
 
 local function label_forced(n, us)
-  return n.key == us.pinned or n.kind == "group" or n.kind == "folded" or n.transport ~= nil or n.mining ~= nil
+  return n.forced_label == true or n.key == us.pinned or n.kind == "group" or n.kind == "folded" or n.transport ~= nil or n.mining ~= nil
     or (us.view == "focus" and base_key(n.key) == us.focus)
 end
 
@@ -1514,113 +1522,116 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         stub(n.x - View.STUB, n.stub_in_y, n.t_stub_in, Loc("sankey-other-sources-of-s-outside-this-view", display_name(n), fmt(n.stub_in)))
         count = count + 1
       end
-      local tip = {}
-      tip[#tip + 1] = Loc.join(rt(sprite_for(n)), " ", display_name(n), "  [", n.ginfo.super_name, " › ", n.ginfo.name, "]  ", View.tier_label(n.tier), (n.era and Loc.join(" ", Loc("sankey-tech-era", string.format("%d", n.era))) or Loc.join(" ", Loc("sankey-production-depth-2"))))
-      if n.context then tip[#tip + 1] = n.context end
-      if n.note then tip[#tip + 1] = n.note end
-      if n.kind == "item" or n.kind == "fluid" or n.kind == "group" then
-        tip[#tip + 1] = Loc("sankey-produced-consumed", fmt(n.prod), units(n), fmt(n.cons), units(n))
-        if n.kind == "group" then tip[#tip + 1] = Loc("sankey-totals-across-these-members-expand-the-group") end
-      end
-      if n.copies and n.copies > 1 then
-        tip[#tip + 1] = Loc("sankey-split-input-this-copy-feeds-with-s", n.ginfo.super_name, fmt(n.sout), string.format("%.0f", (n.share or 0) * 100), fmt(n.total_prod or n.prod), string.format("%d", n.copies))
-      end
-      if n.stub_in > 0 then tip[#tip + 1] = Loc("sankey-other-sources-s", fmt(n.stub_in)) end
-      if lab_tip then tip[#tip + 1] = lab_tip end
-      if other_use > 1e-4 then tip[#tip + 1] = Loc("sankey-other-uses-s-2", fmt(other_use)) end
-      if (n.catalyst or 0) > 0 then tip[#tip + 1] = Loc("sankey-catalyst-consumed-and-returned-netted-out-s", fmt(n.catalyst)) end
-      local loop_badge = false
-      for _, lp in ipairs(n.loops) do
-        if not lp.routed then
-          loop_badge = true
-          local what = rt(base_key(lp.what))
-          if lp.back and lp.out then
-            tip[#tip + 1] = Loc("sankey-feeds-back-s-into-loop-not-drawn", fmt(lp.rate), what)
-          elseif lp.back then
-            tip[#tip + 1] = Loc("sankey-gets-s-back-from-loop-not-drawn", fmt(lp.rate), what)
-          elseif lp.late then
-            tip[#tip + 1] = Loc("sankey-s-later-tech-producer-not-drawn", what, fmt(lp.rate))
-          else
-            tip[#tip + 1] = Loc("sankey-s-recycling-reversing-recipe-not-drawn", what, fmt(lp.rate))
-          end
-        end
-      end
-      local members
-      if n.folded_members then
-        local parts = {}
-        for _, member in ipairs(n.folded_members) do
-          parts[#parts + 1] = Loc.join(rt(sprite_for(member)), " ", localised_name(member), "  ", folded_member_rate(member))
-        end
-        members = Loc("sankey-members", Loc.join_list(parts, "\n"))
-      elseif n.members then
-        local parts = {}
-        for _, mk in ipairs(n.members) do parts[#parts + 1] = rt(mk) end
-        tip[#tip + 1] = Loc("sankey-members", Loc.join_list(parts, " "))
-      end
-      local details = Loc.join_list(tip, "\n")
       local rate = node_rate(L, us, n)
-      local usage = selected_usage(us, n)
-      if usage then details=Loc("sankey-consumes-selected", display_name(L.nodes[us.focus]), rate, details) end
-      local tooltip = { "", rt(sprite_for(n)), " ", localised_name(n), "\n", rate }
-      if n.folded_members then
-        if n.flow_kind == "mixed" then tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
-        tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-kept"), "\n\n", members)
-        tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-open"))
-      end
-      if n.note then tooltip[#tooltip + 1] = Loc.join("\n", n.note) end
-      if usage then
-        tooltip[#tooltip+1]=Loc.join(" ", Loc("selected-material-consumed", localised_name(L.nodes[us.focus])))
-        if n.kind~="recipe" then tooltip[#tooltip+1]=Loc("sankey-consumer-production", fmt(n.prod), units(n)) end
-      end
-      if not n.transport and not n.mining then
-        if read_balance and (n.kind == "item" or n.kind == "fluid") then
-          local key = material_key(n)
-          if not balance_tooltips[key] then
-            local row = read_balance(key)
-            if selection then selection.material_rows[key] = row end
-            balance_tooltips[key] = BalanceUI.hover_details(row.prod, row.cons, units(n), row)
-          end
-          tooltip[#tooltip + 1] = Loc.join("\n\n", balance_tooltips[key])
-        elseif n.kind == "item" or n.kind == "fluid" or n.kind == "group" then
-          local rates = BalanceUI.hover_details(n.total_prod or n.prod, n.total_cons or n.cons, units(n))
-          if n.kind == "group" then
-            rates = Loc.join(rates, "\n", Loc("sankey-totals-across-these-members-expand-the-group"))
-          end
-          tooltip[#tooltip + 1] = Loc.join("\n\n", rates)
+      local tooltip, details = n.tooltip, n.tooltip
+      local pin_key, usage, loop_badge, recipe_info
+      if not tooltip then
+        local tip = {}
+        tip[#tip + 1] = Loc.join(rt(sprite_for(n)), " ", display_name(n), "  [", n.ginfo.super_name, " › ", n.ginfo.name, "]  ", View.tier_label(n.tier), (n.era and Loc.join(" ", Loc("sankey-tech-era", string.format("%d", n.era))) or Loc.join(" ", Loc("sankey-production-depth-2"))))
+        if n.context then tip[#tip + 1] = n.context end
+        if n.note then tip[#tip + 1] = n.note end
+        if n.kind == "item" or n.kind == "fluid" or n.kind == "group" then
+          tip[#tip + 1] = Loc("sankey-produced-consumed", fmt(n.prod), units(n), fmt(n.cons), units(n))
+          if n.kind == "group" then tip[#tip + 1] = Loc("sankey-totals-across-these-members-expand-the-group") end
         end
-      end
-      if lab_tip then tooltip[#tooltip + 1] = Loc.join("\n", lab_tip) end
-      local pin_key = not n.transport and (not us.is_cell_chart or L.details) and material_key(n)
-      if pin_key then
-        local docked = us.view ~= "focus" and not us.neighborhood and not us.is_cell_chart
-        if docked then tooltip[#tooltip + 1] = Loc.join("\n\n", Loc("sankey-rate-card-click")) end
-        tooltip[#tooltip + 1] = Loc.join(docked and "\n" or "\n\n", Loc("rate-card-alt-click"))
-      end
-      local recipe_info
-      if L.details and not n.transport and not n.mining and not n.is_cell then
-        if n.kind == "recipe" then
-          recipe_info = RecipeDetails.recipe(L.details, base_key(n.key):sub(8), fmt)
-        elseif n.kind == "item" or n.kind == "fluid" then
-          recipe_info = RecipeDetails.material(L.details, base_key(n.key), fmt, 2, recipe_icons)
+        if n.copies and n.copies > 1 then
+          tip[#tip + 1] = Loc("sankey-split-input-this-copy-feeds-with-s", n.ginfo.super_name, fmt(n.sout), string.format("%.0f", (n.share or 0) * 100), fmt(n.total_prod or n.prod), string.format("%d", n.copies))
         end
-      end
-      local breakdown = recipe_summary(n, 3, recipe_icons)
-      if #breakdown > 0 then
-        breakdown = Loc.join("\n\n", Loc.join_list(breakdown, "\n"))
-        if not recipe_info then tooltip[#tooltip + 1] = breakdown end
-        details = Loc.join(details, breakdown)
-      end
-      local imports=external_supply(n)
-      if imports then
-        -- Preserve the selected-material rate and usage positions in the hover.
-        tooltip[#tooltip + 1] = "\n\n"
-        tooltip[#tooltip + 1] = imports
-        details=Tooltip.lines({details,"\n\n",imports})
-      end
-      if recipe_info then
-        tooltip[#tooltip+1]="\n\n"
-        tooltip[#tooltip+1]=recipe_info
-        details=Tooltip.lines({details,"\n\n",recipe_info})
+        if n.stub_in > 0 then tip[#tip + 1] = Loc("sankey-other-sources-s", fmt(n.stub_in)) end
+        if lab_tip then tip[#tip + 1] = lab_tip end
+        if other_use > 1e-4 then tip[#tip + 1] = Loc("sankey-other-uses-s-2", fmt(other_use)) end
+        if (n.catalyst or 0) > 0 then tip[#tip + 1] = Loc("sankey-catalyst-consumed-and-returned-netted-out-s", fmt(n.catalyst)) end
+        loop_badge = false
+        for _, lp in ipairs(n.loops) do
+          if not lp.routed then
+            loop_badge = true
+            local what = rt(base_key(lp.what))
+            if lp.back and lp.out then
+              tip[#tip + 1] = Loc("sankey-feeds-back-s-into-loop-not-drawn", fmt(lp.rate), what)
+            elseif lp.back then
+              tip[#tip + 1] = Loc("sankey-gets-s-back-from-loop-not-drawn", fmt(lp.rate), what)
+            elseif lp.late then
+              tip[#tip + 1] = Loc("sankey-s-later-tech-producer-not-drawn", what, fmt(lp.rate))
+            else
+              tip[#tip + 1] = Loc("sankey-s-recycling-reversing-recipe-not-drawn", what, fmt(lp.rate))
+            end
+          end
+        end
+        local members
+        if n.folded_members then
+          local parts = {}
+          for _, member in ipairs(n.folded_members) do
+            parts[#parts + 1] = Loc.join(rt(sprite_for(member)), " ", localised_name(member), "  ", folded_member_rate(member))
+          end
+          members = Loc("sankey-members", Loc.join_list(parts, "\n"))
+        elseif n.members then
+          local parts = {}
+          for _, mk in ipairs(n.members) do parts[#parts + 1] = rt(mk) end
+          tip[#tip + 1] = Loc("sankey-members", Loc.join_list(parts, " "))
+        end
+        details = Loc.join_list(tip, "\n")
+        usage = selected_usage(us, n)
+        if usage then details=Loc("sankey-consumes-selected", display_name(L.nodes[us.focus]), rate, details) end
+        tooltip = { "", rt(sprite_for(n)), " ", localised_name(n), "\n", rate }
+        if n.folded_members then
+          if n.flow_kind == "mixed" then tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-mixed-rate")) end
+          tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-kept"), "\n\n", members)
+          tooltip[#tooltip + 1] = Loc.join("\n", Loc("inspector-folded-open"))
+        end
+        if n.note then tooltip[#tooltip + 1] = Loc.join("\n", n.note) end
+        if usage then
+          tooltip[#tooltip+1]=Loc.join(" ", Loc("selected-material-consumed", localised_name(L.nodes[us.focus])))
+          if n.kind~="recipe" then tooltip[#tooltip+1]=Loc("sankey-consumer-production", fmt(n.prod), units(n)) end
+        end
+        if not n.transport and not n.mining then
+          if read_balance and (n.kind == "item" or n.kind == "fluid") then
+            local key = material_key(n)
+            if not balance_tooltips[key] then
+              local row = read_balance(key)
+              if selection then selection.material_rows[key] = row end
+              balance_tooltips[key] = BalanceUI.hover_details(row.prod, row.cons, units(n), row)
+            end
+            tooltip[#tooltip + 1] = Loc.join("\n\n", balance_tooltips[key])
+          elseif n.kind == "item" or n.kind == "fluid" or n.kind == "group" then
+            local rates = BalanceUI.hover_details(n.total_prod or n.prod, n.total_cons or n.cons, units(n))
+            if n.kind == "group" then
+              rates = Loc.join(rates, "\n", Loc("sankey-totals-across-these-members-expand-the-group"))
+            end
+            tooltip[#tooltip + 1] = Loc.join("\n\n", rates)
+          end
+        end
+        if lab_tip then tooltip[#tooltip + 1] = Loc.join("\n", lab_tip) end
+        pin_key = not n.transport and (not us.is_cell_chart or L.details) and material_key(n)
+        if pin_key then
+          local docked = us.view ~= "focus" and not us.neighborhood and not us.is_cell_chart
+          if docked then tooltip[#tooltip + 1] = Loc.join("\n\n", Loc("sankey-rate-card-click")) end
+          tooltip[#tooltip + 1] = Loc.join(docked and "\n" or "\n\n", Loc("rate-card-alt-click"))
+        end
+        if L.details and not n.transport and not n.mining and not n.is_cell then
+          if n.kind == "recipe" then
+            recipe_info = RecipeDetails.recipe(L.details, base_key(n.key):sub(8), fmt)
+          elseif n.kind == "item" or n.kind == "fluid" then
+            recipe_info = RecipeDetails.material(L.details, base_key(n.key), fmt, 2, recipe_icons)
+          end
+        end
+        local breakdown = recipe_summary(n, 3, recipe_icons)
+        if #breakdown > 0 then
+          breakdown = Loc.join("\n\n", Loc.join_list(breakdown, "\n"))
+          if not recipe_info then tooltip[#tooltip + 1] = breakdown end
+          details = Loc.join(details, breakdown)
+        end
+        local imports=external_supply(n)
+        if imports then
+          -- Preserve the selected-material rate and usage positions in the hover.
+          tooltip[#tooltip + 1] = "\n\n"
+          tooltip[#tooltip + 1] = imports
+          details=Tooltip.lines({details,"\n\n",imports})
+        end
+        if recipe_info then
+          tooltip[#tooltip+1]="\n\n"
+          tooltip[#tooltip+1]=recipe_info
+          details=Tooltip.lines({details,"\n\n",recipe_info})
+        end
       end
       if selection then
         local selected = {key=n.key, kind=n.kind, x=n.x, y=n.y, h=n.h,
@@ -1674,6 +1685,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         or { ssk_sk = n.kind == "folded" and "inspector_folded" or "node",
           key = n.mining_target or n.key, mining_node = n.mining and n.key or nil,
           mining_target_hover = n.has_mining, fx = (us.view == "focus"), part = "bar",
+          electricity = us.is_electricity_chart,
           ssk_card_material = pin_key or nil }
       if n.is_cell then
         local half = n.width / 2
@@ -1689,12 +1701,12 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
             local height = sg.cell_band_h
             local sprite = sprite_for(material)
             local band_tip = tooltips[link] or ribbon_tooltip(link, recipe_icons)
-            local tags = { ssk_sk = "node", key = n.key, part = "bar", side = side, cell_material = sprite }
+            local tags = { ssk_sk = "node", key = n.key, part = "bar", side = side, cell_material = sprite, cells = us.cell_panel }
             node_bar(x, center - height / 2, half, height, ribbon_color(us, link), band_tip, tags)
             local size = View.CELL_ICON
             late[#late + 1] = { x + (half - size) / 2, center - size / 2, size, size,
               { type = "sprite-button", style = "slot_button", sprite = sprite, tooltip = band_tip, raise_hover_events = true,
-                tags = { ssk_sk = "node", key = n.key, part = "icon", side = side, cell_material = sprite } }, fill = true }
+                tags = { ssk_sk = "node", key = n.key, part = "icon", side = side, cell_material = sprite, cells = us.cell_panel } }, fill = true }
           end
         end
         stack(cell_inputs(n), "inputs", n.x)
@@ -1721,7 +1733,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         local height = selected and 18 or 12
         local width = math.min(label_bound, selected and not us.neighborhood and 260 or math.floor(label_w * zoom))
         local header = n.y - (n.top or (iy - 18))
-        if selected or (us.show_labels and width >= 28 and header * zoom >= height + 1) then
+        if selected or ((us.show_labels or n.forced_label) and width >= 28 and header * zoom >= height + 1) then
           local x = math.min(n.x * zoom, label_bound - width) / zoom
           local y = math.max(0, n.y * zoom - height - (selected and 0 or 1)) / zoom
           late[#late + 1] = { x, y, width / zoom, height / zoom,
@@ -1737,22 +1749,23 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
         late[#late + 1] = { n.x, iy, View.NODE_W, View.NODE_W,
           { type = "sprite-button", sprite = sprite_for(n), tooltip = tooltip, style = "slot_button",
             raise_hover_events = true, tags = (n.mining or n.kind == "folded") and bar_tags or n.transport and transport_tags(n.transport,n,us) or
-              { ssk_sk = "node", key = n.key, mining_target_hover = n.has_mining,
-                fx = (us.view == "focus"), ssk_card_material = pin_key or nil } },
+              { ssk_sk = "node", key = n.key, mining_target_hover = n.has_mining, cells = us.cell_panel,
+                fx = (us.view == "focus"), electricity = us.is_electricity_chart, ssk_card_material = pin_key or nil } },
           toggled = (selection and st.selected == n.key and us.focus ~= n.key or not selection and us.sel == n.key),
           fill = true, node_icon=n.key }
       end
       local show_label = us.show_labels or (selection and st.selected == n.key or not selection and n.key == us.sel)
         or label_forced(n, us)
+      local label_node = n.kind == "recipe" or us.is_electricity_chart
+      local label_tags = { ssk_label = n.key, ssk_sk = label_node and "node" or nil,
+        key = label_node and n.key or nil, fx = us.view == "focus", electricity = us.is_electricity_chart }
       if detailed and L.label_above then
         late[#late + 1] = { n.x, n.top or (iy - 18), label_w, 16,
           { type = "label", caption = localised_name(n),
-            tooltip = n.kind == "folded" and tooltip or Loc.join(localised_name(n), "\n", details),
-            visible = show_label == true, tags = { ssk_label = n.key,
-              ssk_sk = n.kind == "recipe" and "node" or nil, key=n.kind == "recipe" and n.key or nil,
-              fx=us.view == "focus" } },
+            tooltip = n.tooltip or (n.kind == "folded" and tooltip or Loc.join(localised_name(n), "\n", details)),
+            visible = show_label == true, tags = label_tags, raise_hover_events = us.is_electricity_chart },
           font = "default-small-bold", node_label=n.key }
-        if usage or (n.kind ~= "recipe" and n.kind ~= "group") then
+        if usage or n.power_flow or (n.kind ~= "recipe" and n.kind ~= "group") then
           local rate_w = math.max(1, label_w - View.NODE_W - 6)
           late[#late + 1] = { n.x + View.NODE_W + 6, iy + 8, rate_w, 16,
             { type = "label", caption = rate,
@@ -1762,8 +1775,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       elseif detailed then
         late[#late + 1] = { n.x + View.NODE_W + 3, iy + 6, 80, 16,
           { type = "label", caption = rate, tooltip = details, visible = show_label == true,
-            tags = { ssk_label = n.key, ssk_sk=n.kind == "recipe" and "node" or nil,
-              key=n.kind == "recipe" and n.key or nil, fx=us.view == "focus" } },
+            tags = label_tags, raise_hover_events = us.is_electricity_chart },
           font = "default-small-bold", node_label=n.key }
       end
       if detailed and loop_badge then
@@ -2388,7 +2400,7 @@ end
 
 -- st: runtime per-player render state (ribbon element refs for hover)
 local function render_key(pi, view)
-  return view == "focus" and pi .. ":focus" or pi
+  return (view == "focus" or view == "electricity" or view == "cells") and pi .. ":" .. view or pi
 end
 
 local function rstate(pi, view)
@@ -2540,7 +2552,7 @@ end
 
 function SK.pan_to(player, c, us, x, y)
   if SK.draw_blocks_input(player.index) then return false end
-  local st = rstate(player.index, us.view)
+  local st = rstate(player.index, us.is_electricity_chart and "electricity" or us.view)
   local v = st.viewport
   if not (v and c and c.valid and c.ssk_body and c.ssk_body.ssk_viewport) then return false end
   x, y = clamp_pan(x, v.max_x), clamp_pan(y, v.max_y)
@@ -2654,7 +2666,8 @@ function SK.clear_window_state(index)
   for _, field in ipairs({ "sk_render", "sk_inspections" }) do
     local states = storage[field]
     if states then
-      states[index], states[render_key(index, "focus")] = nil, nil
+      states[index], states[render_key(index, "focus")], states[render_key(index, "electricity")] = nil, nil, nil
+      states[render_key(index, "cells")] = nil
       if field == "sk_inspections" and not next(states) then storage[field] = nil end
     end
   end
@@ -2803,7 +2816,7 @@ function SK.cancel_draw(index, replace)
   if job.progress.valid then job.progress.destroy() end
   if job.buffered then
     -- The published chart stays, without the change this drawing was asked for.
-    local shown = storage.sk_render and storage.sk_render[index]
+    local shown = storage.sk_render and storage.sk_render[job.render_key or index]
     if shown and not job.only_auto then shown.redraw = true end
     if job.stage_details then
       retire_layers(index, job.canvas, job.side and job.side.valid and job.side.ssk_next_overview, nil,
@@ -2813,7 +2826,8 @@ function SK.cancel_draw(index, replace)
     end
     return
   end
-  if job.body.valid then job.body.visible = true end
+  local visible = job.visibility or job.body
+  if visible.valid then visible.visible = true end
   if job.drawer and job.c.valid then
     if job.c.ssk_next_material then job.c.ssk_next_material.destroy() end
     if job.c.ssk_selected_material then job.c.ssk_selected_material.visible = true end
@@ -2823,6 +2837,10 @@ function SK.cancel_draw(index, replace)
   if replace == job.c and job.c.valid then return end
   job.us.chart_viewport, job.st.viewport = nil, nil
   job.st.paths, job.st.ribbons, job.st.node_visuals, job.st.chains = nil, {}, {}, nil
+  if job.cell_overview then
+    retire_layers(index, job.canvas)
+    return
+  end
   if job.canvas.valid then job.canvas.clear() end
   if job.side and job.side.valid then job.side.clear() end
   if job.drawer and job.c.valid and job.c.ssk_selected_material then job.c.ssk_selected_material.destroy() end
@@ -2843,6 +2861,30 @@ local function finished_chart(index, c)
   local pane = c and c.valid and SK.scroll_pane(c)
   local canvas = pane and pane.ssk_canvas
   if st and canvas and st.completed_canvas == canvas then return st, canvas end
+end
+
+-- Cells uses sprite widgets. Leave the finished plot in its tab with a
+-- separate render state while the active tab reuses the main Sankey state.
+function SK.cell_chart_due(player, plot, scope, chart)
+  local st = finished_chart(render_key(player.index, "cells"), plot)
+  if not st or st.cell_overview ~= scope or st.redraw or st.settings ~= chart_settings(player) then return "redraw" end
+  if chart.live ~= false and not chart.oversized and game.tick - st.data_tick >= CHART_FRESH_TICKS then return "refresh" end
+end
+
+function SK.retire_cell_chart(index, c)
+  local pane = c and c.valid and SK.scroll_pane(c)
+  if pane and pane.ssk_canvas then retire_layers(index, pane.ssk_canvas) end
+  if c and c.valid and c.ssk_size_notice then c.ssk_size_notice.visible = false end
+  if storage.sk_render then storage.sk_render[render_key(index, "cells")] = nil end
+end
+
+-- A tab layout can change while retired chart widgets still belong to it.
+-- Drain those widgets before destroying their ancestor.
+function SK.retire_cell_layout(index, split)
+  local queue = storage.sk_retired and storage.sk_retired[index]
+  if not queue then split.destroy(); return end
+  split.visible, split.name = false, "ssk_retired_cell_split_" .. (split.index or split.get_index_in_parent())
+  table.insert(queue, 1, { containers = { split } })
 end
 
 -- Other tabs reuse the render state and, with the camera renderer, the player's
@@ -3009,6 +3051,10 @@ local function finish_chart(player, job, read_balance, recipe_icons)
     st.renderer, st.scale, st.settings = us.renderer, player.display_scale, job.settings
     st.camera = us.renderer == "poly" and job.nn > 0 or nil
     st.data_tick, st.redraw = job.request_tick or game.tick, nil
+  elseif us.cell_panel then
+    st.completed_canvas, st.cell_overview = canvas, job.cell_overview
+    st.surface, st.period, st.force = us.sidx, us.period, ForceScope.view_index(player)
+    st.settings, st.data_tick, st.redraw = job.settings, job.data_tick or game.tick, nil
   end
   us.zoom_pending, us.render_fingerprint = nil, L.render_fingerprint
   us.last_order, us.last_lanes, us.last_subs = L.order, L.lane_order, L.sub_order
@@ -3024,8 +3070,9 @@ local function compute_zoom(us, L, source, scalable_chart, chart_w, viewH)
         math.max(1, viewH - 12) / math.max(1, L.content_h))
       local step = math.floor(zoom * 10) / 10
       if step > 0 then zoom = step end
-      -- Dense modded cells open at reading size. The Fit button still frames the entire network.
-      if default_fit and zoom < 0.7 then zoom = 1 end
+      -- Open dense sources at reading size. Grid Flow uses the detailed icons and wattage labels.
+      local readable_zoom = us.is_electricity_chart and 0.8 or 0.7
+      if default_fit and zoom < readable_zoom then zoom = 1 end
     end
     us.render_zoom = zoom
   end
@@ -3060,8 +3107,10 @@ local function size_canvas(job, zoom)
   else
     inner_h = viewH - 4
     inner_w = cell_chart and chart_w - (height > inner_h and SCROLLBAR or 0) or chart_w
-    pane.style.height = viewH
-    pane.horizontal_scroll_policy = width > inner_w and "auto" or "never"
+    if not job.buffered or job.publishing then
+      pane.style.height = viewH
+      pane.horizontal_scroll_policy = width > inner_w and "auto" or "never"
+    end
   end
   local CW = math.max(inner_w, width)
   local CH = math.max(inner_h, height)
@@ -3083,7 +3132,7 @@ local function paint_chart(player, job)
       job.bar.value = math.max(job.bar.value, 0.18 * progress)
       return false
     end
-    local zoom = compute_zoom(us, L, nil, true, job.chart_w, job.viewH)
+    local zoom = compute_zoom(us, L, job.source, true, job.chart_w, job.viewH)
     size_canvas(job, zoom)
     local label = job.zoom_label
     if label and label.valid then label.caption = SK.zoom_caption(us) end
@@ -3145,7 +3194,7 @@ local function paint_chart(player, job)
   if job.progress then
     if job.buffered then
       SK.clear_hover(player.index)
-      local old = Canvas.exchange(player.index, job.plot.camera)
+      local old = job.plot.camera and Canvas.exchange(player.index, job.plot.camera)
       local side = job.body.ssk_sidebar
       if job.stage_details then side = side and side.ssk_overview end
       retire_layers(player.index, job.pane.ssk_canvas, side, nil, old, previous_card)
@@ -3158,7 +3207,7 @@ local function paint_chart(player, job)
           job.side.name, job.side.visible = "ssk_sidebar", true
         end
       end
-      storage.sk_render[player.index] = st
+      storage.sk_render[job.render_key or player.index] = st
       job.publishing = true
       size_canvas(job, job.zoom)
     end
@@ -3169,7 +3218,8 @@ local function paint_chart(player, job)
       if next_card then next_card.name, next_card.visible = "ssk_selected_material", not us.settings_open end
     end
     job.progress.destroy()
-    job.body.visible = true
+    local visible = job.visibility or job.body
+    visible.visible = true
   end
   if previous_card and not job.buffered then previous_card.destroy() end
   finish_chart(player, job, read_balance, recipe_icons)
@@ -3177,7 +3227,7 @@ local function paint_chart(player, job)
 end
 
 local function enqueue_draw(player, job, width)
-  local c, body = job.c, job.body
+  local c, body = job.c, job.visibility
   local progress = c.add{type="flow", name="ssk_chart_drawing", direction="vertical", index=body.get_index_in_parent()}
   local style = progress.style
   style.width, style.height, style.vertical_spacing = width, job.viewH, 8
@@ -3188,7 +3238,7 @@ local function enqueue_draw(player, job, width)
   job.progress, job.bar, job.plot, job.map = progress, bar, {}, {}
   if job.buffered then
     progress.visible = false
-    job.plot.camera = Canvas.back_layer(player.index)
+    if job.us.renderer == "poly" then job.plot.camera = Canvas.back_layer(player.index) end
   else
     body.visible = false
     if job.drawer and c.ssk_selected_material then c.ssk_selected_material.visible = false end
@@ -3199,16 +3249,18 @@ local function enqueue_draw(player, job, width)
     job.balance_snapshot = {}
     Balance.material_reader(job.us.sidx or player.surface.index, job.model, true, job.balance_snapshot)
   end
-  local observed = observed_recipe_icons(player, job.us)
-  job.icons = {}
-  local details = job.layout.details
-  for name in pairs(details and details.rates or {}) do
-    local key = "recipe/" .. name
-    job.icons[key] = observed(key)
-  end
-  for key, node in pairs(job.layout.nodes) do
-    if details and node.kind == "recipe" then RecipeDetails.snapshot_machines(details) end
-    if key:sub(1, 7) == "recipe/" then job.icons[key] = observed(key) end
+  if job.full_chart then
+    local observed = observed_recipe_icons(player, job.us)
+    job.icons = {}
+    local details = job.layout.details
+    for name in pairs(details and details.rates or {}) do
+      local key = "recipe/" .. name
+      job.icons[key] = observed(key)
+    end
+    for key, node in pairs(job.layout.nodes) do
+      if details and node.kind == "recipe" then RecipeDetails.snapshot_machines(details) end
+      if key:sub(1, 7) == "recipe/" then job.icons[key] = observed(key) end
+    end
   end
   job.force_index, job.owner_index = ForceScope.view(player).index, player.force.index
   job.surface_index, job.period = job.us.sidx, job.us.period
@@ -3277,8 +3329,16 @@ end
 
 local function draw_force(player, index, job)
   local us = storage.ui and storage.ui[index]
+  local cell = job.cell_overview
+  local cells = cell and us and us.cells
+  local frame = cells and player and player.valid ~= false and player.gui.screen.ssk_main
   if not (player and player.valid ~= false and player.connected ~= false and player.index == index
-    and us == job.us and us.tab_id == "sankey" and us.sidx == job.surface_index and us.period == job.period
+    and us and us.tab_id == (cell and "cells" or "sankey")
+    and (frame and frame.valid and frame.visible ~= false and cells.chart == job.us and cells.overview == cell
+      and not cells.view and cells.selected == cell.selected and cells.scope == cell.scope
+      and (cells.mode == "capacity" and "capacity" or "measured") == cell.mode
+      or not cell and us == job.us)
+    and us.sidx == job.surface_index and us.period == job.period
     and job.c.valid and job.pane.valid and job.canvas.valid and job.body.valid and job.progress.valid
     and job.bar.valid and (not job.side or job.side.valid) and player.force.index == job.owner_index) then
     return
@@ -3291,6 +3351,11 @@ local function draw_force(player, index, job)
   local force = ForceScope.view(player)
   if force and force.valid ~= false and force.index == job.force_index
     and (force == game.forces.player or ForceScope.selectable(force)) then
+    if cell then
+      local data = force == game.forces.player and storage or ForceScope.team(force)
+      local cells = data and data.production_cells
+      if cell.revision ~= (cells and cells.revision or 0) or (cell.surface and not game.surfaces[cell.surface]) then return end
+    end
     return force
   end
 end
@@ -3352,7 +3417,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     and game.tick - us.last_staged_draw_tick < MIN_CHART_DISPLAY_TICKS then
     return
   end
-  local st = rstate(player.index, us.view)
+  local view = us.cell_panel and "cells" or us.is_electricity_chart and "electricity" or us.view
+  local st = rstate(player.index, view)
   local folded = st.folded_inspector
   if folded then
     if folded.parent ~= c or not folded_scope_matches(folded, player, us) then
@@ -3421,14 +3487,13 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     sp.style.horizontally_stretchable = not sidebar_chart
     if sidebar_chart then sp.style.padding = 0 end
     sp.style.height = viewH
-    local canvas = sp.add { type = "flow", name = "ssk_canvas", direction = "vertical" }
-    canvas.style.vertical_spacing = 0
     if managed_scroll then
       scroll_track(row,"y")
       scroll_track(chart,"x")
     end
   end
-  local side = body and body.ssk_sidebar
+  body = body or c
+  local side = body.ssk_sidebar
   if with_sidebar and not side then
     side = body.add{type="flow", name="ssk_sidebar", direction="vertical"}
   elseif side and not with_sidebar then
@@ -3445,7 +3510,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   if not sidebar_chart then pane.vertical_scroll_policy = cell_chart and "auto" or "auto-and-reserve-space" end
   if not full_chart then c.ssk_bar.style.height = SK.toolbar_height(us) end
   c.ssk_bar.style.padding = 0
-  local canvas = pane.ssk_canvas
+  local canvas = pane.ssk_canvas or pane.add { type = "flow", name = "ssk_canvas", direction = "vertical" }
+  canvas.style.vertical_spacing = 0
   if not only_auto or not us.focus or not us.neighborhood then
     close_folded_panel(st.folded_inspector)
     st.folded_inspector = nil
@@ -3492,14 +3558,15 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   end
   -- An exported image lays the chart out for the same space as the window.
   us.export_width, us.export_height = layout_w, layout_height
-  local defer = staged and full_chart and not game.tick_paused
+  local cell_overview = source and source.overview
+  local defer = staged and (full_chart or cell_overview) and not game.tick_paused
     and {nodes=DRAW_NODE_THRESHOLD, links=DRAW_LINK_THRESHOLD}
   local L, model, unchanged = View.build(player, us, layout_w, layout_height, source,
     only_auto and not full and not layout_changed and (st.completed_canvas == canvas or #canvas.children > 0), defer)
   local inspector = expanded and (side or c)
   local drawer_x, inspector_h
   if not L then
-    if unchanged and full_chart then st.data_tick = game.tick end
+    if unchanged and (full_chart or cell_overview) then st.data_tick = source and source.data_tick or game.tick end
     -- The history clock advances even when every rate and ribbon on the chart is unchanged.
     local summary = inspector and inspector.ssk_selected_material
     local scroll = summary and summary.ssk_selected_scroll
@@ -3589,6 +3656,7 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   end
   local buffered = layout_request and st.completed_canvas == canvas and st.surface == us.sidx
     and st.period == us.period and st.force == ForceScope.view_index(player)
+    and st.cell_overview == cell_overview
   if buffered then
     st = {ribbons={}}
     canvas = pane.add{type="flow", name="ssk_next_canvas", direction="vertical"}
@@ -3602,17 +3670,19 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   if side then
     side.style.width, side.style.height, side.style.vertical_spacing = sidebar_w, viewH, 8
   end
-  local job = {c=c, body=body, pane=pane, canvas=canvas, side=side, inspector=inspector, us=us, st=st,
+  local job = {c=c, body=body, visibility=cell_overview and pane or body, pane=pane, canvas=canvas, side=side,
+    inspector=inspector, us=us, st=st, render_key=render_key(player.index, view), cell_overview=cell_overview,
     full_chart=full_chart, sidebar_chart=sidebar_chart, drawer=drawer, full=full, only_auto=only_auto,
     source=source, model=model, layout=L, nn=nn, layout_request=layout_request, buffered=buffered,
     stage_details=full_chart and (buffered or not layout_request),
     chart_w=chart_w, viewH=viewH, inspector_w=inspector_w, sidebar_w=sidebar_w,
     detailed_ribbons=detailed_ribbons, managed_scroll=managed_scroll, reserve_horizontal=reserve_horizontal,
     overview_bands=overview_bands, overview_returns=overview_bands and {} or nil,
-    settings=full_chart and chart_settings(player) or nil}
+    zoom_label=cell_overview and staged, data_tick=source and source.data_tick,
+    settings=(full_chart or cell_overview) and chart_settings(player) or nil}
   if layout_request then
     local actions = controls and controls.ssk_toolbar_actions
-    job.zoom_label = actions and actions.ssk_zoom
+    job.zoom_label = job.zoom_label or (actions and actions.ssk_zoom)
     enqueue_draw(player, job, W)
     return
   end
@@ -3825,6 +3895,9 @@ function SK.on_click(e, us)
   elseif a == "overview_jump" then
     us.sel = (us.view ~= "focus" or tags.key ~= us.focus) and tags.key or nil
     us.center_pending = true
+  elseif a == "node" and us.is_electricity_chart then
+    if not tags.electricity then return "none" end
+    us.sel = us.sel ~= tags.key and tags.key or nil
   elseif a == "node" and us.view == "focus" then
     local k = base_key(tags.key)
     if k:sub(1, 7) == "recipe/" then
@@ -3992,6 +4065,16 @@ function SK.balance_state(us)
   return fx
 end
 
+function SK.electricity_state(us)
+  if not us.bal_elec_fx then
+    us.bal_elec_fx = { view = "detail", heights = "sqrt", lines = "curves", renderer = us.renderer,
+      live = true, show_labels = true, is_cell_chart = true, is_electricity_chart = true }
+  end
+  local fx = us.bal_elec_fx
+  fx.period, fx.sidx = us.period, us.sidx
+  return fx
+end
+
 function SK.clear_hover(index)
   if storage.sk_hover then storage.sk_hover[index]=nil end
 end
@@ -4013,7 +4096,7 @@ function SK.on_hover(e, entering)
   if entering then storage.sk_hover[e.player_index]=e.element
   elseif storage.sk_hover[e.player_index]==e.element then SK.clear_hover(e.player_index) end
   if tags.ssk_sk == "ribbon" and not tags.mining_node then return true end
-  local st = rstate(e.player_index, tags.fx and "focus" or nil)
+  local st = rstate(e.player_index, tags.cells and "cells" or tags.electricity and "electricity" or tags.fx and "focus" or nil)
   local key = entering and (tags.mining_node or tags.key) or st.selected
   highlight(st, key, entering and (tags.mining_node or tags.mining_target_hover))
   return true

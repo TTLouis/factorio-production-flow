@@ -1,6 +1,9 @@
 local Loc = require("scripts.locale")
 -- Balance presentation only. The Sankey renderers continue to use view.lua.
 local Balance = require("scripts.balance")
+local Electricity = require("scripts.electricity")
+local ElectricityBalance = require("scripts.electricity_balance")
+local ForceScope = require("scripts.force_scope")
 local Graph = require("scripts.graph")
 local Groups = require("scripts.groups")
 local Watch = require("scripts.watch")
@@ -78,6 +81,8 @@ local INPUT_ACTIVITY_HELP = Loc("balance-cell-entry-input-activity-help")
 local SCROLLBAR = 12
 local PAD_X, PAD_Y, ROW_H, GAP = 12, 8, 40, 8
 local LIST_GUTTER = 8
+local ELECTRICITY_BADGE = "[img=tooltip-category-electricity] "
+local DEFICIT_COLOR, SURPLUS_COLOR = "1,0.45,0.4", "0.5,0.9,0.5"
 
 local function preference(us, field, ids)
   local value = us[field]
@@ -186,12 +191,16 @@ local function measured_stock(row)
   return fmt(amount)
 end
 
+local function signed_value(x, value)
+  local color = x < 0 and DEFICIT_COLOR or SURPLUS_COLOR
+  return Loc("balance-formatted", color, Loc.join(x < 0 and "−" or "+", value))
+end
+
 local function signed(x, percent)
   local magnitude = math.abs(x)
   local value = percent and string.format("%.0f%%", magnitude * 100) or fmt(magnitude)
   if x == 0 or (percent and value == "0%") then return percent and "0%" or "0" end
-  local color = x < 0 and "1,0.45,0.4" or "0.5,0.9,0.5"
-  return Loc("balance-formatted", color, Loc.join(x < 0 and "−" or "+", value))
+  return signed_value(x, value)
 end
 
 local function time(sec)
@@ -210,6 +219,7 @@ local function item_name(key)
 end
 
 local function group_name(g)
+  if g.id == "production-flow-electricity" then return g.localised_name end
   return { "", g.super_localised_name and { "?", g.super_localised_name, g.super_name } or g.super_name,
     " › ", g.localised_name and { "?", g.localised_name, g.name } or g.name }
 end
@@ -222,6 +232,7 @@ end
 
 function BU.matches(r, filter)
   if filter == "all" then return true end
+  if r.grid and filter == "problems" then return r.status == "deficit" end
   if filter == "deficit" or filter == "ok" then return r.status == filter end
   if filter == "shortages" then return SHORTAGE[r.status] == true end
   if filter == "surpluses" then return r.status == "surplus" end
@@ -256,7 +267,117 @@ local COLUMNS = {
     help = Loc("balance-recent-change-in-chest-stock-per-minute") },
 }
 
+local ELECTRICITY_GROUP = { id = "production-flow-electricity", super = "", super_order = math.huge,
+  order = 0, localised_name = Loc("elec-bal-electricity") }
+
+function BU.grid_preferences(us, create)
+  local force = ForceScope.force()
+  local key = tostring(force.index) .. ":" .. tostring(us.sidx)
+  local preferences = us.bal_grid_preferences
+  if create then
+    preferences = preferences or {}
+    us.bal_grid_preferences = preferences
+    preferences[key] = preferences[key] or { favourites = {} }
+  end
+  return preferences and preferences[key]
+end
+
+function BU.clear_grid_selection(us)
+  local preferences = BU.grid_preferences(us)
+  if preferences then preferences.selected = nil end
+  us.bal_electricity_selected = nil
+end
+
+local function grid_values(r)
+  local status, help
+  local neutral = Balance.STATUS.source.color
+  if r.shared then
+    status, help = Loc("balance-formatted", neutral, Loc("elec-bal-shared")), Loc("elec-bal-shared-detail")
+  elseif r.requested_w == nil then
+    status = Loc("balance-formatted", neutral, Loc("elec-bal-unavailable"))
+  elseif r.satisfaction == nil then
+    status = Loc("balance-formatted", neutral, Loc("elec-bal-idle"))
+  elseif r.status == "deficit" then
+    local deficit = (1 - r.satisfaction) * 100
+    status = Loc("balance-formatted", Balance.STATUS.deficit.color,
+      Loc("elec-bal-deficit", deficit < 1 and "<1%" or string.format("%.0f%%", deficit)))
+  else
+    status = Loc("balance-formatted", Balance.STATUS.ok.color, Loc("elec-bal-satisfied", "100%"))
+  end
+  local generated, requested = Electricity.watts(r.generated_w), Electricity.watts(r.requested_w)
+  local stored = Electricity.joules(r.stored_j)
+  local tips = {}
+  if r.requested_w ~= nil then
+    help = Loc.join(status, "\n", Loc("elec-bal-satisfaction",
+      r.satisfaction and string.format("%.0f%%", r.satisfaction * 100) or Loc("elec-bal-idle")),
+      "\n", Loc("elec-bal-tertiary", Electricity.watts(r.tertiary_in_w), Electricity.watts(r.tertiary_out_w)))
+    tips.prod = Loc("elec-bal-generation", generated)
+    tips.cons = Loc("elec-bal-request-help", Electricity.watts(r.delivered_w), requested)
+    tips.net = Loc("elec-bal-net-help")
+    tips.stock = Loc("elec-bal-stock-help", stored, Electricity.joules(r.storage_capacity_j))
+  end
+  tips.status = help or status
+  tips.item = Loc.join(r.caption, "\n", tips.status, "\n", Loc("elec-bal-tick"))
+  if tips.cons then
+    tips.item = Loc.join(tips.item, "\n", tips.prod, "\n", tips.cons, "\n", tips.stock)
+  end
+  local net = r.net_w
+  return { item = Loc.join(ELECTRICITY_BADGE, r.row_caption), status = status, prod = generated, cons = requested,
+    net = net and net ~= 0 and signed_value(net, Electricity.watts(math.abs(net))) or Electricity.watts(net),
+    stock = stored, eta = "—", netp = "—", pu = "—", cu = "—", trend = "—", grid = true, tips = tips }
+end
+
+function BU.toggle_grid_favourite(us, anchor)
+  local _, _, by_anchor = ElectricityBalance.networks(game.surfaces[us.sidx], ForceScope.force())
+  local row = by_anchor[anchor]
+  if not row then return end
+  local preferences = BU.grid_preferences(us, true)
+  local kept, starred = {}, false
+  for _, favourite in ipairs(preferences.favourites) do
+    if by_anchor[favourite] == row then
+      starred = true
+    else
+      kept[#kept + 1] = favourite
+    end
+  end
+  if not starred then kept[#kept + 1] = anchor end
+  preferences.favourites = kept
+end
+
+local function read_grids(us)
+  local force = ForceScope.force()
+  local grids, _, by_anchor = ElectricityBalance.networks(game.surfaces[us.sidx], force)
+  local preferences = BU.grid_preferences(us)
+  local favourite_rows = {}
+  for _, anchor in ipairs(preferences and preferences.favourites or {}) do
+    local row = by_anchor[anchor]
+    if row then favourite_rows[row] = true end
+  end
+  local selected = preferences and by_anchor[preferences.selected]
+  local signature = {}
+  for i, row in ipairs(grids) do
+    row.key = "electricity/" .. row.id
+    row.grid = true
+    row.force = force.index
+    row.surface = us.sidx
+    row.status = row.satisfaction and row.satisfaction < 1 - 1e-9 and "deficit"
+      or row.satisfaction and "ok" or row.requested_w == 0 and "source" or "stored"
+    row.prod, row.cons = row.generated_w, row.requested_w
+    if row.cons ~= nil then
+      local net = row.prod - row.cons
+      row.net_w = math.abs(net) <= 1e-12 * math.max(1, row.prod, row.cons) and 0 or net
+    end
+    row.net = row.net_w or 0
+    row.netp = row.status == "deficit" and row.satisfaction - 1 or 0
+    row.favourite = favourite_rows[row] ~= nil
+    signature[i] = row.key .. ":" .. row.status .. ":" .. tostring(row.favourite)
+  end
+  table.sort(signature)
+  return grids, selected, table.concat(signature, "|")
+end
+
 local function values(r, cell_capacity)
+  if r.grid then return grid_values(r) end
   local st = Balance.STATUS[r.status]
   local status = r.inactive and Loc("balance-inactive") or Loc("balance-formatted", st.color, st.label)
   local activity = r.activity_status and Balance.STATUS[r.activity_status]
@@ -464,7 +585,9 @@ local function caption(v, col)
       out[#out + 1] = v.activity
     end
     if col.stock_in_item then
-      if col.cell_capacity then
+      if v.grid then
+        out[#out + 1] = Loc.join("\n", Loc("balance-stock"), "  ", v.stock)
+      elseif col.cell_capacity then
         out[#out + 1] = Loc.join("\n", Loc("balance-cell-linked-stock"), "  ", linked_stock_caption(v, true))
       else
         out[#out+1]=Loc("balance-stock-empty", v.stock, v.eta)
@@ -538,7 +661,13 @@ local function add_row(parent, r, g, cols, fav, cell_rates, force_scope)
   local inspect_tags = { ssk_ui = "focus_item", key = r.key }
   local item_tags = { ssk_ui = "bal_material", key = r.key }
   local star_tags, star_name = { ssk_ui = "bal_fav", key = r.key }, Loc("balance-this-item")
-  if entry then
+  if r.grid then
+    inspect_tags = { ssk_electricity = "inspect", id = r.id, anchor = r.anchor, force = r.force, surface = r.surface }
+    item_tags = inspect_tags
+    star_tags = { ssk_electricity = "favorite", id = r.id, anchor = r.anchor,
+      force = r.force, surface = r.surface }
+    star_name = r.caption
+  elseif entry then
     inspect_tags = { ssk_ui = "bal_cell_entry", key = r.key, cell_id = r.cell_id, force_scope = force_scope }
     item_tags = inspect_tags
     star_tags = { ssk_ui = "bal_cell_entry_fav", key = r.key, cell_id = r.cell_id, force_scope = force_scope }
@@ -551,11 +680,11 @@ local function add_row(parent, r, g, cols, fav, cell_rates, force_scope)
       if col.stack_actions then el.style.vertical_spacing = 4 else el.style.horizontal_spacing = 4 end
       star_button(el, fav, star_tags, star_name)
       local spec = { type = "sprite-button", name = "ssk_bal_inspect", style = "tool_button", sprite = "utility/search",
-        tooltip = Loc("balance-inspect-this-material-on-the-right"), tags = inspect_tags }
+        tooltip = r.grid and Loc("elec-bal-grid-inspect") or Loc("balance-inspect-this-material-on-the-right"), tags = inspect_tags }
       local inspect = el.add(spec)
       inspect.style.width, inspect.style.height = 24, 24
     else
-      local tooltip = col.id == "item" and item_tooltip(r.key, g)
+      local tooltip = r.grid and (v.tips[col.id] or v.tips.status) or col.id == "item" and item_tooltip(r.key, g)
         or col.id == "status" and status_tooltip(r, cell_rates) or col.help
       el = text(parent, caption(v,col), tooltip)
       el.style.horizontal_align = col.numeric and "right" or "left"
@@ -592,6 +721,45 @@ end
 -- Display order: favourite items, favourite groups (whole), then the filtered
 -- list. Favourites ignore Show / Group and do not count towards the row limit.
 -- Cell scope keeps only members of the current rate and boundary selection.
+local function sort_rows(rows, order)
+  if order == "groups" then return end
+  local grids, materials
+  for _, row in ipairs(rows) do
+    if row.grid then
+      grids = grids or {}
+      grids[#grids + 1] = row
+    end
+  end
+  if not grids then
+    Balance.sort(rows, order)
+    return
+  end
+  materials = {}
+  for _, row in ipairs(rows) do
+    if not row.grid then materials[#materials + 1] = row end
+  end
+  if order == "priority" then
+    table.sort(grids, Balance.row_before)
+    local index, next_grid = 1, 1
+    for _, material in ipairs(materials) do
+      while grids[next_grid] and Balance.row_before(grids[next_grid], material) do
+        rows[index] = grids[next_grid]
+        index, next_grid = index + 1, next_grid + 1
+      end
+      rows[index], index = material, index + 1
+    end
+    for i = next_grid, #grids do
+      rows[index], index = grids[i], index + 1
+    end
+    return
+  end
+  -- Raw sort values have different dimensions. Compare rows within each kind.
+  Balance.sort(materials, order)
+  Balance.sort(grids, order)
+  for i, row in ipairs(materials) do rows[i] = row end
+  for i, row in ipairs(grids) do rows[#materials + i] = row end
+end
+
 local function arrange(favs, rows, filtered, by_key, info, order, include_inactive)
   local display, used = {}, {}
   local function push(r, section)
@@ -602,7 +770,7 @@ local function arrange(favs, rows, filtered, by_key, info, order, include_inacti
   for _, r in ipairs(rows) do
     present[r.key] = true
     present_groups[by_key[r.key].id] = true
-    if favs.items[r.key] then fav_items[#fav_items + 1] = r end
+    if r.favourite or favs.items[r.key] then fav_items[#fav_items + 1] = r end
   end
   if include_inactive then
     local missing = {}
@@ -612,7 +780,7 @@ local function arrange(favs, rows, filtered, by_key, info, order, include_inacti
       fav_items[#fav_items + 1] = { key = key, prod = 0, cons = 0, net = 0, netp = 0, status = "ok", inactive = true }
     end
   end
-  Balance.sort(fav_items, order)
+  sort_rows(fav_items, order)
   for _, r in ipairs(fav_items) do push(r, "fav") end
   local fav_groups = {}
   for gid in pairs(favs.groups) do
@@ -632,7 +800,7 @@ local function arrange(favs, rows, filtered, by_key, info, order, include_inacti
         return a.key < b.key
       end)
     end
-    Balance.sort(members, order)
+    sort_rows(members, order)
     for _, r in ipairs(members) do push(r, Loc.join("fg:", g.id)) end
     if include_inactive and #members == 0 then empty[#empty + 1] = { group = g, before = #display + 1 } end
   end
@@ -641,7 +809,7 @@ local function arrange(favs, rows, filtered, by_key, info, order, include_inacti
   for _, r in ipairs(filtered) do
     if not used[r.key] and not favs.groups[by_key[r.key].id] then normal[#normal + 1] = r end
   end
-  Balance.sort(normal, order)
+  sort_rows(normal, order)
   return display, normal, nfav, empty
 end
 
@@ -966,23 +1134,34 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
   elseif cell_capacity then
     rows = Balance.cell_rows(us.sidx, cell_ports, us.period, use_recorded)
   end
+  local grids, selected_grid, grid_source
+  if not cell_capacity then
+    grids, selected_grid, grid_source = read_grids(us)
+    if #grids > 0 then
+      local measured = rows
+      rows = {}
+      for _, row in ipairs(measured) do rows[#rows + 1] = row end
+      for _, row in ipairs(grids) do rows[#rows + 1] = row end
+    end
+  end
+  local first_material
   local favs = not cell_entries and BU.favourites(us)
   local live_surface = not cell_capacity and only_auto and previous_tags and previous_tags.mode == mode
-    and previous_tags.visible_keys
+    and previous_tags.surface == us.sidx and previous_tags.visible_keys and previous_tags.grid_source == grid_source
   local groups, seen, by_key, counts, activity_counts = {}, {}, {}, {}, {}
   local function info(id)
-    seen[id] = seen[id] or Groups.info(player.index, id)
+    seen[id] = seen[id] or (id == ELECTRICITY_GROUP.id and ELECTRICITY_GROUP or Groups.info(player.index, id))
     return seen[id]
   end
   local function group_of(key)
-    by_key[key] = by_key[key] or info(Groups.of(player.index, key))
+    by_key[key] = by_key[key] or info(key:sub(1, 12) == "electricity/" and ELECTRICITY_GROUP.id or Groups.of(player.index, key))
     return by_key[key]
   end
   if not live_surface then
     for _, r in ipairs(rows) do
       if not by_key[r.key] then
-        local id = Groups.of(player.index, r.key)
-        if not seen[id] then seen[id] = Groups.info(player.index, id); groups[#groups + 1] = seen[id] end
+        local id = r.grid and ELECTRICITY_GROUP.id or Groups.of(player.index, r.key)
+        if not seen[id] then groups[#groups + 1] = info(id) end
         by_key[r.key] = seen[id]
       end
     end
@@ -1012,7 +1191,7 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
     local current = {}
     for _, r in ipairs(rows) do
       current[row_identity(r.key, cell_entries and r.cell_id)] = r
-      if not group_id or (cell_capacity and by_key[r.key].id or Groups.of(player.index, r.key)) == group_id then
+      if not group_id or group_of(r.key).id == group_id then
         if r.status then counts[r.status] = (counts[r.status] or 0) + 1 end
         local activity = r.activity_status
         if activity then activity_counts[activity] = (activity_counts[activity] or 0) + 1 end
@@ -1059,7 +1238,16 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
   local empty_note = #normal == 0 and (not cell_capacity or shown == 0)
   local empty_reason = empty_note and (#rows == 0 and "none" or cell_capacity and scoped_count == 0 and "group" or "filter")
   local list = {}
-  for i, d in ipairs(display) do list[i] = d.row end
+  for i, d in ipairs(display) do
+    list[i] = d.row
+    if not first_material and not d.row.grid then first_material = d.row.key end
+  end
+  if not selected_grid and grids and #rows == #grids and list[1] and list[1].grid then
+    local preferences = BU.grid_preferences(us, true)
+    if not preferences.selected then
+      selected_grid, preferences.selected = list[1], list[1].anchor
+    end
+  end
   local signature
   if not live_reuse then
     signature = { controls_key, tostring(shown), tostring(matching_count), empty_reason or "" }
@@ -1075,7 +1263,8 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
 
   -- Reuse existing cells while the visible rows stay the same. Live sampling
   -- updates values without destroying the table, dropdowns or scroll position.
-  local same = live_reuse or (previous_tags and (not cell_capacity or same_cell_source) and previous_tags.signature == signature)
+  local same = live_reuse or (previous_tags and previous_tags.surface == us.sidx
+    and (not cell_capacity or same_cell_source) and previous_tags.signature == signature)
   local root, summaries, summary_heads, cells
   -- Hide the scrollbar lane only with a full row to spare. The pane still scrolls
   -- with the mouse wheel, so a low estimate can never clip a row. Live updates
@@ -1121,7 +1310,7 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
     root.style.padding = 0
     controls(root, us, panel_width, groups, favs, cell_rates, cell_ports, cell_entries, prefs)
     root.tags = { signature = signature, visible_keys = visible_keys, lane = lane, mode = mode,
-      cell_source = source_key, cell_controls = cell_capacity and controls_key or nil,
+      grid_source = grid_source, cell_source = source_key, cell_controls = cell_capacity and controls_key or nil,
       visible_cell_ids = visible_cell_ids, surface = us.sidx, period = us.period }
     summaries, summary_heads = {}, {}
     if cell_capacity then
@@ -1207,7 +1396,7 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
         end
         t = grid(section, "ssk_bal_table", cols, "ssk_striped_rows")
       end
-      local favourite = cell_entries and cell_favourites[r.cell_id] == true or not cell_entries and favs.items[r.key] == true
+      local favourite = cell_entries and cell_favourites[r.cell_id] == true or not cell_entries and (r.favourite or favs.items[r.key] == true)
       cells[i] = add_row(t, r, g, cols, favourite, cell_rates, force_scope)
       last = d.section
     end
@@ -1260,7 +1449,7 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
   for i = 1, shown do
     local r = list[i]
     local v = cell_entries and entry_values(r) or values(r, cell_capacity)
-    if not cell_capacity then
+    if not cell_capacity and not r.grid then
       local group = group_of(r.key)
       if favs.items[r.key] or favs.groups[group.id] then
         local warning = warnings and warnings[r.key]
@@ -1269,7 +1458,8 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
       end
     end
     local selected = cell_entries and entry_index == i
-      or not cell_entries and (us.bal_fx and us.bal_fx.focus or list[1].key) == r.key
+      or r.grid and r == selected_grid
+      or not r.grid and not cell_entries and not selected_grid and (us.bal_fx and us.bal_fx.focus or first_material) == r.key
     for _,col in ipairs(cols) do
       if col.id~="focus" then cells[i][col.id].caption=caption(v,col) end
     end
@@ -1294,6 +1484,17 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
       end
       local activity = r.activity_status and Balance.STATUS[r.activity_status]
       cells[i].activity.tooltip = activity and Loc.join(activity.label, "\n\n", CELL_ACTIVITY_STATUS_HELP[r.activity_status]) or ""
+    elseif r.grid then
+      for _, col in ipairs(cols) do
+        if col.id ~= "focus" then cells[i][col.id].tooltip = v.tips[col.id] or v.tips.status end
+      end
+      local actions = cells[i].focus
+      -- Keep both click targets selected when their grid resolves from a different pole after a merge.
+      local inspect = { ssk_electricity = "inspect", id = r.id, anchor = r.anchor, force = r.force, surface = r.surface,
+        selected = selected }
+      cells[i].item.tags, actions.ssk_bal_inspect.tags = inspect, inspect
+      actions.ssk_bal_fav.tags = { ssk_electricity = "favorite", id = r.id, anchor = r.anchor,
+        force = r.force, surface = r.surface }
     elseif cells[i].status then
       cells[i].status.tooltip = status_tooltip(r, cell_rates)
     elseif cell_capacity then
@@ -1306,8 +1507,13 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
     tags.visible_cell_stock = readings
     root.tags = tags
   end
-  return list[1] and list[1].key, tags and tags.visible_cell_ids[1], entry_index and tags.visible_cell_ids[entry_index],
-    entry_history_stock(readings, entry_index)
+  return first_material, tags and tags.visible_cell_ids[1], entry_index and tags.visible_cell_ids[entry_index],
+    entry_history_stock(readings, entry_index), selected_grid
+end
+
+function BU.refresh_electricity(us)
+  local surface = game.surfaces[us.sidx]
+  if surface and surface.valid then ElectricityBalance.refresh(surface) end
 end
 
 return BU

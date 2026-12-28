@@ -348,6 +348,7 @@ end
 -- registry
 ---------------------------------------------------------------------------
 function Sm.current_recipe(e)
+  if not (e and e.valid and TYPESET[e.type]) then return nil end
   local r = e.get_recipe()
   if r then return r.name, r end
   if e.type == "furnace" then
@@ -910,12 +911,39 @@ function Sm.history_sources(sidx, start_tick, end_tick, stats_only)
   return result
 end
 
-local function rate_sources(sidx, period)
-  local end_tick = math.floor(game.tick / BIN_TICKS) * BIN_TICKS
+local function rate_sources(sidx, period, tick)
+  local end_tick = math.floor((tick or game.tick) / BIN_TICKS) * BIN_TICKS
   local fine_only = not period or period <= 0
   local requested = fine_only and settings.global["ssk-window-seconds"].value or period
   local start_tick = end_tick - requested * BIN_TICKS
-  return select_sources(sidx, start_tick, end_tick, false, true, fine_only), start_tick
+  return select_sources(sidx, start_tick, end_tick, false, true, fine_only), start_tick, end_tick
+end
+
+-- A coarse bucket at the recent edge may still receive crafts while a Cells
+-- overview is in flight. Closed buckets can be held by reference.
+function Sm.cell_rate_sources(sidx, period, tick)
+  local sources, first, last = Sm.rate_sources(sidx, period, tick)
+  for _, source in ipairs(sources) do
+    if source.limit and last and source.limit > last then
+      local bin = {}
+      for _, field in ipairs({ "cell", "cell_shared" }) do
+        local crafts = {}
+        for id, recipes in pairs(source.bin[field] or {}) do
+          local copy = {}
+          for name, sample in pairs(recipes) do copy[name] = { c = sample.c, n = sample.n } end
+          crafts[id] = copy
+        end
+        bin[field] = crafts
+      end
+      source.bin = bin
+      if source.runs then
+        local runs = {}
+        for i, second in ipairs(source.runs) do runs[i] = second end
+        source.runs = runs
+      end
+    end
+  end
+  return sources, first, last
 end
 
 function Sm.coverage(sidx, period)
@@ -983,14 +1011,14 @@ end
 ---@return table<string, {cps:number, normal_cps:number}> recipes
 ---@return number seconds Measured duration used as the denominator.
 ---@return number requested Requested window in seconds.
-function Sm.cell_rates(cell_id, sidx, period, since_tick, exclusive, pre_sources, pre_period_start)
-  local sources, period_start
+function Sm.cell_rates(cell_id, sidx, period, since_tick, exclusive, pre_sources, pre_period_start, pre_end_tick)
+  local sources, period_start, end_tick
   if pre_sources then
     sources, period_start = pre_sources, pre_period_start
+    end_tick = pre_end_tick or math.floor(game.tick / BIN_TICKS) * BIN_TICKS
   else
-    sources, period_start = rate_sources(sidx, period)
+    sources, period_start, end_tick = rate_sources(sidx, period)
   end
-  local end_tick = math.floor(game.tick / BIN_TICKS) * BIN_TICKS
   local since = since_tick and math.floor(since_tick / BIN_TICKS) * BIN_TICKS or period_start
   local start_tick = math.max(period_start, since)
   local totals, secs = {}, 0

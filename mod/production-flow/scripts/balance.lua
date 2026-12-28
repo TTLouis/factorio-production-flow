@@ -16,6 +16,7 @@ local Capacity = require("scripts.cell_capacity")
 local Ratio = require("scripts.cell_ratio")
 local Rail = require("scripts.cell_rail")
 local RailSuggestions = require("scripts.cell_rail_suggestions")
+local PowerFlow = require("scripts.cell_power_flow")
 
 local B = {}
 
@@ -151,7 +152,7 @@ local function material_row(key, residual, graph, model, capacity, used, stock, 
   end
 end
 
-local function row_before(a, b)
+function B.row_before(a, b)
   local order_a, order_b = B.STATUS[a.status].order, B.STATUS[b.status].order
   if order_a ~= order_b then return order_a < order_b end
   local severity_a, severity_b = math.abs(a.netp), math.abs(b.netp)
@@ -221,7 +222,7 @@ function B.rows(sidx, period)
     local row = read(key)
     if row then rows[#rows + 1] = row end
   end
-  table.sort(rows, row_before)
+  table.sort(rows, B.row_before)
   return rows, model.seconds, stock, known, model.rates and model.rates.nodes or model.residuals
 end
 
@@ -586,7 +587,7 @@ function B.cell_rows(sidx, ports_only, period, measured)
     if maximum and not maximum.unknown then row.stock_max = maximum.maximum end
     rows[#rows + 1] = row
   end
-  table.sort(rows, row_before)
+  table.sort(rows, B.row_before)
   return rows
 end
 
@@ -634,23 +635,28 @@ function B.cell_entries(sidx, period, measured)
         stock, maxima, by_cell = linked_buffer_stock(buffers[id], relevant, all, id, seen)
         evidence = by_cell[id]
       end
-      local inputs = sorted_keys(ports.inputs)
+      local inputs = {}
+      for _, key in ipairs(sorted_keys(ports.inputs)) do
+        if not PowerFlow.port(key) then inputs[#inputs + 1] = key end
+      end
       local cu, limited
       if recorded then cu, limited = input_activity(inputs, recorded, capacity, rates, activity, evidence) end
 
       for key in pairs(ports.outputs) do
-        local total = visible and visible[key]
-        local possible, completed = recipe_activity(capacity[key], "prod", rates, activity)
-        local pu = possible and completed / possible or nil
-        local maximum, output = maxima[key], evidence and evidence.export[key]
-        local low_output = pu and pu < B.LOW
-        local full = low_output and output and not output.unknown and output.maximum - output.count <= Ratio.EPSILON
-        rows[#rows + 1] = {
-          key = key, cell_id = id, cell_name = record.name, input_count = #inputs,
-          prod = visible and (total and total.prod - total.cons or 0) or nil,
-          pu = pu, cu = cu, stock = stock[key], stock_max = maximum and not maximum.unknown and maximum.maximum or nil,
-          activity_status = low_activity_status(limited, full, low_output or cu and cu < B.LOW),
-        }
+        if not PowerFlow.port(key) then
+          local total = visible and visible[key]
+          local possible, completed = recipe_activity(capacity[key], "prod", rates, activity)
+          local pu = possible and completed / possible or nil
+          local maximum, output = maxima[key], evidence and evidence.export[key]
+          local low_output = pu and pu < B.LOW
+          local full = low_output and output and not output.unknown and output.maximum - output.count <= Ratio.EPSILON
+          rows[#rows + 1] = {
+            key = key, cell_id = id, cell_name = record.name, input_count = #inputs,
+            prod = visible and (total and total.prod - total.cons or 0) or nil,
+            pu = pu, cu = cu, stock = stock[key], stock_max = maximum and not maximum.unknown and maximum.maximum or nil,
+            activity_status = low_activity_status(limited, full, low_output or cu and cu < B.LOW),
+          }
+        end
       end
     end
   end

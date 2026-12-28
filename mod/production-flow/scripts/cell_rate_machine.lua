@@ -1,6 +1,7 @@
 local Capacity = require("scripts.cell_capacity")
 local Cells = require("scripts.cells")
 local Linear = require("scripts.cell_rate_linear")
+local PowerFlow = require("scripts.cell_power_flow")
 local Sampler = require("scripts.sampler")
 
 local MachineRate = {}
@@ -294,10 +295,12 @@ function MachineRate.calculate(record, members, ports)
   for _, side in ipairs({"outputs", "inputs"}) do
     local sign = side == "outputs" and 1 or -1
     for _, key in ipairs(keys(side == "outputs" and exports or imports)) do
-      local raw = math.max(0, sign * (raw_net[key] or 0))
-      local balanced = plan and not materials[key] and math.max(0, sign * (result.net[key] or 0)) or nil
-      result.rows[#result.rows + 1] = { side = side, key = key, raw_in = raw_in[key] or 0,
-        raw_out = raw_out[key] or 0, raw_net = raw_net[key] or 0, balanced = balanced, gap = balanced and raw - balanced }
+      if not PowerFlow.port(key) then
+        local raw = math.max(0, sign * (raw_net[key] or 0))
+        local balanced = plan and not materials[key] and math.max(0, sign * (result.net[key] or 0)) or nil
+        result.rows[#result.rows + 1] = { side = side, key = key, raw_in = raw_in[key] or 0,
+          raw_out = raw_out[key] or 0, raw_net = raw_net[key] or 0, balanced = balanced, gap = balanced and raw - balanced }
+      end
     end
   end
 
