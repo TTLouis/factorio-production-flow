@@ -1192,6 +1192,34 @@ return function(handlers)
   for _, row in ipairs(history) do recorded = recorded or row.record == "rate" and tonumber(row.produced) > 0 end
   assert(recorded and history[1].id == "iron-plate")
 
+  do
+    local Balance, History = TREQ("scripts.balance"), TREQ("scripts.history")
+    local old_entries, old_history, old_cells = Balance.cell_entries, History.cell_history, storage.production_cells
+    local key, id = "item/iron-plate", 997
+    local cell = { id = id, name = "History smelter", surface_index = player.surface.index, members = {},
+      ports = { inputs = {}, outputs = { [key] = true } } }
+    storage.production_cells = { records = { [id] = cell }, drafts = {} }
+    Balance.cell_entries = function()
+      return { { key = key, cell_id = id, cell_name = cell.name, prod = 29, activity_status = "limited" } }
+    end
+    History.cell_history = function(period, material, record)
+      assert(period == 600 and material == key and record == cell)
+      local point = { start_tick = game.tick - 900, end_tick = game.tick, seconds = 15, made = 29, used = 1, net = 28, uses = {} }
+      return { start_tick = point.start_tick, end_tick = point.end_tick, seconds = 15, bucket_seconds = 15,
+        points = { point }, stock = {}, usage_keys = {}, usage_totals = {} }
+    end
+    local state = open("balance", { bal_mode = "history", bal_cell_entries = true })
+    assert(state.bal_entry_cell_id == id)
+    local cell_rows = export_csv("history")
+    assert(#cell_rows == 1 and cell_rows[1].cell_name == cell.name and tonumber(cell_rows[1].produced) == 29)
+    state.bal_entries_filter = "starved"
+    UI.refresh(player)
+    assert(state.bal_entry_cell_id == id, "The filter keeps the saved selection")
+    local surface_rows = export_csv("history")
+    assert(surface_rows[1].cell_name == "" and tonumber(surface_rows[1].produced) ~= 29)
+    Balance.cell_entries, History.cell_history, storage.production_cells = old_entries, old_history, old_cells
+  end
+
   open("focus"); click(bar_button())
   if not storage.ui[1].fx.focus then
     assert(not option("chart", "png").enabled and not option("graph", "csv").enabled and LOC(option("chart", "png").tooltip) == LOC({ "production-flow.export-pick-material" }))

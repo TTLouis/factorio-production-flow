@@ -1,7 +1,46 @@
 local Loc = require("scripts.locale")
 local ForceScope = require("scripts.force_scope")
+local Selection = require("shared.cell_selection")
 
 local Balance = {}
+local CELL_PADDING = 6
+local MAX_INTERNAL_GRID_SPAN, MAX_INTERNAL_GRID_ENTITIES = 160, 256
+local MAX_INTERNAL_GRID_SUBNETWORKS = 256
+local JUMP_RADIUS, MAX_JUMP_CLUSTERS = 64, 24
+local GENERATOR_TYPES = {}
+for kind in pairs(Selection.generators) do GENERATOR_TYPES[#GENERATOR_TYPES + 1] = kind end
+table.sort(GENERATOR_TYPES)
+local FULGORA_GENERATOR_TYPES = { table.unpack(GENERATOR_TYPES) }
+FULGORA_GENERATOR_TYPES[#FULGORA_GENERATOR_TYPES + 1] = "lightning-attractor"
+
+local function extend(bounds, min_x, min_y, max_x, max_y)
+  bounds.min_x = math.min(bounds.min_x or min_x, min_x)
+  bounds.min_y = math.min(bounds.min_y or min_y, min_y)
+  bounds.max_x = math.max(bounds.max_x or max_x, max_x)
+  bounds.max_y = math.max(bounds.max_y or max_y, max_y)
+end
+
+local function contains(outer, inner)
+  return outer.min_x and inner.min_x and inner.min_x >= outer.min_x and inner.max_x <= outer.max_x
+    and inner.min_y >= outer.min_y and inner.max_y <= outer.max_y
+end
+
+local function entity_bounds(entity, bounds)
+  local box, position = entity.bounding_box, entity.position
+  if box then
+    extend(bounds, box.left_top.x, box.left_top.y, box.right_bottom.x, box.right_bottom.y)
+  elseif position then
+    extend(bounds, position.x, position.y, position.x, position.y)
+  end
+end
+
+local function pole_reach(pole)
+  local prototype = pole.prototype
+  if not prototype then return 0 end
+  if prototype.get_supply_area_distance then return prototype.get_supply_area_distance(pole.quality) or 0 end
+  -- Older plain-table fixtures may provide the pre-2.1 field.
+  return type(prototype) == "table" and prototype.supply_area_distance or 0
+end
 local TICKS_PER_SECOND = 60
 local POLE_REDISCOVERY_TICKS = 30 * TICKS_PER_SECOND
 
@@ -23,6 +62,15 @@ local function discover(surface, previous)
       local force_id = pole.force.index
       local pair = by_force[force_id] or {}
       by_force[force_id] = pair
+      pair.sub = sub
+      pair.pole_count = (pair.pole_count or 0) + 1
+      local position = pole.position
+      if position then
+        local reach = pole_reach(pole)
+        extend(pair, position.x - reach, position.y - reach, position.x + reach, position.y + reach)
+      else
+        pair.incomplete = true
+      end
       if not pair[1] or pole.unit_number < pair[1].unit_number then
         pair[1], pair[2] = pole, pair[1]
       elseif not pair[2] or pole.unit_number < pair[2].unit_number then
@@ -30,13 +78,14 @@ local function discover(surface, previous)
       end
     end
   end
-  local poles, retained = {}, {}
+  local poles, retained, subnets = {}, {}, {}
   for _, by_force in pairs(groups) do
     for _, pair in pairs(by_force) do
       for _, pole in ipairs(pair) do
-        retained[pole.unit_number] = true
+        retained[pole.unit_number], subnets[pole.unit_number] = true, pair.sub.id
         poles[#poles + 1] = pole
       end
+      pair[1], pair[2] = nil, nil
     end
   end
   -- A wired merge can leave an older anchor outside the new landmark pair.
@@ -44,10 +93,12 @@ local function discover(surface, previous)
   for _, pole in ipairs(previous and previous.poles or {}) do
     if pole.valid and pole.surface == surface and not retained[pole.unit_number] then
       poles[#poles + 1] = pole
+      local sub = subnetwork(pole)
+      if sub then subnets[pole.unit_number] = sub.id end
     end
   end
   table.sort(poles, function(a, b) return a.unit_number < b.unit_number end)
-  return { surface = surface, poles = poles }
+  return { surface = surface, poles = poles, bounds = groups, subnets = subnets }
 end
 
 local function platform_subnetwork(surface)
@@ -106,14 +157,16 @@ local function network_poles(surface, force)
     end
   end
   local tick = game and game.tick
-  if not entry or entry.surface ~= surface or entry.dirty
+  if not entry or entry.surface ~= surface or entry.dirty or not entry.bounds
     or (tick and tick - (entry.discovered_tick or 0) >= POLE_REDISCOVERY_TICKS) then
     entry = Balance.refresh(surface, force)
   end
-  local owned, foreign, anchors = {}, {}, {}
+  local owned, foreign, anchors, moved = {}, {}, {}, {}
   for _, pole in ipairs(entry and entry.poles or {}) do
     local sub = subnetwork(pole)
     if sub and pole.surface.index == surface.index then
+      local old_id = entry.subnets and entry.subnets[pole.unit_number]
+      if old_id and old_id ~= sub.id then moved[old_id], moved[sub.id] = true, true end
       if pole.force == force then
         if not owned[sub.id] then owned[sub.id] = { pole = pole, sub = sub } end
         anchors[pole.unit_number] = sub.id
@@ -122,7 +175,7 @@ local function network_poles(surface, force)
       end
     end
   end
-  return owned, foreign, anchors
+  return owned, foreign, anchors, moved
 end
 
 local function read(row, network)
@@ -204,7 +257,7 @@ function Balance.networks(surface, force)
   if not surface or not surface.valid or not force then return {}, {}, {} end
   local platform = surface.platform
   if platform and surface.has_global_electric_network then return platform_grid(surface, platform, force) end
-  local owned, foreign, anchors = network_poles(surface, force)
+  local owned, foreign, anchors, moved = network_poles(surface, force)
   local rows, by_subnet, visited = {}, {}, {}
   for id, landmark in pairs(owned) do
     local network = landmark.sub.parent_network
@@ -217,6 +270,7 @@ function Balance.networks(surface, force)
         if sub.valid then
           local sub_id = sub.id
           visited[sub_id] = true
+          if moved[sub_id] then row.bounds_uncertain = true end
           if owned[sub_id] then
             if sub_id < row.id then row.id, row.pole = sub_id, owned[sub_id].pole end
             ids[#ids + 1] = sub_id
@@ -256,51 +310,254 @@ function Balance.jump_target(grid, surface)
   if grid and platform and platform.valid then return surface, {0, 0} end
 end
 
-function Balance.jump_state(grid, surface_index, force)
+local function connected_to(entity, subnet_ids)
+  for _, sub in ipairs(entity.electric_networks or {}) do
+    if sub.valid and subnet_ids[sub.id] then return true end
+  end
+  return false
+end
+
+-- Search on demand. Unit order fixes the representative even when a generator
+-- overlaps two groups. The spatial buckets only index those representatives.
+function Balance.jump_targets(grid, surface, force)
+  local targets = {}
+  if not (grid and surface and surface.valid and force) then return targets, 0 end
+  local target_surface, position, pole = Balance.jump_target(grid, surface)
+  if position then
+    local x, y = position.x or position[1], position.y or position[2]
+    targets[1] = { kind = "landmark", caption = grid.caption, surface = target_surface,
+      surface_index = target_surface.index, position = position, x = x, y = y, count = 1,
+      entity = pole, unit_number = pole and pole.unit_number }
+  end
+
+  local global = surface.platform and surface.has_global_electric_network
+  local subnet_ids = {}
+  if grid.network and grid.network.valid then
+    for _, sub in ipairs(grid.network.sub_networks) do
+      if sub.valid then subnet_ids[sub.id] = true end
+    end
+  end
+  if not global and not next(subnet_ids) then return targets, 0 end
+  local types = surface.planet and surface.planet.name == "fulgora" and FULGORA_GENERATOR_TYPES or GENERATOR_TYPES
+  local generators = {}
+  for _, entity in ipairs(surface.find_entities_filtered { type = types, force = force }) do
+    if entity.valid and entity.unit_number and (global or connected_to(entity, subnet_ids)) then
+      generators[#generators + 1] = entity
+    end
+  end
+  table.sort(generators, function(a, b) return a.unit_number < b.unit_number end)
+
+  local clusters, by_name = {}, {}
+  for _, entity in ipairs(generators) do
+    local name, unit, pos = entity.name, entity.unit_number, entity.position
+    local x, y = pos.x, pos.y
+    local cell_x, cell_y = math.floor(x / JUMP_RADIUS), math.floor(y / JUMP_RADIUS)
+    local buckets = by_name[name]
+    if not buckets then buckets = {}; by_name[name] = buckets end
+    local best
+    for bx = cell_x - 1, cell_x + 1 do
+      local column = buckets[bx]
+      if column then
+        for by = cell_y - 1, cell_y + 1 do
+          for _, cluster in ipairs(column[by] or {}) do
+            local dx, dy = x - cluster.x, y - cluster.y
+            if dx * dx + dy * dy <= JUMP_RADIUS * JUMP_RADIUS
+              and (not best or cluster.unit_number < best.unit_number) then best = cluster end
+          end
+        end
+      end
+    end
+    if best then
+      best.count = best.count + 1
+    else
+      local cluster = { kind = "generator", entity_name = name, caption = entity.localised_name,
+        unit_number = unit, entity = entity, surface = surface, surface_index = surface.index,
+        position = { x = x, y = y }, x = x, y = y, count = 1 }
+      local column = buckets[cell_x] or {}
+      local bucket = column[cell_y] or {}
+      buckets[cell_x], column[cell_y] = column, bucket
+      bucket[#bucket + 1] = cluster
+      clusters[#clusters + 1] = cluster
+    end
+  end
+  table.sort(clusters, function(a, b)
+    if a.count ~= b.count then return a.count > b.count end
+    if a.entity_name ~= b.entity_name then return a.entity_name < b.entity_name end
+    return a.unit_number < b.unit_number
+  end)
+  for i = 1, math.min(#clusters, MAX_JUMP_CLUSTERS) do targets[#targets + 1] = clusters[i] end
+  return targets, math.max(0, #clusters - MAX_JUMP_CLUSTERS)
+end
+
+function Balance.jump_state(grid, surface_index, force, landmark_only)
   local surface = surface_index and game.surfaces[surface_index]
   local target = Balance.jump_target(grid, surface)
   return {
     tags = { ssk_electricity = "jump_grid", anchor = grid and grid.anchor, surface = surface_index,
       force = force and force.index },
     enabled = target ~= nil,
-    tooltip = target and (grid.landmark and Loc("elec-grid-jump-landmark", grid.landmark) or Loc("elec-grid-jump"))
+    tooltip = target and (grid.landmark and Loc(landmark_only and "elec-grid-jump-landmark"
+      or "elec-grid-jump-locations-landmark", grid.landmark)
+      or Loc(landmark_only and "elec-grid-jump" or "elec-grid-jump-locations"))
       or Loc("elec-grid-jump-unavailable"),
   }
 end
 
-function Balance.cell_grids(record, surface, force)
-  if not surface or not surface.valid or surface.index ~= record.surface_index or not force then return {} end
-  local _, by_subnet = Balance.networks(surface, force)
-  local subnet_ids, missing = {}, false
-  local function collect(members)
-    for _, entity in pairs(members or {}) do
-      if entity.valid and entity.force == force and entity.surface == surface then
-        for _, sub in ipairs(entity.electric_networks or {}) do
-          if sub.valid then
-            subnet_ids[sub.id] = true
-            if not by_subnet[sub.id] then missing = true end
-          end
+local function internal_grid(row, cell_box, surface, force, pole_bounds)
+  if row.shared or row.bounds_uncertain or not (row.network and row.network.valid) or surface.has_global_electric_network then return false end
+  local subnetworks = row.network.sub_networks
+  if #subnetworks > MAX_INTERNAL_GRID_SUBNETWORKS then return false end
+  local supply, subnet_ids = {}, {}
+  for _, sub in ipairs(subnetworks) do
+    if not sub.valid then return false end
+    local by_force = pole_bounds[sub.id]
+    local bounds = by_force and by_force[force.index]
+    if not bounds or bounds.incomplete or not (bounds.sub and bounds.sub.valid and bounds.sub.id == sub.id)
+      or not contains(cell_box, bounds) then return false end
+    subnet_ids[sub.id] = true
+    extend(supply, bounds.min_x, bounds.min_y, bounds.max_x, bounds.max_y)
+  end
+  if not supply.min_x or supply.max_x - supply.min_x > MAX_INTERNAL_GRID_SPAN
+    or supply.max_y - supply.min_y > MAX_INTERNAL_GRID_SPAN then return false end
+  local entities = surface.find_entities_filtered {
+    area = {{supply.min_x, supply.min_y}, {supply.max_x, supply.max_y}}, force = force, limit = MAX_INTERNAL_GRID_ENTITIES,
+  }
+  -- A full result may omit equipment that crosses the cell boundary.
+  if #entities >= MAX_INTERNAL_GRID_ENTITIES then return false end
+  for _, entity in ipairs(entities) do
+    if entity.valid and entity.type ~= "electric-pole" and entity.type ~= "power-switch" then
+      local networks = entity.electric_networks or {}
+      if #networks > MAX_INTERNAL_GRID_SUBNETWORKS then return false end
+      for _, sub in ipairs(networks) do
+        if sub.valid and subnet_ids[sub.id] then
+          local bounds = {}
+          entity_bounds(entity, bounds)
+          if not contains(cell_box, bounds) then return false end
+          break
         end
       end
     end
   end
-  collect(record.members)
-  collect(record.power_members)
-  if missing then
-    -- A wire split can leave a member connected to a branch with no cached pole.
-    Balance.refresh(surface, force)
-    _, by_subnet = Balance.networks(surface, force)
-  end
-  local result, connected = {}, {}
-  for id in pairs(subnet_ids) do
-    local row = by_subnet[id]
-    if row and not connected[row] then
-      connected[row] = true
-      result[#result + 1] = row
+  return true
+end
+
+-- The overview collects connections during its budgeted member scan.
+function Balance.start_cell_grid_scan(record, surface, force)
+  surface = surface or game and game.surfaces and game.surfaces[record.surface_index]
+  force = force or ForceScope.force()
+  if not surface or not surface.valid or surface.index ~= record.surface_index or not force
+    or not surface.find_entities_filtered then return end
+  return { surface = surface, force = force, cell_box = {}, connections = {}, subnet_ids = {},
+    crafting = false }
+end
+
+function Balance.collect_cell_grid_member(scan, unit, entity, is_crafting)
+  if not (entity.valid and entity.force == scan.force and entity.surface == scan.surface) then return end
+  if is_crafting then scan.crafting = true end
+  entity_bounds(entity, scan.cell_box)
+  for _, sub in ipairs(entity.electric_networks or {}) do
+    if sub.valid then
+      scan.subnet_ids[sub.id] = true
+      local ids = scan.connections[unit] or {}
+      scan.connections[unit], ids[sub.id] = ids, true
     end
   end
-  table.sort(result, function(a, b) return a.id < b.id end)
-  return result
+end
+
+local function pole_cache(surface)
+  return storage.balance_electricity_poles and storage.balance_electricity_poles[surface.index]
+end
+
+-- A batch cache belongs to one force and one calculation. Grid rows are
+-- surface-wide, so keep the cell-specific flag on a copy.
+function Balance.finish_cell_grid_scan(scan, cache, resolve_units)
+  local grid_by_unit = resolve_units and {} or nil
+  if not scan then return {}, {}, grid_by_unit end
+  local surface, force = scan.surface, scan.force
+  if not (surface.valid and force.valid ~= false) then return {}, {}, grid_by_unit end
+  local subnet_ids, connections, cell_box = scan.subnet_ids, scan.connections, scan.cell_box
+  if not next(subnet_ids) then return {}, {}, grid_by_unit end
+  if cell_box.min_x then
+    cell_box.min_x, cell_box.min_y = cell_box.min_x - CELL_PADDING, cell_box.min_y - CELL_PADDING
+    cell_box.max_x, cell_box.max_y = cell_box.max_x + CELL_PADDING, cell_box.max_y + CELL_PADDING
+  end
+
+  local scope = cache and cache[surface.index]
+  local entry = pole_cache(surface)
+  if not scope or scope.entry ~= entry or (entry and entry.dirty) then
+    local _, by_subnet = Balance.networks(surface, force)
+    scope = { by_subnet = by_subnet, entry = pole_cache(surface) }
+    if cache then cache[surface.index] = scope end
+  end
+  if not scope.retried then
+    for id in pairs(subnet_ids) do
+      if not scope.by_subnet[id] then
+        -- A wire split can leave a member without a cached landmark.
+        Balance.refresh(surface, force)
+        local _, by_subnet = Balance.networks(surface, force)
+        scope.by_subnet, scope.entry, scope.retried = by_subnet, pole_cache(surface), true
+        break
+      end
+    end
+  end
+  local result, connected, internal_subnets, external = {}, {}, {}, false
+  local pole_bounds = scope.entry and scope.entry.bounds or {}
+  local rows = {}
+  for id in pairs(subnet_ids) do
+    local row = scope.by_subnet[id]
+    if not row then external = true
+    elseif not connected[row] then
+      connected[row] = true
+      rows[#rows + 1] = row
+    end
+  end
+  table.sort(rows, function(a, b) return a.id < b.id end)
+  for _, row in ipairs(rows) do
+    local copy = {}
+    for key, value in pairs(row) do copy[key] = value end
+    copy.internal = internal_grid(row, cell_box, surface, force, pole_bounds)
+    connected[row], result[#result + 1] = copy, copy
+    if not copy.internal then external = true end
+  end
+  for id in pairs(subnet_ids) do
+    local row = connected[scope.by_subnet[id]]
+    if row and row.internal then internal_subnets[id] = true end
+  end
+  local internal_only = {}
+  if external or scan.crafting then
+    for unit, ids in pairs(connections) do
+      local only = true
+      for id in pairs(ids) do
+        if not internal_subnets[id] then only = false; break end
+      end
+      if only then internal_only[unit] = true end
+    end
+  end
+  if grid_by_unit then
+    for unit, ids in pairs(connections) do
+      local resolved
+      for id in pairs(ids) do
+        local row = scope.by_subnet[id]
+        if not row or (resolved and row ~= resolved) then resolved = nil; break end
+        resolved = row
+      end
+      if resolved then grid_by_unit[unit] = resolved.id end
+    end
+  end
+  return result, internal_only, grid_by_unit
+end
+
+function Balance.cell_grids(record, surface, force, cache, resolve_units)
+  local scan = Balance.start_cell_grid_scan(record, surface, force)
+  if scan then
+    for unit, entity in pairs(record.members or {}) do Balance.collect_cell_grid_member(scan, unit, entity, true) end
+    for unit, entity in pairs(record.power_members or {}) do Balance.collect_cell_grid_member(scan, unit, entity) end
+  end
+  return Balance.finish_cell_grid_scan(scan, cache, resolve_units)
+end
+
+function Balance.cell_connections(record, cache, resolve_units)
+  return Balance.cell_grids(record, nil, nil, cache, resolve_units)
 end
 
 return Balance

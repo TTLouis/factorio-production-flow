@@ -1,6 +1,7 @@
 local ForceScope = require("scripts.force_scope")
 local Cells = require("scripts.cells")
 local PowerFlow = require("scripts.cell_power_flow")
+local ElectricityBalance = require("scripts.electricity_balance")
 local MachineRate = require("scripts.cell_rate_machine")
 local Capacity = require("scripts.cell_capacity")
 local Electricity = require("scripts.electricity")
@@ -355,27 +356,29 @@ local function net_flows(rates, fuels)
 end
 
 ---@param selected integer? Cell id; nil builds the All view.
----@param opts table? { mode = "measured"|"capacity", period = seconds, surface = index? }
+---@param opts table? { mode = "measured"|"capacity", period = seconds, surface = index?, excluded = units? }
 function Flow.build(selected, opts)
   opts = opts or {}
   local measured_mode = opts.mode ~= "capacity"
   local graph = { nodes = {}, links = {}, overlap = false, mode = measured_mode and "measured" or "capacity" }
   local records = Flow.records()
-  local selected_ids = selected and Flow.scope_ids(opts.surface, selected)
+  -- An entry describes the top-level cell's owned members, even when it has children.
+  local selected_ids = selected and not opts.excluded and Flow.scope_ids(opts.surface, selected)
   local parent_id = selected_ids and #selected_ids > 0 and selected or nil
   if selected and not parent_id then
     local record = records[selected]
     if not record then return graph end
     local members = Cells.members(record)
+    for unit in pairs(opts.excluded or {}) do members[unit] = nil end
     local capacity, fuels = Capacity.rates(members, nil, record.ports and record.ports.inputs, not measured_mode)
     local rates = capacity
     if measured_mode then
       local seconds, requested
       local sources, first, last = Sampler.rate_sources(record.surface_index, opts.period)
-      rates, seconds, requested = Flow.measured_rates(record, opts.period, false, nil, sources, first, last)
+      rates, seconds, requested = Flow.measured_rates(record, opts.period, opts.excluded ~= nil, nil, sources, first, last)
       graph.seconds, graph.requested = seconds, requested
       graph.utilisation = utilisation(rates, capacity)
-      graph.partial = seconds + 1 < requested
+      graph.partial = next(members) ~= nil and seconds + 1 < requested
     end
     -- Recipe bar tooltips list these rates and the members running each recipe.
     graph.recipe_rates, graph.members = rates, members
@@ -389,8 +392,9 @@ function Flow.build(selected, opts)
     end
     local power_members = Cells.power_members(record)
     if next(power_members) then
-      PowerFlow.add_graph(graph, power_members, record.ports and record.ports.inputs, true)
-      graph.power_flow, graph.fit_if_readable = true, true
+      local _, internal = ElectricityBalance.cell_connections(record)
+      PowerFlow.add_graph(graph, power_members, record.ports and record.ports.inputs, true, opts.excluded, internal)
+      if graph.power_flow then graph.fit_if_readable = true end
     end
     local ports = record.ports
     if not ports and graph.power_flow then ports = Cells.boundary(record, members) end
@@ -501,7 +505,7 @@ function Flow.start_overview(parent, opts, ids, stage)
   local scope = Flow.records()[parent or opts.scope]
   return { parent = parent, ids = ids or Flow.scope_ids(opts.surface, parent or opts.scope), tick = game.tick,
     stage = stage, opts = opts, at = 1, phase = "members", seen = {}, shared = {}, assigned = {},
-    rows = {}, ports = {}, entries = {}, sources = {}, since = scope and scope.since or 0,
+    rows = {}, ports = {}, entries = {}, sources = {}, grids = {}, since = scope and scope.since or 0,
     graph = { nodes = {}, links = {}, overlap = false, mode = opts.mode == "capacity" and "capacity" or "measured" } }
 end
 
@@ -521,8 +525,12 @@ local function measured(job, record, exclusive)
 end
 
 local function collect_members(job, record, limit, is_parent)
-  local scan = job.scan or { members = {}, missing = 0 }
-  job.scan = scan
+  local scan = job.scan
+  if not scan then
+    scan = { members = {}, missing = 0 }
+    if next(record.power_members or {}) then scan.grid_scan = ElectricityBalance.start_cell_grid_scan(record) end
+    job.scan = scan
+  end
   local visit
   if is_parent and job.opts.consumer_draw then
     scan.power = scan.power or { consumer_count = 0, draw_w = 0 }
@@ -539,9 +547,21 @@ local function collect_members(job, record, limit, is_parent)
       end
     end
   end
+  if scan.grid_scan then
+    local visit_member = visit
+    visit = function(unit, entity, is_power)
+      ElectricityBalance.collect_cell_grid_member(scan.grid_scan, unit, entity, not is_power)
+      if visit_member then visit_member(unit, entity, is_power) end
+    end
+  end
   local done
   limit, done = Cells.step_members(record, scan, limit, visit)
   if done then
+    if scan.grid_scan then
+      job.grids = job.grids or {}
+      local _, internal = ElectricityBalance.finish_cell_grid_scan(scan.grid_scan, job.grids)
+      scan.internal, scan.grid_scan = internal, nil
+    end
     job.rows[record.id], job.scan = scan, nil
     if not job.parent or is_parent or next(scan.members) or next(scan.power_members or {}) then
       job.since = math.max(job.since, record.since or 0)
@@ -552,7 +572,16 @@ end
 
 local function collect_power_rates(job, row, limit, measured_mode, chosen, excluded)
   if not job.power_result then
-    job.power_work = job.power_work or PowerFlow.start_rates(row.power_members, measured_mode, chosen, excluded)
+    if not job.power_work then
+      local parent = job.rows[job.parent]
+      if parent and row ~= parent and parent.internal and next(parent.internal) then
+        row.internal = row.internal or {}
+        for unit in pairs(row.power_members or {}) do
+          if parent.internal[unit] then row.internal[unit] = true end
+        end
+      end
+      job.power_work = PowerFlow.start_rates(row.power_members, measured_mode, chosen, excluded, row.internal)
+    end
     limit, job.power_result = PowerFlow.step_rates(job.power_work, limit)
     if job.power_result then job.power_work = nil end
   end
@@ -672,7 +701,7 @@ local function collect_rates(job, record, limit, whole)
       job.ports[id] = ports
       if graph.mode == "measured" then
         job.parent_rates, graph.seconds, graph.requested = measured(job, record, false)
-        graph.partial = graph.seconds + 1 < graph.requested
+        graph.partial = next(row.members) ~= nil and graph.seconds + 1 < graph.requested
       end
     else
       add_overview_entry(job, record, rates, fuels, power)

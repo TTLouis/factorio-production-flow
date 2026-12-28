@@ -1,4 +1,5 @@
 local ForceScope = require("scripts.force_scope")
+local ElectricityBalance = require("scripts.electricity_balance")
 local Selection = require("shared.cell_selection")
 local Loc = require("scripts.locale")
 local Layout = require("scripts.transfer_history_layout")
@@ -39,17 +40,23 @@ function Electricity.add_consumer(metrics, entity)
   if not finite(usage) then metrics.partial = true; return 0 end
   local drain = entity.electric_drain or source.drain or 0
   local consumption = math.max(0.2, 1 + (entity.consumption_bonus or 0))
-  local watts = (usage * consumption + drain) * TICKS_PER_SECOND
+  local active_w, drain_w = usage * consumption * TICKS_PER_SECOND, drain * TICKS_PER_SECOND
+  local watts = active_w + drain_w
+  if not finite(watts) then metrics.partial = true; return 0 end
   metrics.draw_w = metrics.draw_w + watts
-  return watts
+  return watts, active_w, drain_w
+end
+
+local function rated_generation(entity)
+  local prototype = entity.prototype
+  local production = prototype and prototype.get_max_energy_production and prototype.get_max_energy_production(entity.quality)
+  if finite(production) then return production * TICKS_PER_SECOND end
 end
 
 local function add_generator(metrics, entity, kind)
   metrics.generator_count = metrics.generator_count + 1
-  local prototype = entity.prototype
-  local production = prototype and prototype.get_max_energy_production and prototype.get_max_energy_production(entity.quality)
-  if not finite(production) then metrics.partial, production = true, 0 end
-  local watts = production * TICKS_PER_SECOND
+  local watts = rated_generation(entity)
+  if not watts then metrics.partial, watts = true, 0 end
   metrics.capacity_w = metrics.capacity_w + watts
   -- The runtime exposes this reading for Generator only, including an actual zero.
   local generated = kind == "generator" and entity.energy_generated_last_tick
@@ -177,8 +184,9 @@ local function count_member(counts, entity, watts)
   row.count, row.watts = row.count + 1, row.watts + (watts or 0)
 end
 
-local function summarize(record, include_reserves, breakdown)
+local function summarize(record, include_reserves, breakdown, internal_only)
   local metrics = { generator_count = 0, unmeasured_generators = 0, consumer_count = 0, capacity_w = 0, draw_w = 0,
+    internal_generator_count = 0, internal_capacity_w = 0,
     stored_j = 0, storage_capacity_j = 0, steam_j = 0, heat_j = 0, partial = false }
   local reserve = { accumulators = 0, tanks = 0, heat_count = 0, fluid_reads = 0, steam_amount = 0,
     heat_entities = {}, specific_heats = {} }
@@ -199,8 +207,13 @@ local function summarize(record, include_reserves, breakdown)
     if eligible(power, surface_index, force) then
       local kind = power.type
       if Selection.generators[kind] then
-        local watts = add_generator(metrics, power, kind)
-        if breakdown then count_member(breakdown.generators, power, watts) end
+        if internal_only and internal_only[unit] then
+          metrics.internal_generator_count = metrics.internal_generator_count + 1
+          metrics.internal_capacity_w = metrics.internal_capacity_w + (rated_generation(power) or 0)
+        else
+          local watts = add_generator(metrics, power, kind)
+          if breakdown then count_member(breakdown.generators, power, watts) end
+        end
       elseif kind == "fusion-reactor" then
           local watts = Electricity.add_consumer(metrics, power)
         if breakdown then
@@ -228,7 +241,12 @@ local function summarize(record, include_reserves, breakdown)
 end
 
 function Electricity.cell(record)
-  return (summarize(record, true))
+  local internal_only
+  if record and next(record.power_members or {}) then
+    local _
+    _, internal_only = ElectricityBalance.cell_connections(record)
+  end
+  return (summarize(record, true, nil, internal_only))
 end
 
 function Electricity.consumer_draw(record)
@@ -243,7 +261,12 @@ end
 
 -- List rows need power and charge only. Leave the thermal readings to the selected detail.
 function Electricity.summary(record)
-  return (summarize(record, false))
+  local internal_only
+  if record and next(record.power_members or {}) then
+    local _
+    _, internal_only = ElectricityBalance.cell_connections(record)
+  end
+  return (summarize(record, false, nil, internal_only))
 end
 
 local function card(parent, name, title)
@@ -442,13 +465,13 @@ local function size_wide_cards(generation, storage, width, height, generation_he
   end
 end
 
-function Electricity.render_cell(parent, record, width, grids, column_height, stacked_height)
+function Electricity.render_cell(parent, record, width, grids, column_height, stacked_height, internal_only)
   local breakdown = { generators = {}, consumers = {}, heat = {} }
-  local metrics, reserve = summarize(record, true, breakdown)
+  local metrics, reserve = summarize(record, true, breakdown, internal_only)
   local has_thermal_equipment = next(breakdown.heat) ~= nil
   local has_storage = reserve.accumulators + reserve.tanks + reserve.heat_count > 0 or has_thermal_equipment
   local has_generators, has_consumers = metrics.generator_count > 0, metrics.consumer_count > 0
-  local has_power = has_generators or has_consumers or #grids > 0
+  local has_power = has_generators or has_consumers or #grids > 0 or metrics.internal_generator_count > 0
   local cards = parent.ssk_power_cards or build_cards(parent)
   local generation_card, storage_card = cards.ssk_power_generation, cards.ssk_power_storage
   local title
@@ -477,6 +500,11 @@ function Electricity.render_cell(parent, record, width, grids, column_height, st
   if has_consumers then
     summary[#summary + 1] = { Loc("elec-metric-draw"), Electricity.watts(metrics.draw_w), tooltip = Loc("elec-metric-draw-tip") }
   end
+  if metrics.internal_generator_count > 0 then
+    summary[#summary + 1] = { Loc("elec-power-internal-generation"),
+      Electricity.watts(metrics.internal_capacity_w), value_style = "grey_label",
+      tooltip = Loc("elec-power-internal-generation-tip", metrics.internal_generator_count) }
+  end
   local load
   if metrics.capacity_w > 0 and metrics.generated_w ~= nil and metrics.unmeasured_generators == 0 then
     load = math.max(0, math.min(1, metrics.generated_w / metrics.capacity_w))
@@ -493,7 +521,10 @@ function Electricity.render_cell(parent, record, width, grids, column_height, st
       status = Loc.join(Loc("elec-bal-satisfaction", satisfaction), "\n",
         Loc("elec-power-grid-generation", Electricity.watts(grid.generated_w)))
     end
-    connected[i] = { Loc.join("[img=tooltip-category-electricity] ", grid.row_caption), status,
+    local label = Loc.join("[img=tooltip-category-electricity] ", grid.row_caption)
+    if grid.internal then label = Loc.join(label, " · ", Loc("elec-power-grid-internal")) end
+    connected[i] = { label, status,
+      tooltip = grid.internal and Loc("elec-power-grid-internal-tip") or nil,
       value_style = grid.generated_w ~= nil and "label" or "grey_label",
       multiline = grid.generated_w ~= nil,
       action = { ssk_electricity = "open_grid", anchor = grid.anchor, cell = record.id,

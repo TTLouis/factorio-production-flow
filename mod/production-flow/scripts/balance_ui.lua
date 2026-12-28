@@ -2,6 +2,7 @@ local Loc = require("scripts.locale")
 -- Balance presentation only. The Sankey renderers continue to use view.lua.
 local Balance = require("scripts.balance")
 local Electricity = require("scripts.electricity")
+local PowerFlow = require("scripts.cell_power_flow")
 local ElectricityBalance = require("scripts.electricity_balance")
 local ForceScope = require("scripts.force_scope")
 local Graph = require("scripts.graph")
@@ -176,6 +177,9 @@ local function linked_quantity(amount, items)
 end
 
 local function linked_amounts(row)
+  if row.key == PowerFlow.electricity then
+    return Electricity.joules(row.stock), row.stock_max and Electricity.joules(row.stock_max)
+  end
   local items = row.key:sub(1, 5) == "item/"
   local max = row.stock_max ~= nil and linked_quantity(row.stock_max, items) or nil
   return linked_quantity(row.stock, items), max
@@ -213,6 +217,8 @@ end
 local function pct(x) return x and string.format("%.0f%%", x * 100) or "—" end
 
 local function item_name(key)
+  local port = PowerFlow.port(key)
+  if port then return Loc.join("[img=" .. port.sprite .. "] ", port.localised_name) end
   local kind, name = string.match(key, "^(%a+)/(.+)$")
   local proto = kind == "item" and prototypes.item[name] or kind == "fluid" and prototypes.fluid[name]
   return { "", Graph.rt(key), " ", proto and proto.localised_name or name or key }
@@ -376,6 +382,13 @@ local function read_grids(us)
   return grids, selected, table.concat(signature, "|")
 end
 
+local function power_tips(key)
+  if not PowerFlow.port(key) then return end
+  local rates = Loc("elec-bal-cell-watts")
+  local stock = Loc(key == PowerFlow.electricity and "elec-bal-cell-joules" or "elec-bal-heat-no-storage")
+  return { prod = rates, cons = rates, net = rates, stock = stock }
+end
+
 local function values(r, cell_capacity)
   if r.grid then return grid_values(r) end
   local st = Balance.STATUS[r.status]
@@ -386,10 +399,14 @@ local function values(r, cell_capacity)
   if cell_capacity then
     linked_stock, linked_stock_max = linked_amounts(r)
   end
+  local watts = PowerFlow.port(r.key)
+  local rate = watts and Electricity.watts or fmt
+  local net = watts and (r.net == 0 and rate(0) or signed_value(r.net, rate(math.abs(r.net)))) or signed(r.net)
   return {
+    tips = power_tips(r.key), stock_name = watts and Loc("balance-stock") or nil,
     item = item_name(r.key), status = status,
     activity = activity and Loc("balance-formatted", activity.color, activity.label),
-    prod = fmt(r.prod), cons = fmt(r.cons), net = signed(r.net),
+    prod = rate(r.prod), cons = rate(r.cons), net = net,
     stock = stock, eta = r.eta and Loc.join("≈ ", time(r.eta)) or "—",
     linked_stock = linked_stock, linked_stock_max = linked_stock_max,
     netp = signed(r.netp, true), pu = pct(r.pu), cu = pct(r.cu),
@@ -409,9 +426,11 @@ local function entry_values(row)
   local linked_stock, linked_stock_max = linked_amounts(row)
   if row.stock_max and row.stock_max <= 0 then linked_stock_max = nil end
   local activity = row.activity_status and Balance.STATUS[row.activity_status]
-  return { item = Loc.join(item_name(row.key), " #", tostring(row.cell_id)),
+  local rate = PowerFlow.port(row.key) and Electricity.watts or fmt
+  return { tips = power_tips(row.key), stock_name = PowerFlow.port(row.key) and Loc("balance-stock") or nil,
+    item = Loc.join(item_name(row.key), " #", tostring(row.cell_id)),
     activity = activity and Loc("balance-formatted", activity.color, activity.label) or "",
-    prod = row.prod == nil and "—" or fmt(row.prod), pu = pct(row.pu), cu = pct(row.cu),
+    prod = row.prod == nil and "—" or rate(row.prod), pu = pct(row.pu), cu = pct(row.cu),
     linked_stock = linked_stock, linked_stock_max = linked_stock_max, entry_stock = entry_stock(row, linked_stock) }
 end
 
@@ -469,11 +488,13 @@ end
 
 BU.format_rate = fmt
 
-local function columns(details, width, lane, cell_rates)
+local function columns(details, width, lane, cell_rates, has_power)
   local out = {}
   local cell_capacity = cell_rates ~= nil
   width = width or 900
   local compact = { focus=52, status=146, prod=60, cons=60, net=62, pu=74, cu=74, stock=65, eta=66 }
+  local watt_widths = width < 550 and {prod = 58, cons = 58, net = 64}
+    or has_power and {prod = 68, cons = 68, net = 72} or {}
   local detail = { prod="pu", cons="cu", net="netp", stock="trend" }
   local subhead = { prod=Loc("balance-util"), cons=Loc("balance-util"), net=Loc("balance-net"), stock=Loc("balance-min-2") }
   local stacked_status = width < (cell_capacity and 830 or 680)
@@ -490,9 +511,15 @@ local function columns(details, width, lane, cell_rates)
       for k,v in pairs(col) do copy[k]=v end
       copy.width = compact[col.id] or 0
       if width<550 and col.numeric then copy.width=52 end
+      copy.width = watt_widths[col.id] or copy.width
       if col.id=="prod" then copy.name=Loc("balance-made-s") end
       if col.id=="cons" then copy.name=Loc("balance-used-s") end
       if cell_capacity then
+        if has_power then
+          if col.id == "prod" then copy.name = Loc("elec-bal-cell-made") end
+          if col.id == "cons" then copy.name = Loc("elec-bal-cell-used") end
+          if col.id == "net" then copy.name = Loc("elec-bal-cell-net") end
+        end
         if col.id == "focus" and width < 400 then
           copy.width, copy.stack_actions = 24, true
         end
@@ -532,14 +559,14 @@ local function columns(details, width, lane, cell_rates)
   return out
 end
 
-local function entry_columns(width, lane, cell_rates)
+local function entry_columns(width, lane, cell_rates, has_power)
   width = width or 900
   local stacked_actions, stacked_activity, stacked_stock = width < 400, width < 620, width < 550
   local out = {
     { id = "focus", name = "", width = stacked_actions and 24 or 52, stack_actions = stacked_actions },
     { id = "item", name = Loc("balance-cell-entry-cell-output"), width = 0, narrow = true, stock_in_item = stacked_stock },
     { id = "activity", name = Loc("balance-cell-summary-activity"), width = 0 },
-    { id = "prod", name = Loc("balance-cell-entry-output-rate"), width = 68, numeric = true, help = cell_rates.output },
+    { id = "prod", name = Loc(has_power and "elec-bal-cell-output" or "balance-cell-entry-output-rate"), width = 68, numeric = true, help = cell_rates.output },
   }
   if stacked_activity then
     local output = out[4]
@@ -575,7 +602,7 @@ end
 local function caption(v, col)
   if col.cell_entry and col.id == "item" then
     if not col.stock_in_item then return v.item end
-    return Loc.join(v.item, "\n", Loc("balance-cell-linked-stock"), "  ", v.entry_stock)
+    return Loc.join(v.item, "\n", v.stock_name or Loc("balance-cell-linked-stock"), "  ", v.entry_stock)
   end
   if col.cell_entry and col.id == "stock" then return v.entry_stock end
   if col.id=="item" and col.narrow then
@@ -588,7 +615,7 @@ local function caption(v, col)
       if v.grid then
         out[#out + 1] = Loc.join("\n", Loc("balance-stock"), "  ", v.stock)
       elseif col.cell_capacity then
-        out[#out + 1] = Loc.join("\n", Loc("balance-cell-linked-stock"), "  ", linked_stock_caption(v, true))
+        out[#out + 1] = Loc.join("\n", v.stock_name or Loc("balance-cell-linked-stock"), "  ", linked_stock_caption(v, true))
       else
         out[#out+1]=Loc("balance-stock-empty", v.stock, v.eta)
         if col.details then out[#out+1]=Loc("balance-stock-min-2", v.trend) end
@@ -685,7 +712,7 @@ local function add_row(parent, r, g, cols, fav, cell_rates, force_scope)
       inspect.style.width, inspect.style.height = 24, 24
     else
       local tooltip = r.grid and (v.tips[col.id] or v.tips.status) or col.id == "item" and item_tooltip(r.key, g)
-        or col.id == "status" and status_tooltip(r, cell_rates) or col.help
+        or col.id == "status" and status_tooltip(r, cell_rates) or v.tips and v.tips[col.id] or col.help
       el = text(parent, caption(v,col), tooltip)
       el.style.horizontal_align = col.numeric and "right" or "left"
       if col.id == "item" then
@@ -1160,7 +1187,7 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
   if not live_surface then
     for _, r in ipairs(rows) do
       if not by_key[r.key] then
-        local id = r.grid and ELECTRICITY_GROUP.id or Groups.of(player.index, r.key)
+        local id = (r.grid or PowerFlow.port(r.key)) and ELECTRICITY_GROUP.id or Groups.of(player.index, r.key)
         if not seen[id] then groups[#groups + 1] = info(id) end
         by_key[r.key] = seen[id]
       end
@@ -1277,7 +1304,9 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
     local height = rows_height(display, nfav, empty, multiline, us.bal_width, empty_note)
     if height + ROW_EST <= list_space(us.bal_height, details or cell_capacity, cell_capacity) then lane = 0 end
   end
-  local cols = cell_entries and entry_columns(us.bal_width, lane, cell_rates) or columns(details, us.bal_width, lane, cell_rates)
+  local has_power = seen[ELECTRICITY_GROUP.id] or (grids and #grids > 0)
+  local cols = cell_entries and entry_columns(us.bal_width, lane, cell_rates, has_power)
+    or columns(details, us.bal_width, lane, cell_rates, has_power)
   local list_w = list_width(us.bal_width, lane)
   cols.list_width = list_w
   cols.box_width = us.bal_width or 900
@@ -1475,7 +1504,8 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
         readings[index], readings_changed = nil, true
       end
       local help = Loc.join(r.cell_name, " #", tostring(r.cell_id), "\n", item_tooltip(r.key, group_of(r.key)))
-      local stock_help = Loc.join(Loc("balance-cell-linked-stock"), "  ", linked_stock_caption(v, true), "\n\n", CELL_STOCK_HELP)
+      local stock_tip = v.tips and v.tips.stock or CELL_STOCK_HELP
+      local stock_help = Loc.join(v.stock_name or Loc("balance-cell-linked-stock"), "  ", linked_stock_caption(v, true), "\n\n", stock_tip)
       if cells[i].stock then
         cells[i].item.tooltip = help
         cells[i].stock.tooltip = stock_help
@@ -1499,7 +1529,8 @@ function BU.fill(player, c, us, scope, only_auto, keep_cell_rows, cell_favourite
       cells[i].status.tooltip = status_tooltip(r, cell_rates)
     elseif cell_capacity then
       local help = Loc.join(item_tooltip(r.key, group_of(r.key)), "\n\n", status_tooltip(r, cell_rates))
-      cells[i].item.tooltip = cells[i].stock and help or Loc.join(help, "\n\n", CELL_STOCK_HELP)
+      local stock_tip = v.tips and v.tips.stock or CELL_STOCK_HELP
+      cells[i].item.tooltip = cells[i].stock and help or Loc.join(help, "\n\n", stock_tip)
     end
     cells[i].focus.ssk_bal_inspect.toggled = selected
   end

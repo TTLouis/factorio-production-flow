@@ -214,8 +214,8 @@ assert(watch_calls == watch_before and action(root(), "bal_fav"), "Cell scope sh
 for _, name in ipairs({"bal_filter", "bal_group", "bal_sort"}) do
   assert(action(root(), name).selected_index == 1, "Capacity should start with its own dropdown selection for " .. name)
 end
-assert(inspector().ssk_balance_flow_tab.caption[1] == "production-flow.balance-measured-flow"
-  and inspector().ssk_balance_history_tab.caption[1] == "production-flow.balance-measured-history")
+assert(inspector().ssk_balance_flow_tab.caption[1] == "production-flow.help-flow"
+  and inspector().ssk_balance_history_tab.caption[1] == "production-flow.help-history")
 expect_rows(feed, second_feed, internal, boundary)
 assert(inspect_button(feed).parent.direction == "horizontal" and inspect_button(feed).parent.style.width == 52,
   "Wide cell rows fit both standard left actions")

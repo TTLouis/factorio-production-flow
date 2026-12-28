@@ -528,7 +528,6 @@ local function check_cell_entry_jump()
   end
   local function inspector_panel()
     local tabs = inspector_tabs()
-    if state.bal_mode == "cell_history" then return tabs.ssk_balance_cell_history_panel end
     return state.bal_mode == "history" and tabs.ssk_history_panel or tabs.ssk_balance_flow_panel
   end
   local function heading()
@@ -553,28 +552,27 @@ local function check_cell_entry_jump()
       "The cell name and ID belong between the output icon and the Jump to Cells button")
     return material, jump
   end
-  local function expect_surface_heading(id)
-    local material, jump = expect_entry_jump(id)
+  local function expect_two_tabs()
     local tabs = inspector_tabs()
-    assert(LOC(tabs.ssk_balance_flow_tab.caption) == "Surface flow" and LOC(tabs.ssk_balance_history_tab.caption) == "Surface history")
+    assert(#tabs.tabs == 2 and tabs.tabs[1].tab == tabs.ssk_balance_flow_tab and tabs.tabs[2].tab == tabs.ssk_balance_history_tab)
+    assert(LOC(tabs.ssk_balance_flow_tab.caption) == "Flow" and LOC(tabs.ssk_balance_history_tab.caption) == "History")
+    assert(not tabs.ssk_balance_cell_history_tab and not tabs.ssk_balance_cell_history_panel)
+    return tabs
+  end
+  local function expect_surface_flow(id)
+    local material, jump = expect_entry_jump(id)
+    local tabs = expect_two_tabs()
+    assert(state.bal_mode == "flow" and tabs.selected_tab_index == 1)
     assert(LOC(tabs.ssk_balance_flow_tab.tooltip):find("entire selected surface", 1, true))
-    assert(LOC(tabs.ssk_balance_history_tab.tooltip):find("entire selected surface", 1, true))
     assert(jump.type == "sprite-button" and jump.spec.style == "tool_button" and jump.style.width == 28 and jump.style.height == 28)
-    if state.bal_mode == "flow" then
-      local prompt = material.ssk_material_prompt
-      assert(prompt.visible and LOC(prompt.caption) == "Surface · " .. material_name)
-      assert(flow_request[1] == surface.index and flow_request[2] == 600 and flow_request[3] == key and not flow_request[4])
-    else
-      local panel = inspector_panel()
-      local rates, stock = named(panel, "ssk_history_rate_caption"), named(panel, "ssk_history_stock_caption")
-      assert(LOC(rates.caption):find("Surface", 1, true) and LOC(rates.caption):find(material_name, 1, true))
-      assert(LOC(stock.caption):find("Surface", 1, true) and named(panel, "ssk_history_stock_legend").visible)
-      assert(request[1] == surface.index and request[2] == 600 and request[3] == key)
-    end
+    local prompt = material.ssk_material_prompt
+    assert(prompt.visible and LOC(prompt.caption) == "Surface · " .. material_name)
+    assert(flow_request[1] == surface.index and flow_request[2] == 600 and flow_request[3] == key and not flow_request[4])
   end
   local function expect_cell_history(id)
-    assert(state.bal_mode == "cell_history" and inspector_tabs().selected_tab_index == 3)
-    assert(LOC(inspector_tabs().ssk_balance_cell_history_tab.caption) == "Cell history")
+    local tabs = expect_two_tabs()
+    assert(state.bal_mode == "history" and tabs.selected_tab_index == 2)
+    assert(tabs.ssk_balance_history_tab.tooltip[1] == "production-flow.balance-cell-history-help")
     assert(cell_request == records[id] and not request and not flow_request, "Cell history must query only the selected cell")
     expect_entry_jump(id)
     local panel = inspector_panel()
@@ -596,10 +594,12 @@ local function check_cell_entry_jump()
     assert(note.parent == stock.parent and note.get_index_in_parent() == stock.get_index_in_parent() + 1,
       "The linked stock history note must appear on the line below the current quantity")
   end
-  local function expect_no_cell_history()
-    local tabs = inspector_tabs()
-    assert(not tabs.ssk_balance_cell_history_tab and not tabs.ssk_balance_cell_history_panel and state.bal_mode ~= "cell_history",
-      "Cell history must be unavailable without a valid visible cell entry")
+  local function expect_surface_history()
+    local tabs = expect_two_tabs()
+    assert(state.bal_mode == "history" and tabs.selected_tab_index == 2)
+    assert(tabs.ssk_balance_history_tab.tooltip[1] ~= "production-flow.balance-cell-history-help")
+    local rate_caption = named(tabs.ssk_history_panel, "ssk_history_rate_caption")
+    assert(rate_caption.caption[1] ~= "production-flow.balance-cell-history-heading")
   end
   local function change_inspector(index)
     local tabs = inspector_tabs()
@@ -625,35 +625,47 @@ local function check_cell_entry_jump()
   end
 
   assert(not jump_button(), "Regular Balance has no cell identity to jump to")
-  expect_no_cell_history()
+  expect_surface_history()
   assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
   set_option("bal_cell_capacity", true)
+  SK.balance_state(state).focus, request = key, nil
+  UI.refresh(player)
   assert(not jump_button(), "Aggregate Cells Balance has no cell identity to jump to")
-  expect_no_cell_history()
+  expect_surface_history()
+  assert(request and request[1] == surface.index and request[2] == 600 and request[3] == key)
+  change_inspector(1)
+  request, flow_request = nil, nil
+  assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
   set_option("bal_cell_entries", true)
   assert(state.bal_cell_entries and not state.bal_cell_capacity and not action("bal_cell_ports").enabled)
   assert(action("bal_cell_full_speed").enabled and not action("bal_cell_full_speed").state)
   assert(jump_button().tags.cell_id == first and state.bal_entry_cell_id == first)
-  expect_surface_heading(first)
+  expect_surface_flow(first)
   assert(UI.on_click(event(action("bal_cell_entry", second))))
   assert(state.bal_entry_cell_id == second)
-  expect_surface_heading(second)
-  change_inspector(1)
-  expect_surface_heading(second)
+  expect_surface_flow(second)
   expect_flow_controls(false)
   assert(UI.on_click(event(action("bal_cell_entry", first))))
-  expect_surface_heading(first)
+  expect_surface_flow(first)
   assert(UI.on_click(event(action("bal_cell_entry", second))))
-  change_inspector(2)
-  expect_surface_heading(second)
-  assert(cell_calls == 0, "Surface Flow and History must not query the cell's recorded rates")
+  assert(cell_calls == 0 and not request, "Flow must not query Balance History")
 
   assert(UI.on_click(event(action("bal_cell_entry_fav", first))))
   assert(CellsUI.favourites(player)[first] and state.bal_entry_cell_id == second and jump_button().tags.cell_id == second,
     "Starring one smelter must preserve selection of another smelter with the same output")
   request, flow_request = nil, nil
-  change_inspector(3)
+  change_inspector(2)
   expect_cell_history(second)
+
+  local legacy_tabs = inspector_tabs()
+  local legacy_tab = legacy_tabs.add {type = "tab", name = "ssk_balance_cell_history_tab"}
+  local legacy_panel = legacy_tabs.add {type = "frame", name = "ssk_balance_cell_history_panel"}
+  legacy_tabs.add_tab(legacy_tab, legacy_panel)
+  legacy_tabs.selected_tab_index, state.bal_mode = 3, "cell_history"
+  UI.refresh(player)
+  assert(inspector_tabs() == legacy_tabs and not legacy_tab.valid and not legacy_panel.valid)
+  expect_cell_history(second)
+
   assert(UI.on_click(event(action("bal_cell_entry", first))))
   expect_cell_history(first)
   assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
@@ -670,8 +682,13 @@ local function check_cell_entry_jump()
   filter.selected_index = 4
   local calls_before = cell_calls
   assert(UI.on_selection(event(filter)) and not jump_button() and state.bal_entry_cell_id == second)
-  expect_no_cell_history()
-  assert(state.bal_mode == "history" and inspector_tabs().selected_tab_index == 2 and cell_calls == calls_before)
+  expect_surface_history()
+  assert(cell_calls == calls_before)
+  local rate_caption = named(inspector_panel(), "ssk_history_rate_caption")
+  assert(request and request[1] == surface.index and request[2] == 600 and request[3] == key
+    and LOC(rate_caption.caption):find("Surface", 1, true))
+  assert(named(inspector_panel(), "ssk_history_stock_legend").visible)
+  request = nil
   filter = action("bal_filter")
   filter.selected_index = 1
   assert(UI.on_selection(event(filter)) and jump_button().tags.cell_id == second)
@@ -684,7 +701,6 @@ local function check_cell_entry_jump()
   records[second].surface_index = surface.index
   assert(UI.on_click(event(action("bal_cell_entry", second))))
   request, flow_request = nil, nil
-  change_inspector(3)
   expect_cell_history(second)
   assert(UI.on_click(event(jump_button())))
   local tabs = window.ssk_inner.ssk_tabs
@@ -703,34 +719,33 @@ local function check_cell_entry_jump()
   assert(UI.on_selection(event({tags = {ssk_picker = "pick", key = key}})))
   assert(SK.balance_state(state).focus == key and not state.bal_entry_cell_id and not jump_button(),
     "Free material selection must clear cell identity even when the material did not change")
-  expect_no_cell_history()
-  assert(state.bal_mode == "history" and inspector_tabs().selected_tab_index == 2 and cell_calls == calls_before)
+  expect_surface_history()
+  assert(cell_calls == calls_before)
   assert(LOC(heading().ssk_material_name.caption) == material_name)
   assert(UI.on_click(event(action("bal_cell_entry", second))))
   state.bal_mode = "flow"
   UI.open(player, {width = 1100, height = 620})
   window = player.gui.screen.ssk_main
-  expect_surface_heading(second)
+  expect_surface_flow(second)
   local settings = expect_flow_controls(true)
   assert(UI.on_click(event(settings)) and inspector_tabs().ssk_balance_flow_panel.ssk_settings,
     "The Chart settings button must work from the lower row")
   assert(UI.on_click(event(expect_flow_controls(true))) and not inspector_tabs().ssk_balance_flow_panel.ssk_settings)
   request, flow_request = nil, nil
-  change_inspector(3)
+  change_inspector(2)
   expect_cell_history(second)
   records[second].ports.outputs[key] = nil
   calls_before = cell_calls
   UI.refresh(player, true)
-  expect_no_cell_history()
-  assert(state.bal_mode == "history" and cell_calls == calls_before, "Removing the configured output must invalidate Cell history")
+  expect_surface_history()
+  assert(cell_calls == calls_before, "Removing the configured output must invalidate Cell history")
   records[second].ports.outputs[key] = true
   assert(UI.on_click(event(action("bal_cell_entry", second))))
   request, flow_request = nil, nil
-  change_inspector(3)
   expect_cell_history(second)
   assert(UI.on_click(event(named(window, "ssk_bal_settings"))))
   set_option("bal_cell_capacity", true)
-  expect_no_cell_history()
+  expect_surface_history()
   assert(not jump_button(), "The cell identity must clear when switching to aggregate Cells Balance")
   set_option("bal_cell_capacity", false)
   change_inspector(1)

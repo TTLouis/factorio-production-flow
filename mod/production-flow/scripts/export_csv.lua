@@ -18,6 +18,7 @@ local SETransfers = require("scripts.se_transfer_data")
 local Rail = require("scripts.cell_rail")
 local RailUI = require("scripts.cell_rail_ui")
 local Flow = require("scripts.cell_flow")
+local PowerFlow = require("scripts.cell_power_flow")
 local palette = require("shared.palette")
 
 local Csv = {}
@@ -227,6 +228,7 @@ end
 ---------------------------------------------------------------------------
 -- Balance
 ---------------------------------------------------------------------------
+local WATTS = "W" -- Stable CSV unit code.
 local RATE_COLUMNS = { "produced", "consumed", "net" }
 
 function Csv.balance(player, us)
@@ -244,11 +246,13 @@ function Csv.balance(player, us)
   for _, column in ipairs({ "producer_utilisation", "consumer_utilisation", "basis" }) do rate_columns[#rate_columns + 1] = column end
   for _, row in ipairs(rows) do
     local kind, id = key_parts(row.key)
-    local group = Gr.info(player.index, Gr.of(player.index, row.key))
-    data.rows[#data.rows + 1] = { kind = kind, id = id, name = prototype_name(kind, id),
-      group_name = group and group_cell(group.id, group) or nil,
+    local port = PowerFlow.port(row.key)
+    local group = not port and Gr.info(player.index, Gr.of(player.index, row.key))
+    data.rows[#data.rows + 1] = { kind = kind, id = id, name = port and named(row.key, port.localised_name) or prototype_name(kind, id),
+      group_name = port and named("group/production-flow-electricity", Loc("elec-bal-electricity"))
+        or group and group_cell(group.id, group) or nil,
       favourite = favourites[row.key] ~= nil, status = row.activity_status or row.status,
-      produced = row.prod, consumed = row.cons, net = row.net, unit = rate_unit(kind == "fluid"),
+      produced = row.prod, consumed = row.cons, net = row.net, unit = port and WATTS or rate_unit(kind == "fluid"),
       stock = row.stock, stock_capacity = row.stock_max, stock_change_per_minute = row.trend, seconds_to_empty = row.eta,
       producer_utilisation = row.pu, consumer_utilisation = row.cu,
       basis = cells and us.bal_cell_full_speed == true and "full_speed" or "measured" }
@@ -261,9 +265,11 @@ function Csv.cell_entries(us)
     "output_utilisation", "input_utilisation", "input_count", "basis")
   for _, row in ipairs(Balance.cell_entries(us.sidx, us.period, us.bal_cell_full_speed ~= true)) do
     local kind, id = key_parts(row.key)
+    local port = PowerFlow.port(row.key)
     data.rows[#data.rows + 1] = { cell_id = row.cell_id, cell_name = row.cell_name, kind = kind, id = id,
-      name = prototype_name(kind, id), status = row.activity_status, produced = row.prod,
-      unit = row.prod and rate_unit(kind == "fluid") or nil, stock = row.stock, stock_capacity = row.stock_max,
+      name = port and named(row.key, port.localised_name) or prototype_name(kind, id),
+      status = row.activity_status, produced = row.prod,
+      unit = port and WATTS or row.prod and rate_unit(kind == "fluid") or nil, stock = row.stock, stock_capacity = row.stock_max,
       output_utilisation = row.pu, input_utilisation = row.cu, input_count = row.input_count,
       basis = us.bal_cell_full_speed == true and "full_speed" or "measured" }
   end

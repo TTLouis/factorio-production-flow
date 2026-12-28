@@ -166,11 +166,79 @@ local solar = { valid = true, unit_number = 200, force = force, surface = surfac
   electric_networks = { left }, prototype = { get_max_energy_production = function() return 10 end } }
 local plant = { name = "Plant", surface_index = 1, power_members = { [200] = solar },
   members = { machine(1, force, { left, right }), machine(2, force, {}), machine(3, other, { enemy_sub }) } }
-local cell_grids = Balance.cell_grids(plant, surface, force)
+local cell_grids, _, grid_by_unit = Balance.cell_grids(plant, surface, force, nil, true)
 assert(#cell_grids == 2 and cell_grids[1].id == 10 and cell_grids[2].id == 20,
   "Cell connections map to unique grids scoped to the owner and surface")
+assert(grid_by_unit[200] == 20 and not grid_by_unit[1] and not grid_by_unit[2])
+plant.members[1].electric_networks = {right, unknown_sub}
+local _, _, joined = Balance.cell_grids(plant, surface, force, nil, true)
+assert(joined[1] == 10, "Different subnetworks can resolve to the same grid row")
+plant.members[1].electric_networks = {left, right}
 assert(#Balance.cell_grids(plant, ship, force) == 0)
 assert(#Balance.cell_grids(plant, surface, other) == 1, "Grid membership uses the active force")
+
+do
+  local local_surface = { valid = true, index = 3 }
+  local network = grid({ 96 }, 15, 5)
+  local subnet = network.sub_networks[1]
+  local pole_subnet = { valid = true, id = subnet.id, parent_network = network }
+  local local_pole = { valid = true, type = "electric-pole", unit_number = 96, force = force, surface = local_surface,
+    position = { x = 0, y = 0 }, electric_network = pole_subnet }
+  local member = machine(97, force, { subnet })
+  member.surface, member.position = local_surface, { x = 1, y = 0 }
+  local_surface.find_entities_filtered = function(filter)
+    if filter.type == "electric-pole" then return { local_pole } end
+    return { local_pole, member }
+  end
+  local grids, internal_only = Balance.cell_grids({ surface_index = local_surface.index, members = { [97] = member } },
+    local_surface, force)
+  assert(#grids == 1 and grids[1].internal and internal_only[97],
+    "An internal grid must match distinct subnetwork proxies by ID")
+  Balance.on_surface_deleted(local_surface.index)
+end
+
+do
+  local local_surface = { valid = true, index = 4 }
+  local network = grid({ 96 }, 15, 5)
+  local subnet = network.sub_networks[1]
+  local poles = {
+    { valid = true, unit_number = 96, force = force, surface = local_surface,
+      position = { x = 0, y = 0 }, electric_network = subnet },
+    { valid = true, unit_number = 97, force = force, surface = local_surface,
+      position = { x = 500, y = 0 }, electric_network = subnet },
+  }
+  local member = machine(98, force, { subnet })
+  member.surface = local_surface
+  member.bounding_box = { left_top = { x = 0, y = 0 }, right_bottom = { x = 500, y = 1 } }
+  local queries, count = 0, 255
+  local_surface.find_entities_filtered = function(filter)
+    if filter.type == "electric-pole" then return poles end
+    queries = queries + 1
+    assert(filter.limit == 256, "The engine query must cap its results")
+    local entities = {}
+    for i = 1, count do entities[i] = member end
+    return entities
+  end
+  local cell = { surface_index = local_surface.index, members = { [98] = member } }
+  local grids, internal = Balance.cell_grids(cell, local_surface, force)
+  assert(not grids[1].internal and not internal[98] and queries == 0,
+    "Skip the entity query even when both distant poles fit inside the cell")
+  poles[2].position = { x = 0, y = 500 }
+  member.bounding_box.right_bottom = { x = 1, y = 500 }
+  Balance.refresh(local_surface, force)
+  grids, internal = Balance.cell_grids(cell, local_surface, force)
+  assert(not grids[1].internal and not internal[98] and queries == 0,
+    "The same cap applies to tall grids")
+  poles[2].position = { x = 0, y = 8 }
+  Balance.refresh(local_surface, force)
+  grids, internal = Balance.cell_grids(cell, local_surface, force)
+  assert(grids[1].internal and internal[98] and queries == 1)
+  count = 256
+  grids, internal = Balance.cell_grids(cell, local_surface, force)
+  assert(not grids[1].internal and not internal[98] and queries == 2,
+    "A saturated query cannot establish that every connected member is inside the cell")
+  Balance.on_surface_deleted(local_surface.index)
+end
 
 local new_grid = grid({ 95 }, 15, 5)
 local fresh = pole(95, force, new_grid.sub_networks[1])
@@ -223,4 +291,74 @@ end
 
 check_copper_split(false)
 check_copper_split(true)
+
+local function generator(unit, name, kind, x, y, networks)
+  return { valid = true, unit_number = unit, name = name, localised_name = name, type = kind,
+    position = { x = x, y = y }, electric_networks = networks, surface = surface, force = force }
+end
+
+local landmark = { valid = true, unit_number = 8, surface = surface, position = { x = -3.5, y = 1.5 } }
+local locatable = { anchor = "8", pole = landmark, caption = "Grid 20", network = connected }
+local generators = {
+  generator(19, "solar-panel", "solar-panel", 10, 0, { left }),
+  generator(10, "solar-panel", "solar-panel", -54, 0, { enemy_sub, left }),
+  generator(17, "solar-panel", "solar-panel", 70, 0, { left }),
+  generator(9, "steam-engine", "generator", -50, 0, { left }),
+  generator(11, "solar-panel", "solar-panel", -55, 0, { right }),
+  generator(5, "lightning-rod", "lightning-attractor", -50, 0, { left }),
+  generator(6, "accumulator", "accumulator", -50, 0, { left }),
+  generator(7, "solar-panel", "solar-panel", -51, 0, { left }),
+}
+generators[#generators].valid = false
+local foreign = generator(4, "solar-panel", "solar-panel", -51, 0, { left })
+foreign.force = other
+generators[#generators + 1] = foreign
+surface.find_entities_filtered = function(filter)
+  assert(filter.force == force and table.concat(filter.type, ","):find("burner-generator,fusion-generator,generator,solar-panel", 1, true))
+  local found = {}
+  for _, entity in ipairs(generators) do
+    for _, kind in ipairs(filter.type) do
+      if entity.type == kind and entity.force == filter.force then found[#found + 1] = entity end
+    end
+  end
+  return found
+end
+
+local function check_locations()
+  local targets, omitted = Balance.jump_targets(locatable, surface, force)
+  assert(#targets == 4 and omitted == 0)
+  assert(targets[1].kind == "landmark" and targets[1].unit_number == 8 and targets[1].entity == landmark)
+  assert(targets[2].kind == "generator" and targets[2].entity_name == "solar-panel"
+    and targets[2].unit_number == 10 and targets[2].count == 2 and targets[2].x == -54 and targets[2].y == 0)
+  assert(targets[3].unit_number == 17 and targets[3].count == 1 and targets[4].unit_number == 9,
+    "A generator overlapping two representatives joins the earliest representative")
+  assert(targets[3].surface_index == surface.index and targets[3].position.x == 70)
+end
+check_locations()
+for i = 1, math.floor(#generators / 2) do
+  local j = #generators - i + 1
+  generators[i], generators[j] = generators[j], generators[i]
+end
+check_locations()
+
+surface.planet = { name = "fulgora" }
+local locations = Balance.jump_targets(locatable, surface, force)
+assert(#locations == 5 and locations[3].entity_name == "lightning-rod")
+surface.planet = nil
+
+for i = 1, 28 do
+  generators[#generators + 1] = generator(100 + i, "solar-panel", "solar-panel", 200 + 65 * i, 0, { left })
+end
+local limited, overflow = Balance.jump_targets(locatable, surface, force)
+assert(#limited == 25 and overflow == 7 and limited[25].unit_number == 122)
+
+local onboard = generator(200, "solar-panel", "solar-panel", 5, 5, {})
+onboard.surface = ship
+ship.find_entities_filtered = function(filter)
+  assert(filter.force == force)
+  return { onboard }
+end
+local ship_targets = Balance.jump_targets(ship_rows[1], ship, force)
+assert(#ship_targets == 2 and ship_targets[1].kind == "landmark" and ship_targets[2].entity == onboard,
+  "The global platform grid includes generators without pole subnetworks")
 print("ELECTRICITY BALANCE OK: periodic and immediate copper-wire split discovery, measured load and scoped grids")

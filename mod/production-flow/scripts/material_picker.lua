@@ -53,8 +53,11 @@ end
 
 -- A mod configuration change can remove a material that was selected or saved
 -- in the visit trail. Keep those obsolete keys out of native sprite controls.
-function P.sanitize_state(s)
-  if not valid_material(s.focus) then s.focus = nil end
+function P.sanitize_state(s, allow_power)
+  local function valid(key)
+    return valid_material(key) or allow_power and PowerFlow.port(key) ~= nil
+  end
+  if not valid(s.focus) then s.focus = nil end
   if s.sel~=nil and type(s.sel)~="string" then s.sel=nil end
   if type(s.sel)=="string" then
     local base=s.sel:gsub("#.*$","")
@@ -71,7 +74,7 @@ function P.sanitize_state(s)
     if type(list) == "table" then
       local kept = {}
       for _, key in ipairs(list) do
-        if valid_material(key) then kept[#kept + 1] = key end
+        if valid(key) then kept[#kept + 1] = key end
       end
       s[field] = kept
     end
@@ -115,6 +118,8 @@ function P.add_heading(row, width)
 end
 
 local function heading_material(key)
+  local power = PowerFlow.port(key)
+  if power then return power.localised_name, key end
   local kind, name
   if key then kind, name = key:match("^([^/]+)/(.+)$") end
   local proto = kind and prototypes[kind] and prototypes[kind][name]
@@ -133,7 +138,7 @@ end
 function P.update_balance_jump(heading, key, cell_id, cell_name, history, separate_actions, surface_scope)
   if not heading then return end
   local button = heading.ssk_jump_to_cells
-  local show = type(cell_id) == "number" and valid_material(key)
+  local show = type(cell_id) == "number" and (valid_material(key) or PowerFlow.port(key) ~= nil)
   if show and not button then
     button = heading.add { type = "sprite-button", name = "ssk_jump_to_cells", style = "tool_button",
       sprite = "utility/right_arrow", tooltip = Loc("balance-jump-to-cell") }
@@ -168,7 +173,7 @@ function P.update_balance_jump(heading, key, cell_id, cell_name, history, separa
     local identity = (cell_name and cell_name ~= "" and cell_name .. " " or "") .. "#" .. cell_id
     local caption = Loc("cells-node-name", identity)
     name.caption, name.visible = caption, true
-    name.tooltip = Loc.join(caption, "\n", Loc("material-picker-item-fluid"), " ", material)
+    name.tooltip = Loc.join(caption, "\n", material)
     name.style.maximal_width = math.max(24, math.min(440, width - reserved))
     name.style.horizontally_squashable = true
     heading.style.horizontally_squashable = true

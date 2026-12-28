@@ -13,6 +13,9 @@ local SHORTCUT = require("shared.window_shortcut")
 local Sampler = require("scripts.sampler")
 local SK = require("scripts.sankey_ui")
 local BalanceUI = require("scripts.balance_ui")
+local Balance = require("scripts.balance")
+local CellFlow = require("scripts.cell_flow")
+local PowerFlow = require("scripts.cell_power_flow")
 local ElectricityCharts = require("scripts.electricity_charts")
 local ElectricityBalance = require("scripts.electricity_balance")
 local Su = require("scripts.surfaces")
@@ -89,6 +92,10 @@ function UI.release_chart_zoom(tick)
   if not next(guards) then storage.chart_wheel_zoom = nil end
 end
 
+local function normalize_balance_mode(us)
+  us.bal_mode = (us.bal_mode == "history" or us.bal_mode == "cell_history") and "history" or "flow"
+end
+
 local function ustate(pi)
   storage.ui = storage.ui or {}
   local s = storage.ui[pi]
@@ -97,6 +104,7 @@ local function ustate(pi)
     storage.ui[pi] = s
   end
   if not s.tab_id then s.tab_id = "balance" end
+  normalize_balance_mode(s)
   if not s.readability_defaults then
     s.view, s.tier_mode = "detail", "depth"
     s.lines, s.layout, s.sel = "curves", "clean", nil
@@ -237,96 +245,199 @@ local function tab_pane_height(us) return us.canvas_h + 100 end
 
 local function balance_heading(modes, mode)
   if not modes then return end
-  if mode == "history" or mode == "cell_history" then
-    local panel = mode == "history" and modes.ssk_history_panel or modes.ssk_balance_cell_history_panel
+  local panel = mode == "history" and modes.ssk_history_panel or modes.ssk_balance_flow_panel
+  local power = panel and panel.ssk_cell_power_header
+  if power then return power.ssk_material_heading end
+  if mode == "history" then
     local toolbar = panel and panel.ssk_history_toolbar
     local controls = toolbar and toolbar.ssk_history_controls
     local header = controls and controls.ssk_history_header
     return header and header.ssk_material_heading
   end
-  local bar = modes.ssk_balance_flow_panel.ssk_bar
+  local bar = panel and panel.ssk_bar
   local strip = bar and bar.ssk_toolbar_strip
   local main = strip and strip.ssk_toolbar_rows.ssk_toolbar_main
   return main and main.ssk_material_heading
 end
 
 local function clear_balance_entry(us)
-  us.bal_entry_cell_id, us.bal_entry_material = nil, nil
+  us.bal_entry_cell_id, us.bal_entry_material, us.bal_history_cell_id = nil, nil, nil
 end
 
 local function balance_entry_record(sidx, id, key)
   if type(id) ~= "number" or type(key) ~= "string" then return end
   local kind, name = key:match("^(%a+)/(.+)$")
-  if (kind ~= "item" and kind ~= "fluid") or not prototypes[kind][name] then return end
+  if not PowerFlow.port(key) and ((kind ~= "item" and kind ~= "fluid") or not prototypes[kind][name]) then return end
   local cells = ForceScope.data().production_cells
   local record = cells and cells.records[id]
   local outputs = record and record.ports and record.ports.outputs
-  if record and not record.parent_id and record.surface_index == sidx and outputs and outputs[key] then return record end
+  if record and not record.parent_id and (not sidx or record.surface_index == sidx) and outputs and outputs[key] then return record end
 end
 
 local function balance_filter_prefix(us)
   return us.bal_cell_entries and "bal_entries_" or us.bal_cell_capacity and "bal_cell_" or "bal_"
 end
 
-local function sync_balance_cell_history(player, modes, us, inspector_height, entry)
+local function remove_legacy_cell_history(player, modes, index)
   local tab, panel = modes.ssk_balance_cell_history_tab, modes.ssk_balance_cell_history_panel
-  if entry and not tab then
-    tab = modes.add { type = "tab", name = "ssk_balance_cell_history_tab", caption = Loc("balance-cell-history"),
-      tooltip = Loc("balance-cell-history-help") }
-    panel = modes.add { type = "frame", name = "ssk_balance_cell_history_panel", style = "inside_deep_frame", direction = "vertical" }
-    panel.style.width, panel.style.height, panel.style.padding = us.bal_chart_w, inspector_height, 0
-    modes.add_tab(tab, panel)
-  elseif not entry and tab then
-    if modes.selected_tab_index == 3 then
-      HistoryUI.clear_hover(player.index)
-      modes.selected_tab_index = 2
-    end
+  if tab or panel then HistoryUI.clear_hover(player.index) end
+  if tab then
+    if modes.selected_tab_index == 3 then modes.selected_tab_index = index end
     modes.remove_tab(tab)
     tab.destroy()
-    panel.destroy()
-    panel = nil
   end
-  if not panel and us.bal_mode == "cell_history" then us.bal_mode = "history" end
-  local index = us.bal_mode == "cell_history" and 3 or us.bal_mode == "history" and 2 or 1
-  if modes.selected_tab_index ~= index then modes.selected_tab_index = index end
-  return panel
+  if panel then panel.destroy() end
 end
 
 local function clear_grid_inspector(player, modes)
   HistoryUI.clear_hover(player.index)
   SK.end_hover(player.index)
   Canvas.clear(player.index)
-  local flow, history = modes.ssk_balance_flow_panel, modes.ssk_history_panel
-  flow.clear()
-  history.clear()
-  local tags = history.tags
-  tags.ssk_electricity_history = nil
-  history.tags = tags
+  for _, panel in ipairs({ modes.ssk_balance_flow_panel, modes.ssk_history_panel }) do
+    panel.clear()
+    local tags = panel.tags
+    tags.ssk_electricity_history = nil
+    panel.tags = tags
+  end
 end
 
-local function sync_grid_inspector(player, modes, us, grid)
+local function sync_grid_inspector(player, modes, us, grid, cell_source)
   local tags = modes.tags
   local source = grid and table.concat({ grid.force, grid.surface, grid.id, grid.anchor, tostring(grid.shared) }, ":") or nil
-  if tags.grid_source == source then return false end
+  if tags.grid_source == source and tags.cell_power_source == cell_source then return false end
+  ElectricityCharts.close_jump(us)
   clear_grid_inspector(player, modes)
-  if us.bal_elec_fx then
-    us.bal_elec_fx.sel, us.bal_elec_fx.pinned, us.bal_elec_fx.settings_open = nil, nil, nil
+  for _, chart in pairs({ us.bal_elec_fx, us.bal_cell_power_fx }) do
+    chart.sel, chart.pinned, chart.settings_open = nil, nil, nil
   end
-  tags.grid_source = source
+  tags.grid_source, tags.cell_power_source = source, cell_source
   modes.tags = tags
-  modes.ssk_balance_flow_tab.tooltip = grid and Loc("elec-bal-grid-inspect")
-    or Loc(tags.cell_capacity and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-inputs-and")
-  modes.ssk_balance_history_tab.tooltip = grid and Loc("elec-bal-grid-inspect")
-    or Loc(tags.cell_capacity and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-rates-and")
   return true
+end
+
+local function cell_power_heading(panel, width, key, entry, height, flow)
+  local bar = panel.ssk_cell_power_header
+  local fresh = bar == nil
+  if fresh then
+    bar = panel.add { type = "frame", name = "ssk_cell_power_header", style = "subheader_frame", direction = "horizontal" }
+    bar.style.horizontally_stretchable, bar.style.vertical_align = true, "center"
+    bar.style.left_padding, bar.style.right_padding = 8, 8
+    local heading = MaterialPicker.add_heading(bar, width)
+    local slot = heading.ssk_material_slot
+    slot.sprite, slot.tags, slot.tooltip = PowerFlow.port(key).sprite, {}, PowerFlow.port(key).localised_name
+    slot.ignored_by_interaction = true
+    MaterialPicker.update_balance_jump(heading, key, entry and entry.id, entry and entry.name, false, true)
+    if not entry then
+      heading.ssk_material_prompt.caption = flow and Loc("elec-bal-cell-flow", PowerFlow.port(key).localised_name)
+        or PowerFlow.port(key).localised_name
+      heading.ssk_material_prompt.style.single_line = true
+      heading.ssk_material_prompt.style.horizontally_squashable = true
+      heading.style.horizontally_squashable = true
+      if heading.ssk_material_name then heading.ssk_material_name.visible = false end
+    end
+  end
+  bar.style.height = height
+  return bar, fresh
+end
+
+local function primary_grid(surface, entry)
+  if entry then
+    local grids = ElectricityBalance.cell_grids(entry, surface, ForceScope.force())
+    for _, grid in ipairs(grids) do
+      if not grid.internal then return grid, #grids end
+    end
+    return grids[1], #grids
+  end
+  local best
+  local grids = ElectricityBalance.networks(surface, ForceScope.force())
+  for _, grid in ipairs(grids) do
+    if not best or (grid.generated_w or -1) > (best.generated_w or -1)
+      or ((grid.generated_w or -1) == (best.generated_w or -1) and grid.id < best.id) then best = grid end
+  end
+  return best, #grids
+end
+
+local function fill_cell_power_history(player, panel, us, key, entry, height, only_auto)
+  local heading_height = 48
+  cell_power_heading(panel, us.bal_chart_w, key, entry, heading_height)
+  local surface = game.surfaces[entry and entry.surface_index or us.sidx or 0]
+  local grid, count, message
+  if key == PowerFlow.heat then message = Loc("elec-bal-heat-no-history")
+  elseif not surface then message = Loc("elec-bal-cell-select-surface")
+  else
+    grid, count = primary_grid(surface, entry)
+    if not grid then
+      message = Loc(entry and "elec-bal-cell-disconnected" or "elec-bal-no-grids")
+    elseif count > 1 then
+      message = Loc("elec-bal-cell-primary-grid", grid.row_caption, count)
+    elseif entry then
+      message = Loc("elec-bal-cell-grid-history")
+    end
+  end
+  local info = panel.ssk_cell_power_info
+  if not info then
+    info = panel.add { type = "label", name = "ssk_cell_power_info", style = "info_label" }
+    info.style.single_line, info.style.left_padding, info.style.right_padding = false, 12, 12
+    info.style.maximal_width = us.bal_chart_w
+  end
+  info.visible, info.caption = message ~= nil, message or ""
+  local plot = panel.ssk_cell_power_history
+  if grid then
+    plot = plot or panel.add { type = "flow", name = "ssk_cell_power_history", direction = "vertical" }
+    local history_height = height - heading_height - (message and 44 or 0)
+    local scope = { sidx = surface.index, period = us.period, renderer = us.renderer, observed_force = us.observed_force,
+      bal_height = history_height, bal_history_from_zero = us.bal_history_from_zero,
+      bal_usage_breakdown = us.bal_usage_breakdown, jump_landmark_only = true }
+    ElectricityCharts.fill_history(player, plot, scope, grid, us.bal_chart_w, history_height, SK.toolbar_height(), only_auto)
+  elseif plot then
+    HistoryUI.clear_hover(player.index)
+    plot.destroy()
+  end
+end
+
+local function fill_cell_power_flow(player, panel, us, key, entry, height, only_auto, refresh_graph)
+  local chart = SK.electricity_state(us, true)
+  local heading_height = SK.toolbar_height(chart)
+  local bar, fresh = cell_power_heading(panel, us.bal_chart_w, key, entry, heading_height, true)
+  local controls = bar.ssk_cell_power_actions
+  if not controls then
+    local spacer = bar.add { type = "empty-widget" }
+    spacer.style.horizontally_stretchable = true
+    controls = bar.add { type = "flow", name = "ssk_cell_power_actions", direction = "horizontal" }
+    controls.style.vertical_align = "center"
+    controls.add { type = "label", name = "ssk_cell_power_mode", style = "grey_label" }.style.single_line = true
+    SK.zoom_buttons(controls, true, chart.render_zoom or 1)
+    SK.label_toggle(controls, chart)
+  end
+  local measured = us.bal_cell_full_speed ~= true
+  controls.ssk_cell_power_mode.caption = Loc(measured and "cells-mode-measured" or "cells-mode-capacity")
+  local plot = panel.ssk_cell_power_plot or panel.add { type = "flow", name = "ssk_cell_power_plot", direction = "vertical" }
+  local source
+  if entry then
+    source = CellFlow.build(entry.id, { surface = entry.surface_index, period = us.period,
+      mode = measured and "measured" or "capacity", excluded = Balance.cell_entry_excluded(us.sidx, entry.id) })
+    source.chart_zoom = true
+  else
+    source = Balance.cell_power_graph(us.sidx, us.bal_cell_ports == true, us.period, measured, key)
+  end
+  SK.fill(player, plot, chart, us.bal_chart_w, math.max(100, height - heading_height), fresh, only_auto, source, refresh_graph)
+  controls.ssk_zoom.caption = SK.zoom_caption(chart)
+  controls.ssk_show_labels.state = chart.show_labels == true
+  if plot.ssk_sp then plot.ssk_sp.style.maximal_width = us.bal_chart_w end
 end
 
 function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph)
   local pane_height = tab_pane_height(us)
   local inspector_height = pane_height - BALANCE_TAB_HEADER_HEIGHT
+  local showing_history = us.bal_mode == "history"
+  local index = showing_history and 2 or 1
   local split = c.ssk_balance_split
   local modes = split and split.ssk_balance_focus.ssk_balance_inspector_tabs
-  if not modes or not modes.ssk_balance_flow_tab or (modes.tags.grid_source and #modes.tabs > 2) then
+  if modes and modes.ssk_balance_flow_tab and modes.ssk_balance_history_tab then
+    remove_legacy_cell_history(player, modes, index)
+  end
+  if not modes or not modes.ssk_balance_flow_tab or not modes.ssk_balance_history_tab or #modes.tabs ~= 2 then
+    ElectricityCharts.close_jump(us)
     if split then split.destroy() end
     split = c.add { type = "flow", name = "ssk_balance_split", direction = "horizontal" }
     split.style.horizontal_spacing = 12
@@ -356,20 +467,9 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
       panel.style.width, panel.style.height = us.bal_chart_w, inspector_height
       panel.style.padding = 0
     end
-    modes.selected_tab_index = us.bal_mode == "history" and 2 or 1
   end
-  local cell_scope = us.bal_cell_capacity == true or us.bal_cell_entries == true
-  if modes.tags.cell_capacity ~= cell_scope then
-    local tags = modes.tags
-    tags.cell_capacity = cell_scope
-    modes.tags = tags
-    modes.ssk_balance_flow_tab.caption = Loc(cell_scope and "balance-measured-flow" or "help-flow")
-    modes.ssk_balance_history_tab.caption = Loc(cell_scope and "balance-measured-history" or "help-history")
-    modes.ssk_balance_flow_tab.tooltip = Loc(cell_scope and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-inputs-and")
-    modes.ssk_balance_history_tab.tooltip = Loc(cell_scope and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-rates-and")
-  end
+  if modes.selected_tab_index ~= index then modes.selected_tab_index = index end
   local left = split.ssk_balance_table
-  local showing_history = us.bal_mode == "history" or us.bal_mode == "cell_history"
   if showing_history then SK.close_balance_overflow(player) end
   local keep_rows = keep_balance_rows or refresh_graph
   local fx = SK.balance_state(us)
@@ -382,17 +482,34 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     only_auto or keep_rows, keep_rows and not only_auto,
     entries and CellsUI.favourites(player), entries and CellsUI.favourite_scope())
   us.bal_electricity_selected = grid ~= nil or nil
-  local grid_changed = sync_grid_inspector(player, modes, us, grid)
   if not fx.focus then
     fx.focus = first
     if entries and first_cell then us.bal_entry_cell_id, us.bal_entry_material = first_cell, first end
   end
   fx.sel = fx.focus
+  local entry = entries and selected_cell == us.bal_entry_cell_id
+    and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
+  -- Export follows the rendered entry even when a filter hides the saved selection.
+  us.bal_history_cell_id = showing_history and entry and entry.id or nil
+  local cell_scope = entries or us.bal_cell_capacity == true
+  local tooltip_scope = grid and "grid" or entry and "entry" or cell_scope and "cells" or "surface"
+  local tags = modes.tags
+  if tags.tooltip_scope ~= tooltip_scope then
+    local grid_tip = grid and Loc("elec-bal-grid-inspect")
+    local scope_tip = cell_scope and Loc("balance-measured-inspector-help")
+    modes.ssk_balance_flow_tab.caption, modes.ssk_balance_history_tab.caption = Loc("help-flow"), Loc("help-history")
+    modes.ssk_balance_flow_tab.tooltip = grid_tip or scope_tip or Loc("ui-show-the-selected-material-s-inputs-and")
+    modes.ssk_balance_history_tab.tooltip = grid_tip or (entry and Loc("balance-cell-history-help"))
+      or scope_tip or Loc("ui-show-the-selected-material-s-rates-and")
+    tags.tooltip_scope = tooltip_scope
+    modes.tags = tags
+  end
+  local cell_power = not grid and PowerFlow.port(fx.focus) and (entry or us.bal_cell_capacity)
+  us.bal_cell_power_selected = cell_power and true or nil
+  local source = cell_power and table.concat({ fx.focus, entry and entry.id or 0, us.sidx or 0 }, ":") or nil
+  local grid_changed = sync_grid_inspector(player, modes, us, grid, source)
   if grid then
-    if modes.ssk_balance_cell_history_tab then sync_balance_cell_history(player, modes, us, inspector_height) end
-    local index = us.bal_mode == "history" and 2 or 1
-    if modes.selected_tab_index ~= index then modes.selected_tab_index = index end
-    if index == 2 then
+    if showing_history then
       ElectricityCharts.fill_history(player, modes.ssk_history_panel, us, grid,
         us.bal_chart_w, inspector_height, SK.toolbar_height(fx), only_auto)
     else
@@ -401,16 +518,21 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     end
     return
   end
-  local entry = entries and selected_cell == us.bal_entry_cell_id
-    and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
   local jump, name = entry and selected_cell, entry and entry.name
-  local cell_history_panel = sync_balance_cell_history(player, modes, us, inspector_height, entry)
+  if cell_power then
+    if showing_history then
+      fill_cell_power_history(player, modes.ssk_history_panel, us, fx.focus, entry, inspector_height, only_auto)
+    else
+      fill_cell_power_flow(player, modes.ssk_balance_flow_panel, us, fx.focus, entry, inspector_height,
+        only_auto and not grid_changed, refresh_graph)
+    end
+    return
+  end
+  if PowerFlow.port(fx.focus) then fx.focus, fx.sel = nil, nil end
   if showing_history then
-    local cell_history = us.bal_mode == "cell_history"
-    local panel = cell_history and cell_history_panel or modes.ssk_history_panel
-    local options = cell_history and { cell = entry, stock = linked_stock } or entries and { surface_scope = true } or nil
-    HistoryUI.fill(player, panel, us, fx.focus, us.bal_chart_w, inspector_height, SK.toolbar_height(fx), options)
-    MaterialPicker.update_balance_jump(balance_heading(modes, us.bal_mode), fx.focus, jump, name, true)
+    local options = entry and { cell = entry, stock = linked_stock } or entries and { surface_scope = true } or nil
+    HistoryUI.fill(player, modes.ssk_history_panel, us, fx.focus, us.bal_chart_w, inspector_height, SK.toolbar_height(fx), options)
+    MaterialPicker.update_balance_jump(balance_heading(modes, "history"), fx.focus, jump, name, true)
     return
   end
   local flow = modes.ssk_balance_flow_panel
@@ -543,7 +665,7 @@ local function switch_balance_cell_scope(player, us, option, enabled)
 end
 
 local function chart_settings_open(us)
-  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.cells and us.cells.chart }) do
+  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.bal_cell_power_fx, us.cells and us.cells.chart }) do
     if s.settings_open then return true end
   end
   return us.bal_settings_open == true
@@ -565,6 +687,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   local c = content(player, id)
   if not c then CellsUI.cancel_overview(player.index); SK.cancel_draw(player.index); return end
   if us.window_tab ~= id then
+    ElectricityCharts.close_jump(us)
     local parked = us.window_tab == "sankey" and SK.park_chart(player.index, content(player, "sankey").ssk_chart)
     if not parked then SK.discard_retired(player.index, true) end
     Canvas.clear(player.index)
@@ -572,6 +695,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   local surface = sidx_for(player, us)
   if us.sidx ~= surface then
+    ElectricityCharts.close_jump(us)
     if us.bal_cell_entries and us.bal_entry_cell_id then SK.balance_state(us).focus = nil end
     clear_balance_entry(us)
     us.selection_actions = nil
@@ -599,7 +723,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   -- Chart settings use the same corner of the window.
   local frame = window(player)
-  if chart_settings_open(us) then ExportUI.close(frame, player)
+  if us.bal_jump or chart_settings_open(us) then ExportUI.close(frame, player)
   else ExportUI.sync(frame, us, player) end
   if id == "balance" then return end
   if id == "cells" then
@@ -689,6 +813,7 @@ function UI.close(player, destroy)
   local open = window(player)
   local us = storage.ui and storage.ui[player.index]
   local keep = f and not destroy and (not open or (us and us.window_key ~= nil and player.connected ~= false))
+  if us then ElectricityCharts.close_jump(us) end
   Export.cancel_copy(player.index)
   ExportUI.close_copy(player)
   SK.cancel_draw(player.index)
@@ -762,6 +887,7 @@ function UI.sanitize_saved_states()
   for index in pairs(storage.cell_overviews and storage.cell_overviews.jobs or {}) do CellsUI.cancel_overview(index) end
   SK.cancel_draws()
   for _,us in pairs(storage.ui or {}) do
+    normalize_balance_mode(us)
     if us.bal_cell_entries then us.bal_cell_capacity = nil end
     CellsUI.sanitize_view(us.cells)
     MaterialPicker.sanitize_state(us)
@@ -957,6 +1083,7 @@ end
 
 local function chart_state(us)
   if us.tab_id == "balance" then
+    if us.bal_cell_power_selected then return SK.electricity_state(us, true) end
     return us.bal_electricity_selected and SK.electricity_state(us) or SK.balance_state(us)
   end
   if us.tab_id == "cells" then return us.cells and us.cells.chart or us end
@@ -1265,10 +1392,26 @@ local function show_tab(player, us, id)
   UI.open(player)
 end
 
+local function jump_to_grid_location(player, target, force)
+  local surface = target.surface
+  if not surface.valid then return end
+  local entity = target.entity
+  if entity and not (entity.valid and entity.unit_number == target.unit_number
+    and entity.surface == surface and entity.force == force) then entity = nil end
+  local position = entity and entity.position or target.position
+  UI.close(player)
+  player.set_controller { type = defines.controllers.remote, surface = surface, position = position }
+  if entity and entity.valid then player.centered_on = entity end
+end
+
 local function electricity_click(player, us, el)
   local tags, force = el.tags, ForceScope.force()
-  if ForceScope.view(player) ~= force or tags.force ~= force.index or tags.surface ~= sidx_for(player, us) then return end
   local action, parent = tags.ssk_electricity, el.parent
+  if action == "close_jump_flyout" then
+    if us.bal_jump and us.bal_jump.close == el then ElectricityCharts.close_jump(us) end
+    return
+  end
+  if ForceScope.view(player) ~= force or tags.force ~= force.index or tags.surface ~= sidx_for(player, us) then return end
   if action == "open_grid" then
     local state = us.tab_id == "cells" and us.cells
     local pane = state and content(player, "cells")
@@ -1292,19 +1435,55 @@ local function electricity_click(player, us, el)
     end
     return
   end
-  if us.tab_id ~= "balance" or us.bal_cell_capacity or us.bal_cell_entries then return end
-  if action == "jump_grid" then
-    if not el.enabled or not us.bal_electricity_selected then return end
-    local surface = game.surfaces[tags.surface]
-    local _, _, anchors = ElectricityBalance.networks(surface, force)
-    local target, position, pole = ElectricityBalance.jump_target(anchors[tags.anchor], surface)
-    if not target then return end
-    UI.close(player)
-    player.set_controller { type = defines.controllers.remote, surface = target, position = position }
-    if pole then player.centered_on = pole end
+  if us.tab_id ~= "balance" then return end
+  if action == "jump_target" then
+    local jump = us.bal_jump
+    local target = jump and parent == jump.list and jump.targets[tags.index]
+    if target then jump_to_grid_location(player, target, force) end
     return
   end
-  if action ~= "inspect" and action ~= "favorite" then return end
+  if action == "jump_grid" then
+    if not el.enabled or not (us.bal_electricity_selected or us.bal_cell_power_selected) then return end
+    local pane = content(player, "balance")
+    local modes = pane and pane.ssk_balance_split.ssk_balance_focus.ssk_balance_inspector_tabs
+    if not modes then return end
+    local surface = game.surfaces[tags.surface]
+    if us.bal_cell_power_selected then
+      if us.bal_mode ~= "history" then return end
+      local history = modes.ssk_history_panel.ssk_cell_power_history
+      while parent and parent ~= history do parent = parent.parent end
+      if not (history and parent) then return end
+      local _, _, anchors = ElectricityBalance.networks(surface, force)
+      local target, position, pole = ElectricityBalance.jump_target(anchors[tags.anchor], surface)
+      if target then
+        jump_to_grid_location(player, { surface = target, position = position,
+          entity = pole, unit_number = pole and pole.unit_number }, force)
+      end
+      return
+    end
+    local history = us.bal_mode == "history"
+    local panel = history and modes.ssk_history_panel or modes.ssk_balance_flow_panel
+    local toolbar = history and panel.ssk_history_toolbar or panel.ssk_electricity_toolbar
+    if not toolbar then return end
+    local actions = history and toolbar.ssk_history_controls.ssk_history_header or toolbar.ssk_electricity_actions
+    if el ~= (history and actions.ssk_history_electricity_jump or actions.ssk_electricity_jump) then return end
+    if ElectricityCharts.close_jump(us) then return end
+    local _, _, anchors = ElectricityBalance.networks(surface, force)
+    local targets, omitted = ElectricityBalance.jump_targets(anchors[tags.anchor], surface, force)
+    if #targets == 1 then
+      jump_to_grid_location(player, targets[1], force)
+    elseif #targets > 1 then
+      close_balance_settings(player, us)
+      ExportUI.close(window(player), player)
+      if close_chart_settings(us) then UI.refresh(player, false, false, true) end
+      if not el.valid then return end
+      local chart = history and SK.balance_state(us) or SK.electricity_state(us)
+      local view_h = tab_pane_height(us) - BALANCE_TAB_HEADER_HEIGHT - SK.toolbar_height(chart)
+      ElectricityCharts.open_jump(panel, us, el, targets, omitted, view_h)
+    end
+    return
+  end
+  if us.bal_cell_capacity or us.bal_cell_entries or (action ~= "inspect" and action ~= "favorite") then return end
   local pane = content(player, "balance")
   local split = pane and pane.ssk_balance_split
   local root = split and split.ssk_balance_table.ssk_bal_root
@@ -1421,6 +1600,7 @@ function UI.on_click(e)
       sync_scroll_thumbs(player)
     elseif r ~= "none" then
       local action = tags.ssk_sk
+      if action == "chart_settings" and chart.settings_open then ElectricityCharts.close_jump(us) end
       local graph_only = action == "zoom_in" or action == "zoom_out" or action == "zoom_fit"
         or action == "center_selection" or action == "reflow"
       refresh_material(player, chart, previous, false, graph_only)
@@ -1501,6 +1681,7 @@ function UI.on_click(e)
     ExportUI.close_copy(player, frame)
     if frame and not ExportUI.close(frame, player) then
       MaterialPicker.close(player)
+      ElectricityCharts.close_jump(us)
       close_balance_settings(player, us)
       if close_chart_settings(us) then UI.refresh(player, false, false, true) end
       ExportUI.open(frame, us, player)
@@ -1542,6 +1723,7 @@ function UI.on_click(e)
     local left = balance_left(player)
     if left and left.ssk_bal_root then
       if not close_balance_settings(player, us) then
+        ElectricityCharts.close_jump(us)
         SK.close_balance_overflow(player)
         us.bal_settings_open = true
         BalanceUI.settings(left, us)
@@ -1835,7 +2017,7 @@ function UI.on_checked(e)
   end
   local tags = e.element.tags
   local history_option = tags and tags.ssk_ui
-  if u0.tab_id == "balance" and (u0.bal_mode == "history" or u0.bal_mode == "cell_history")
+  if u0.tab_id == "balance" and u0.bal_mode == "history"
     and (history_option == "history_usage" or history_option == "history_zero") then
     if history_option == "history_usage" then u0.bal_usage_breakdown = e.element.state
     else u0.bal_history_from_zero = e.element.state end
@@ -1945,16 +2127,16 @@ function UI.on_tab_changed(e)
     local c = content(player, "balance")
     local split = c and c.ssk_balance_split
     if us.tab_id ~= "balance" or not split or f ~= split.ssk_balance_focus.ssk_balance_inspector_tabs then return false end
+    ElectricityCharts.close_jump(us)
+    local index = f.selected_tab_index
+    us.bal_mode = (index == 2 or (index == 3 and f.ssk_balance_cell_history_tab)) and "history" or "flow"
     if us.bal_electricity_selected then
-      us.bal_mode = f.selected_tab_index == 2 and "history" or "flow"
       close_chart_settings(us)
       clear_grid_inspector(player, f)
       UI.refresh(player, false, false, true)
       return true
     end
     HistoryUI.clear_hover(e.player_index)
-    us.bal_mode = f.selected_tab_index == 3 and f.ssk_balance_cell_history_tab and "cell_history"
-      or f.selected_tab_index == 2 and "history" or "flow"
     MaterialPicker.close(player)
     close_inspectors(player)
     close_balance_settings(player, us)
@@ -2023,7 +2205,7 @@ function UI.on_closed(e)
       return true
     end
     local us = ustate(player.index)
-    if close_balance_settings(player, us) then
+    if ElectricityCharts.close_jump(us) or close_balance_settings(player, us) then
       player.opened = e.element
       return true
     end

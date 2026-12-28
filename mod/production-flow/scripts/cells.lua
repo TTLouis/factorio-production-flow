@@ -1,5 +1,6 @@
 local PowerFlow = require("scripts.cell_power_flow")
 local Electricity = require("scripts.electricity")
+local ElectricityBalance = require("scripts.electricity_balance")
 local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Selection = require("shared.cell_selection")
@@ -151,9 +152,20 @@ end
 
 local storage_types = Selection.reserves
 
-function Cells.power_type(record)
+function Cells.power_type(record, grid_cache, internal_only)
   if record.type_override then return record.type_override end
-  if (record.generator_count or 0) > 0 then return "electricity" end
+  local generators = record.generator_count or 0
+  if generators > 0 and record.surface_index and next(record.power_members or {}) then
+    if not internal_only then
+      local _
+      _, internal_only = ElectricityBalance.cell_connections(record, grid_cache)
+    end
+    for unit in pairs(internal_only) do
+      local entity = record.power_members[unit]
+      if entity and Selection.generators[entity.type] then generators = generators - 1 end
+    end
+  end
+  if generators > 0 then return "electricity" end
   if (record.reserve_count or record.accumulator_count or 0) > 0 and not next(record.members or {}) then return "storage" end
   return "production"
 end
@@ -677,10 +689,17 @@ end
 
 -- Proposed subdivisions get their ports when first opened or applied, so an
 -- Shift-drag does not scan the boundary of every proposal at once.
+local function power_ports(record, members, power_members)
+  local _, internal_only = ElectricityBalance.cell_connections {
+    surface_index = record.surface_index, members = members, power_members = power_members,
+  }
+  return PowerFlow.ports(power_members, record.ports and record.ports.inputs, internal_only)
+end
+
 local function ensure_ports(draft, members, power_members)
   if draft.ports then return end
   local net, produced, rates, fuels, consumed = boundary_flows(members, {})
-  draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels, PowerFlow.ports(power_members))
+  draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels, power_ports(draft, members, power_members))
 end
 
 local function port_prototype(key)
@@ -756,7 +775,7 @@ end
 local function resolved_type(draft, vacant)
   local generators, reserves = power_counts(draft.power_members, vacant or draft_vacancies(draft))
   local kind = Cells.power_type { type_override = draft.type_override, generator_count = generators,
-    reserve_count = reserves, members = draft.members }
+    reserve_count = reserves, members = draft.members, power_members = draft.power_members, surface_index = draft.surface_index }
   return kind, generators
 end
 
@@ -784,7 +803,7 @@ function Cells.boundary(record, members, rates, fuels, power)
   if record.ports then return record.ports end
   local net, produced, _, fuels, consumed = boundary_flows(members or Cells.members(record), nil, rates, fuels)
   local ports = net_ports(net)
-  add_power_ports(ports, power or PowerFlow.ports(Cells.power_members(record)), produced, consumed, net, fuels)
+  add_power_ports(ports, power or power_ports(record, members, Cells.power_members(record)), produced, consumed, net, fuels)
   return ports
 end
 
@@ -1128,7 +1147,7 @@ function Cells.open(player, focus_side, focus_key)
     preview.style.maximal_width = 260
 
     local net, produced, rates, fuels, consumed = boundary_flows(members, draft.ports and draft.ports.inputs or {})
-    local power = PowerFlow.ports(power_members, draft.ports and draft.ports.inputs)
+    local power = power_ports(draft, members, power_members)
     local candidates = net_ports(net)
     local order = material_order(net, produced, rates, fuels)
     if not draft.ports then draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels, power) end
@@ -1250,7 +1269,7 @@ function Cells.open(player, focus_side, focus_key)
       empty.style.single_line = false
       empty.style.maximal_width = 340
     end
-    local shown = {}
+    local shown, grid_cache = {}, {}
     local function show_row(id, depth)
       if shown[id] then return end
       shown[id] = true
@@ -1262,7 +1281,7 @@ function Cells.open(player, focus_side, focus_key)
       local row = rows.add { type = "flow" }
       -- Same surface label as the Production Flow header's surface picker.
       local where = Su.rich(surface)
-      local name = Cells.power_type(record) == "electricity" and Cells.POWER_BADGE .. record.name or record.name
+      local name = Cells.power_type(record, grid_cache) == "electricity" and Cells.POWER_BADGE .. record.name or record.name
       local caption
       if power_count > 0 or next(record.power_members or {}) then
         caption = missing > 0 and Loc("elec-cell-row-missing", name, where, count + power_count, missing)
@@ -1720,10 +1739,10 @@ end
 
 local function refresh_suggested_ports(draft, members, power_members)
   local net, produced, rates, fuels, consumed = boundary_flows(members, {})
-  local power = PowerFlow.ports(power_members, draft.ports and draft.ports.inputs)
+  local power = power_ports(draft, members, power_members)
   if draft.id and draft.ports then
     if not next(power.net) or not draft.original then return end
-    local old_power = PowerFlow.ports(draft.original.power_members, draft.original.ports and draft.original.ports.inputs)
+    local old_power = power_ports(draft.original, draft.original.members, draft.original.power_members)
     local before, after = copy_ports(), copy_ports()
     add_power_ports(before, old_power, produced, consumed, net, fuels)
     add_power_ports(after, power, produced, consumed, net, fuels)

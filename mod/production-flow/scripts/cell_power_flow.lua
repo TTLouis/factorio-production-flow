@@ -206,10 +206,11 @@ local function describe(entity, measured, chosen, catalog)
   return stage
 end
 
-function Power.start_rates(members, measured, chosen, excluded)
+function Power.start_rates(members, measured, chosen, excluded, internal_only)
   return { members = members, units = sorted_keys(members or {}), measured = measured, chosen = chosen,
-    excluded = excluded, at = 1, stages = {}, ranks = {{}, {}, {}}, capacity = {{}, {}, {}},
-    rank = 3, stage_at = 1, demand = {}, upstream = {}, result = { inputs = {}, outputs = {}, fuels = {}, net = {} } }
+    excluded = excluded, internal_only = internal_only, at = 1, stages = {}, ranks = {{}, {}, {}}, capacity = {{}, {}, {}},
+    rank = 3, stage_at = 1, demand = {}, upstream = {}, result = { inputs = {}, outputs = {}, fuels = {}, net = {}, produced = {}, consumed = {}, factors = {}, estimated = {},
+      rated_w = 0, generated_w = 0, unmeasured = 0 } }
 end
 
 local function fuel_catalog()
@@ -240,14 +241,30 @@ local function infer_stage(work, stage)
 end
 
 local function sum_stage(result, stage)
+  result.factors[stage.unit] = stage.factor
+  local electric = stage.outputs[ELECTRICITY]
+  if electric then
+    result.rated_w = result.rated_w + electric.amount
+    if stage.evidence == "live" then
+      result.generated_w = result.generated_w + electric.amount * stage.factor
+    elseif stage.evidence == "rated" then
+      result.unmeasured = result.unmeasured + 1
+    end
+  end
   for key in pairs(stage.fuels) do result.fuels[key] = true end
   for key, flow in pairs(stage.inputs) do
+    local amount = flow.amount * stage.factor
+    if amount > 0 and stage.evidence == "rated" then result.estimated[key] = true end
     result.inputs[key] = true
-    result.net[key] = (result.net[key] or 0) - flow.amount * stage.factor
+    result.consumed[key] = (result.consumed[key] or 0) + amount
+    result.net[key] = (result.net[key] or 0) - amount
   end
   for key, flow in pairs(stage.outputs) do
+    local amount = flow.amount * stage.factor
+    if amount > 0 and stage.evidence == "rated" then result.estimated[key] = true end
     result.outputs[key] = true
-    result.net[key] = (result.net[key] or 0) + flow.amount * stage.factor
+    result.produced[key] = (result.produced[key] or 0) + amount
+    result.net[key] = (result.net[key] or 0) + amount
   end
 end
 
@@ -256,10 +273,12 @@ function Power.step_rates(work, limit)
     local unit = work.units[work.at]
     work.at, limit = work.at + 1, limit - 1
     local entity = work.members[unit]
-    if not (work.excluded and work.excluded[unit]) and entity.valid and stages[entity.type] then
+    if entity.valid and stages[entity.type] and not (work.excluded and work.excluded[unit])
+      and not (work.internal_only and work.internal_only[unit] and Selection.generators[entity.type]) then
       if not work.catalog and entity.prototype and entity.prototype.burner_prototype then work.catalog = fuel_catalog() end
       local stage = describe(entity, work.measured, work.chosen, work.catalog)
       if stage then
+        stage.unit = unit
         work.stages[#work.stages + 1] = stage
         if work.measured then
           local rank, key = work.ranks[stage.rank], stage.primary
@@ -300,8 +319,8 @@ function Power.step_rates(work, limit)
   return limit, work.result, work.stages
 end
 
-function Power.ports(members, chosen)
-  local _, result = Power.step_rates(Power.start_rates(members, false, chosen), math.huge)
+function Power.ports(members, chosen, internal_only)
+  local _, result = Power.step_rates(Power.start_rates(members, false, chosen, nil, internal_only), math.huge)
   return result
 end
 
@@ -405,8 +424,9 @@ function Power.finish_graph(graph)
   end
 end
 
-function Power.add_graph(graph, members, chosen, defer_format)
-  local _, _, stages_list = Power.step_rates(Power.start_rates(members, graph.mode == "measured", chosen), math.huge)
+function Power.add_graph(graph, members, chosen, defer_format, excluded, internal_only)
+  local _, _, stages_list = Power.step_rates(
+    Power.start_rates(members, graph.mode == "measured", chosen, excluded, internal_only), math.huge)
   if #stages_list == 0 then return end
   graph.power_flow = true
   local last_consumer = {}
@@ -437,6 +457,35 @@ function Power.add_graph(graph, members, chosen, defer_format)
     end
   end
   if not defer_format then Power.finish_graph(graph) end
+end
+
+function Power.cell_graph(key, flows, measured)
+  local graph = { nodes = {}, links = {}, power_flow = true, chart_zoom = true, fit_if_readable = true,
+    mode = measured and "measured" or "capacity",
+    empty = Loc("sankey-nothing-to-show-for-this-preset-scope") }
+  local material = material_node(graph, key, "cells")
+  material.tier = 2
+  if #flows == 0 then graph.nodes[material.key] = nil end
+  local function add_cell(flow, side, tier, amount)
+    if amount <= 0 then return end
+    local id = "recipe/cell-" .. flow.id .. "#" .. side
+    local node = { key = id, kind = "recipe", tier = tier, caption = flow.name,
+      cell_name = flow.name .. " · " .. Electricity.watts(amount), is_cell = true,
+      prod = 0, cons = 0, loops = {}, contrib = {}, rate_line = rate(key, amount, true),
+      tooltip = Loc.join(flow.name, " #", flow.id, "\n", rate(key, amount)) }
+    graph.nodes[id] = node
+    local from, to = node, material
+    if tier == 3 then from, to = material, node end
+    local evidence = measured and (flow.estimated and "rated" or "derived") or "capacity"
+    add_link(graph, from, to, key, { amount = amount, watts = amount }, { factor = 1, evidence = evidence })
+    if tier == 1 then node.prod = amount / MW else node.cons = amount / MW end
+  end
+  for _, flow in ipairs(flows) do
+    add_cell(flow, "production", 1, flow.prod)
+    add_cell(flow, "consumption", 3, flow.cons)
+  end
+  Power.finish_graph(graph)
+  return graph
 end
 
 return Power

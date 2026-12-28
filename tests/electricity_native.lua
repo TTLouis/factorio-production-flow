@@ -161,6 +161,11 @@ local function build_matrix(player, fixture)
   -- This substation is beyond the healthy grid's wire reach. Daylight alone
   -- supplies the new grid, and the radars keep drawing after recipes finish.
   local pole = spawn(player, "substation", 23, -15)
+  -- Both original grids extend beyond the hybrid footprint. Keep them
+  -- external even though the cell includes equipment on both grids.
+  spawn(player, "substation", 30, -23)
+  spawn(player, "substation", 6, 19)
+  spawn(player, "substation", 6, 30)
   local solar = spawn(player, "solar-panel", 17.5, -20.5)
   local assembler_two = spawn(player, "assembling-machine-2", 17.5, -10.5)
   local assembler_three = spawn(player, "assembling-machine-3", 17.5, -15.5)
@@ -171,6 +176,7 @@ local function build_matrix(player, fixture)
   for _, position in ipairs({{22.5, -20.5}, {27.5, -20.5}, {27.5, -15.5}, {27.5, -10.5}}) do
     spawn(player, "radar", position[1], position[2])
   end
+  local steam_engine = spawn(player, "steam-engine", 24.5, -6)
 
   local equipment = {fixture.assembler, fixture.reactor, fixture.pipe, fixture.exchanger,
     fixture.tank, fixture.turbine, fixture.accumulator, solar, assembler_two, assembler_three, furnace}
@@ -184,7 +190,7 @@ local function build_matrix(player, fixture)
   }) do
     equipment[#equipment + 1] = spawn(player, spec[1], spec[2], spec[3])
   end
-  return {pole = pole, equipment = equipment, start = game.tick}
+  return {pole = pole, solar = solar, steam_engine = steam_engine, equipment = equipment, start = game.tick}
 end
 
 local function near(actual, expected, label)
@@ -268,8 +274,9 @@ local function balance_option(player, balance, option, index)
   event(player, "on_gui_selection_state_changed", picker)
 end
 
-local function electricity_group(player, balance)
-  for index, group in pairs(storage.ui[player.index].bal_group_ids or {}) do
+local function electricity_group(player, balance, prefix)
+  local ids = storage.ui[player.index][(prefix or "bal_") .. "group_ids"]
+  for index, group in pairs(ids or {}) do
     if group == "production-flow-electricity" then
       balance_option(player, balance, "bal_group", index)
       return
@@ -775,7 +782,7 @@ local function deficit_grid(player, ElectricityBalance, fixture)
   local _, by_subnet = ElectricityBalance.networks(player.surface, player.force)
   local deficit = assert(by_subnet[fixture.matrix.pole.electric_network.id])
   local healthy = assert(by_subnet[fixture.pole.electric_network.id])
-  assert(deficit.network ~= healthy.network and deficit.generated_w > 0
+  assert(deficit.id ~= healthy.id and deficit.generated_w > 0
     and deficit.satisfaction > 0 and deficit.satisfaction < 0.5,
     "Expected a separate grid with live solar generation and substantial unmet demand")
   return deficit, healthy
@@ -799,13 +806,43 @@ local function check_deficit_balance(player, balance, grid)
   end), "The selected deficit grid must show its red deficit percentage")
 end
 
+local function open_grid_locator(player, panel, button_name, name)
+  local button = assert(named(panel, button_name))
+  event(player, "on_gui_click", button)
+  local flyout = assert(named(panel, "ssk_electricity_jump_flyout"))
+  assert(button.toggled and find(flyout, function(el) return el.tags.ssk_electricity == "close_jump_flyout" end))
+  assert(find(flyout, function(el) return el.tags.ssk_electricity == "jump_target" and el.tags.index == 3 end),
+    "The locator must list the landmark and the two generator locations")
+  capture(player, name)
+end
+
+local function jump_to_matrix_generator(player, UI, panel, generator, index)
+  local flyout = assert(named(panel, "ssk_electricity_jump_flyout"))
+  local row = assert(find(flyout, function(el)
+    return el.tags.ssk_electricity == "jump_target" and el.tags.index == index
+  end))
+  local controller, character, position = player.controller_type, player.character, generator.position
+  UI.refresh(player, true)
+  assert(flyout.valid and row.valid, "A live refresh should preserve the native locator row")
+  event(player, "on_gui_click", row)
+  assert(not UI.is_open(player) and not flyout.valid and player.controller_type == defines.controllers.remote
+    and player.surface == generator.surface and player.centered_on == generator
+    and player.position.x == position.x and player.position.y == position.y,
+    "The locator must close the window and center remote view on the exact generator")
+  player.set_controller{type = controller, character = character}
+  UI.open(player)
+end
+
 local function check_overflow_power(player, ElectricityBalance, fixture)
   local matrix = fixture.matrix
   local record = storage.production_cells.records[matrix.cell]
   local deficit, healthy = deficit_grid(player, ElectricityBalance, fixture)
   local grids = ElectricityBalance.cell_grids(record, player.surface, player.force)
   local anchors = {}
-  for _, row in ipairs(grids) do anchors[row.anchor] = true end
+  for _, row in ipairs(grids) do
+    assert(not row.internal, "The hybrid fixture's grids must remain external")
+    anchors[row.anchor] = true
+  end
   assert(#grids == 2 and anchors[deficit.anchor] and anchors[healthy.anchor],
     "The hybrid cell must belong to the healthy and deficit grids")
   local body, _, cards = check_power_overview(player)
@@ -828,6 +865,84 @@ local function check_overflow_power(player, ElectricityBalance, fixture)
     requested_w = deficit.requested_w, delivered_w = deficit.delivered_w, body_height = body.style.minimal_height,
     equipment = #matrix.equipment, card_width = cards.ssk_power_generation.style.minimal_width,
     storage_scroll_policy = cards.ssk_power_storage.ssk_power_card_scroll.vertical_scroll_policy})
+end
+
+local function add_bootstrap_grid(player, UI, fixture)
+  local pole = spawn(player, "small-electric-pole", -22.5, -2.5)
+  local left = spawn(player, "solar-panel", -25.5, -2.5)
+  local right = spawn(player, "solar-panel", -19.5, -2.5)
+  local pump = spawn(player, "pump", -22.5, -4.5)
+  fixture.bootstrap = { pole = pole, generators = {left, right}, pump = pump }
+  local cell = select_cell(player, UI, fixture.plant, "flow")
+  local edit = assert(find(cell.ssk_cell_sidebar, function(el)
+    return el.tags.ssk_ui == "cell_edit" and el.tags.cell_id == fixture.plant
+  end), "Missing edit button for plant cell")
+  event(player, "on_gui_click", edit)
+  click(player, player.gui.screen.ssk_cells, "ssk_cell", "add")
+  script.get_event_handler(defines.events.on_player_selected_area) {
+    player_index = player.index, item = Selection.tool, surface = player.surface, entities = {left, right},
+  }
+  assert(save_cell(player, "Steam power plant") == fixture.plant)
+end
+
+local function check_internal_plant(player, Electricity, ElectricityBalance, fixture)
+  local plant, setup = storage.production_cells.records[fixture.plant], fixture.bootstrap
+  local sub = assert(setup.pole.electric_network)
+  assert(sub.id ~= fixture.pole.electric_network.id, "The pump grid must be isolated")
+  assert(setup.pump.electric_network and setup.pump.electric_network.id == sub.id)
+  local grids, excluded = ElectricityBalance.cell_grids(plant, player.surface, player.force)
+  local internal, external
+  for _, row in ipairs(grids) do
+    if row.internal then internal = row else external = row end
+  end
+  assert(#grids == 2 and internal and internal.id == sub.id and external,
+    "The pump grid must be internal: sub=" .. tostring(sub.id) .. " grids=" .. serpent.line(grids))
+  for _, generator in ipairs(setup.generators) do
+    assert(plant.power_members[generator.unit_number] == generator and excluded[generator.unit_number])
+  end
+  local metrics = Electricity.cell(plant)
+  assert(metrics.internal_generator_count == 2 and metrics.generator_count == 1 and metrics.unmeasured_generators == 0)
+  near(metrics.generated_w, fixture.turbine.energy_generated_last_tick * 60, "Bootstrap plant external generation")
+  near(metrics.capacity_w, fixture.turbine.prototype.get_max_energy_production(fixture.turbine.quality) * 60,
+    "Bootstrap plant external capacity")
+  local body = check_power_view(player)
+  local badge = find(body, function(el) return el.type == "label" and contains(el.caption, {"elec-power-grid-internal"}) end)
+  assert(badge and badge.tooltip[1] == "production-flow.elec-power-grid-internal-tip")
+  assert(find(body, function(el)
+    return el.tags.ssk_electricity == "open_grid" and el.tags.anchor == internal.anchor
+  end), "Internal grids still link to Balance")
+end
+
+local function choose_cell_balance(player, option, prefix, cell)
+  local balance = main_tab(player, "balance")
+  click(player, balance, "ssk_ui", "bal_settings")
+  local checkbox = assert(find(balance, function(el) return el.type == "checkbox" and el.tags.ssk_ui == option end))
+  checkbox.state = true
+  event(player, "on_gui_checked_state_changed", checkbox)
+  local full = assert(find(balance, function(el) return el.type == "checkbox" and el.tags.ssk_ui == "bal_cell_full_speed" end))
+  if full.state then
+    full.state = false
+    event(player, "on_gui_checked_state_changed", full)
+  end
+  click(player, balance, "ssk_ui", "bal_settings")
+  electricity_group(player, balance, prefix)
+  local button = assert(find(balance_list(balance), function(el)
+    return el.name == "ssk_bal_inspect" and el.tags.key == "electricity/power" and (not cell or el.tags.cell_id == cell)
+  end))
+  event(player, "on_gui_click", button)
+  local tabs = balance_inspector(balance).ssk_balance_inspector_tabs
+  assert(#tabs.tabs == 2 and tabs.tabs[1].tab.caption[1] == "production-flow.help-flow"
+    and tabs.tabs[2].tab.caption[1] == "production-flow.help-history")
+  select_tab(player, tabs, {"flow", "history"}, "flow")
+  return tabs
+end
+
+local function check_power_inspector(tabs, cell)
+  local panel = tabs.ssk_balance_flow_panel
+  local plot = assert(panel.ssk_cell_power_plot)
+  assert(named(plot, "ssk_canvas") and named(panel.ssk_cell_power_header, "ssk_zoom"))
+  local jump = panel.ssk_cell_power_header.ssk_material_heading.ssk_jump_to_cells
+  if cell then assert(jump and jump.enabled and jump.tags.cell_id == cell) end
 end
 
 function Test.tick(UI, Electricity, ElectricityBalance, options)
@@ -1018,6 +1133,14 @@ function Test.tick(UI, Electricity, ElectricityBalance, options)
       return el.type == "sprite-button" and el.sprite == "entity/solar-panel" and el.tags.electricity
     end), "The deficit Flow must show the solar panel supplying the load")
     capture(player, "balance-deficit")
+    fixture.phase = "matrix-flow-locator"
+  elseif phase == "matrix-flow-locator" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    open_grid_locator(player, tabs.ssk_balance_flow_panel, "ssk_electricity_jump", "balance-electricity-jump-flyout")
+    fixture.phase = "matrix-flow-jump"
+  elseif phase == "matrix-flow-jump" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    jump_to_matrix_generator(player, UI, tabs.ssk_balance_flow_panel, fixture.matrix.solar, 2)
     fixture.phase = "matrix-show-history"
   elseif phase == "matrix-show-history" then
     local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
@@ -1032,6 +1155,14 @@ function Test.tick(UI, Electricity, ElectricityBalance, options)
         "Missing sampled deficit History in " .. name)
     end
     capture(player, "balance-deficit-history")
+    fixture.phase = "matrix-history-locator"
+  elseif phase == "matrix-history-locator" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    open_grid_locator(player, tabs.ssk_history_panel, "ssk_history_electricity_jump", "balance-electricity-history-jump-flyout")
+    fixture.phase = "matrix-history-jump"
+  elseif phase == "matrix-history-jump" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    jump_to_matrix_generator(player, UI, tabs.ssk_history_panel, fixture.matrix.steam_engine, 3)
     fixture.phase = "matrix-cell"
   elseif phase == "matrix-cell" then
     local matrix = fixture.matrix
@@ -1048,6 +1179,67 @@ function Test.tick(UI, Electricity, ElectricityBalance, options)
   elseif phase == "matrix-power" then
     check_overflow_power(player, ElectricityBalance, fixture)
     capture(player, "power-deficit-overflow")
+    fixture.phase = "build-bootstrap"
+  elseif phase == "build-bootstrap" then
+    add_bootstrap_grid(player, UI, fixture)
+    fixture.start = game.tick
+    fixture.phase = "show-bootstrap-power"
+  elseif phase == "show-bootstrap-power" then
+    if game.tick < fixture.start + 120 then return end
+    select_cell(player, UI, fixture.plant, "power")
+    fixture.phase = "bootstrap-power"
+  elseif phase == "bootstrap-power" then
+    check_internal_plant(player, Electricity, ElectricityBalance, fixture)
+    capture(player, "power-internal-grid")
+    fixture.phase = "show-bootstrap-flow"
+  elseif phase == "show-bootstrap-flow" then
+    cells_tab(player, "flow")
+    fixture.phase = "bootstrap-flow"
+  elseif phase == "bootstrap-flow" then
+    local root = cells_tab(player, "flow")
+    local chart = assert(named(root.ssk_cell_views.ssk_cell_chart, "ssk_canvas"))
+    assert(find(chart, function(el) return el.tags.ssk_rate == "electricity/power#power-output" end))
+    assert(not find(chart, function(el) return el.type == "sprite-button" and el.sprite == "entity/solar-panel" end))
+    capture(player, "flow-internal-grid")
+    fixture.phase = "show-cell-machines"
+  elseif phase == "show-cell-machines" then
+    choose_cell_balance(player, "bal_cell_capacity", "bal_cell_")
+    fixture.phase = "cell-machines"
+  elseif phase == "cell-machines" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    check_power_inspector(tabs)
+    capture(player, "balance-cell-machines-electricity")
+    fixture.phase = "cell-machines-history"
+  elseif phase == "cell-machines-history" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    select_tab(player, tabs, {"flow", "history"}, "history")
+    assert(tabs.ssk_history_panel.ssk_cell_power_history.ssk_history_toolbar)
+    fixture.phase = "show-cell-entries"
+  elseif phase == "show-cell-entries" then
+    choose_cell_balance(player, "bal_cell_entries", "bal_entries_", fixture.plant)
+    fixture.phase = "cell-entries"
+  elseif phase == "cell-entries" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    check_power_inspector(tabs, fixture.plant)
+    capture(player, "balance-cell-entries-electricity")
+    fixture.phase = "cell-entry-history"
+  elseif phase == "cell-entry-history" then
+    local tabs = balance_inspector(main_tab(player, "balance")).ssk_balance_inspector_tabs
+    select_tab(player, tabs, {"flow", "history"}, "history")
+    local legacy_tab = tabs.add {type = "tab", name = "ssk_balance_cell_history_tab"}
+    local legacy_panel = tabs.add {type = "frame", name = "ssk_balance_cell_history_panel"}
+    tabs.add_tab(legacy_tab, legacy_panel)
+    tabs.selected_tab_index, storage.ui[player.index].bal_mode = 3, "cell_history"
+    UI.refresh(player)
+    assert(storage.ui[player.index].bal_mode == "history" and tabs.selected_tab_index == 2)
+    assert(#tabs.tabs == 2 and not legacy_tab.valid and not legacy_panel.valid)
+    assert(tabs.ssk_balance_history_tab.tooltip[1] == "production-flow.balance-cell-history-help")
+    local panel = tabs.ssk_history_panel
+    assert(panel.ssk_cell_power_history.ssk_history_toolbar)
+    local jump = panel.ssk_cell_power_header.ssk_material_heading.ssk_jump_to_cells
+    assert(jump.enabled and jump.tags.cell_id == fixture.plant)
+    event(player, "on_gui_click", jump)
+    assert(storage.ui[player.index].tab_id == "cells" and storage.ui[player.index].cells.selected == fixture.plant)
     fixture.phase = "finish"
   elseif phase == "finish" then
     log("ELECTRICITY NATIVE PASS " .. (baseline and "baseline" or "final"))

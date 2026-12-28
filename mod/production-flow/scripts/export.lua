@@ -77,7 +77,7 @@ end
 local function chart_source(us)
   if us.tab_id == "sankey" then return us end
   if us.tab_id == "focus" then return SK.focus_state(us) end
-  if us.tab_id == "balance" and not us.bal_electricity_selected and (us.bal_mode or "flow") == "flow" then
+  if us.tab_id == "balance" and not (us.bal_electricity_selected or us.bal_cell_power_selected) and (us.bal_mode or "flow") == "flow" then
     return SK.balance_state(us)
   end
   if us.tab_id == "cells" and us.cells and us.cells.chart and (us.cells.view or "flow") == "flow" then return us.cells.chart end
@@ -157,8 +157,8 @@ function Export.options(us)
   local ready = source ~= nil and (source.view ~= "focus" or source.focus ~= nil)
   add("chart", PICTURE, Loc("export-chart"), ready, source and Loc("export-pick-material") or Loc("export-no-chart"))
   if us.tab_id == "balance" then
-    local grid = us.bal_electricity_selected
-    if us.bal_mode == "history" or us.bal_mode == "cell_history" then
+    local grid = us.bal_electricity_selected or us.bal_cell_power_selected
+    if us.bal_mode == "history" then
       local has_material = not grid and us.bal_fx ~= nil and us.bal_fx.focus ~= nil
       add("history", TABLE, Loc("export-history-data"), has_material, grid and Loc("export-no-data") or Loc("export-pick-material"))
     else
@@ -569,8 +569,9 @@ end
 local function table_data(player, us, source)
   if source == "balance" then return Csv.balance(player, us) end
   if source == "history" then
-    local record = us.bal_mode == "cell_history" and us.bal_entry_cell_id
-      and ForceScope.data().production_cells.records[us.bal_entry_cell_id] or nil
+    local id = us.bal_cell_entries and us.bal_history_cell_id
+    local cells = id and ForceScope.data().production_cells
+    local record = cells and cells.records[id] or nil
     return Csv.history(us, us.bal_fx.focus, record)
   end
   if source == "trains" then return Csv.trains(us) end

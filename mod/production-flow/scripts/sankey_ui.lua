@@ -4061,16 +4061,17 @@ function SK.balance_state(us)
   local fx = us.bal_fx
   fx.period, fx.sidx = us.period, us.sidx
   if fx.show_labels == nil then fx.show_labels = true end
-  MaterialPicker.sanitize_state(fx)
+  MaterialPicker.sanitize_state(fx, us.bal_cell_capacity or us.bal_cell_entries)
   return fx
 end
 
-function SK.electricity_state(us)
-  if not us.bal_elec_fx then
-    us.bal_elec_fx = { view = "detail", heights = "sqrt", lines = "curves", renderer = us.renderer,
+function SK.electricity_state(us, cell_power)
+  local field = cell_power and "bal_cell_power_fx" or "bal_elec_fx"
+  if not us[field] then
+    us[field] = { view = "detail", heights = "sqrt", lines = "curves", renderer = us.renderer,
       live = true, show_labels = true, is_cell_chart = true, is_electricity_chart = true }
   end
-  local fx = us.bal_elec_fx
+  local fx = us[field]
   fx.period, fx.sidx = us.period, us.sidx
   return fx
 end

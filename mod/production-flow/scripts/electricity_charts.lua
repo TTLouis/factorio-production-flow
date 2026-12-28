@@ -18,6 +18,75 @@ local HISTORY_REFRESH_TICKS = 180
 local ICON = "tooltip-category-electricity"
 local CATEGORIES = { "output", "input", "storage" }
 
+function Charts.close_jump(us)
+  local jump = us.bal_jump
+  if not jump then return false end
+  us.bal_jump = nil
+  if jump.button.valid then jump.button.toggled = false end
+  if jump.frame.valid then jump.frame.destroy() end
+  return true
+end
+
+function Charts.open_jump(panel, us, button, targets, omitted, view_h)
+  local width = math.min(340, us.bal_chart_w - 24)
+  local max_list_h = math.max(84, math.min(8 * 28, view_h - 104))
+  local rows_h = (#targets + (omitted > 0 and 1 or 0)) * 28
+  local list_h = math.min(max_list_h, rows_h)
+  local scrolls = rows_h > list_h
+  -- Keep the overlay beside the plot so a live redraw can replace its contents.
+  local frame = panel.add { type = "frame", name = "ssk_electricity_jump_flyout", style = "frame",
+    direction = "vertical" }
+  local title = frame.add { type = "flow", direction = "horizontal" }
+  title.style.vertical_align, title.style.height, title.style.bottom_margin = "center", 24, 8
+  title.add { type = "label", style = "frame_title", caption = Loc("elec-grid-jump-flyout-title"),
+    ignored_by_interaction = true }
+  title.add { type = "empty-widget", ignored_by_interaction = true }.style.horizontally_stretchable = true
+  local close = title.add { type = "sprite-button", style = "frame_action_button", sprite = "utility/close",
+    tooltip = Loc("help-close"), tags = { ssk_electricity = "close_jump_flyout" } }
+  local inner = frame.add { type = "frame", style = "inside_shallow_frame_with_padding", direction = "vertical" }
+  inner.style.horizontally_stretchable = true
+  local deep = inner.add { type = "frame", style = "inside_deep_frame", direction = "vertical" }
+  deep.style.padding, deep.style.horizontally_stretchable = 0, true
+  local scroll = deep.add { type = "scroll-pane", name = "ssk_electricity_jump_scroll", style = "naked_scroll_pane",
+    horizontal_scroll_policy = "never", vertical_scroll_policy = scrolls and "auto" or "dont-show-but-allow-scrolling" }
+  scroll.style.height, scroll.style.horizontally_stretchable = list_h, true
+  local list = scroll.add { type = "flow", direction = "vertical" }
+  -- The outer frame has 8 px side insets, the shallow frame has 12 px padding.
+  local row_w = width - 2 * (8 + 12) - (scrolls and 12 or 0)
+  list.style.vertical_spacing, list.style.horizontally_stretchable, list.style.width = 0, true, row_w
+  local tags = button.tags
+  for i, target in ipairs(targets) do
+    local caption, tooltip
+    if target.kind == "landmark" then
+      local icon_tag = target.entity and target.entity.valid and target.entity.name
+        and ("[entity=" .. target.entity.name .. "] ") or ("[img=" .. ICON .. "] ")
+      caption = Loc.join(icon_tag, target.caption)
+      tooltip = target.entity and Loc("elec-grid-jump-flyout-landmark-tip", target.caption)
+        or Loc("elec-grid-jump")
+    else
+      local name = Loc.join("[entity=", target.entity_name, "] ", target.caption)
+      local x, y = math.floor(target.x), math.floor(target.y)
+      caption = target.count == 1 and Loc("elec-grid-jump-flyout-generator", name, x, y)
+        or Loc("elec-grid-jump-flyout-cluster", name, target.count, x, y)
+      tooltip = Loc("elec-grid-jump-flyout-generator-tip", target.caption, target.count, target.x, target.y)
+    end
+    local row = list.add { type = "button", style = "list_box_item", caption = caption, tooltip = tooltip,
+      tags = { ssk_electricity = "jump_target", index = i, surface = tags.surface, force = tags.force, anchor = tags.anchor } }
+    row.style.width, row.style.height, row.style.horizontally_stretchable = row_w, 28, true
+  end
+  if omitted > 0 then
+    local note = list.add { type = "label", style = "grey_label", caption = Loc("elec-grid-jump-flyout-omitted", omitted) }
+    note.style.height, note.style.maximal_width, note.style.single_line = 28, row_w, true
+  end
+  local height = 4 + 24 + 8 + 4 + 24 + list_h + 16
+  local top = -view_h + 8
+  frame.style.width, frame.style.height, frame.style.bottom_padding = width, height, 16
+  frame.style.left_margin = math.max(0, us.bal_chart_w - width - 24)
+  frame.style.top_margin, frame.style.bottom_margin = top, -(top + height)
+  button.toggled = true
+  us.bal_jump = { frame = frame, button = button, close = close, list = list, targets = targets }
+end
+
 local function prototype(name)
   return prototypes and prototypes.entity[name]
 end
@@ -387,7 +456,7 @@ function Charts.fill_history(player, panel, us, grid, width, height, toolbar_hei
   local period = us.period or 600
   local stats, precision, empty = statistics(grid, period)
   local scope = stats and scope_key(player, us, grid)
-  local jump = ElectricityBalance.jump_state(grid, us.sidx, us.observed_force or player.force)
+  local jump = ElectricityBalance.jump_state(grid, us.sidx, us.observed_force or player.force, us.jump_landmark_only)
   local old = panel.tags.ssk_electricity_history
   local now = game.tick
   local zero, usage = us.bal_history_from_zero == true, us.bal_usage_breakdown ~= false
@@ -401,6 +470,7 @@ function Charts.fill_history(player, panel, us, grid, width, height, toolbar_hei
     return
   end
   if old and not same_size then
+    Charts.close_jump(us)
     HistoryUI.clear_hover(player.index)
     panel.clear()
   end
@@ -420,6 +490,7 @@ function Charts.fill_flow(player, panel, us, grid, width, height, full, only_aut
   local toolbar = panel.ssk_electricity_toolbar
   local plot = panel.ssk_electricity_plot
   if not toolbar then
+    Charts.close_jump(us)
     panel.clear()
     toolbar = panel.add { type = "frame", name = "ssk_electricity_toolbar",
       style = "subheader_frame", direction = "horizontal" }

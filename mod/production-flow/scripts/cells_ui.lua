@@ -516,19 +516,12 @@ local function fill_trail(trail, state, cell_name)
   trail.visible = #ids > 0
 end
 
-local function fill_power(panel, state, record, cell_name, editable, width, height)
+local function fill_power(panel, state, record, cell_name, editable, width, height, grids, internal_only)
   local title = panel.ssk_cell_power_bar.ssk_cell_power_title
   local trail, heading = title.ssk_cell_trail, title.ssk_cell_heading
   fill_trail(trail, state, cell_name)
   heading.caption = cell_name(record.id)
   heading.style.left_padding = trail.visible and 0 or 8
-  local kind = Cells.power_type(record)
-  if (record.generator_count or 0) > 0 then
-    kind = (record.electric_count or 0) > 0 and "hybrid" or "electricity"
-  end
-  title.ssk_cell_power_type.caption = Loc(kind == "hybrid" and "elec-power-hybrid"
-    or kind == "electricity" and "elec-cell-type-electricity"
-    or kind == "storage" and "elec-cell-type-storage" or "elec-cell-type-production")
   title.ssk_cell_power_edit_subdivide.enabled = editable
   title.ssk_cell_power_delete.enabled = editable
 
@@ -543,11 +536,17 @@ local function fill_power(panel, state, record, cell_name, editable, width, heig
   end
   local cards_parent = left_w and body.ssk_cell_power_cards or body.ssk_cell_power_stack
   local preview = left_w and body.ssk_cell_power_preview or cards_parent.ssk_cell_power_preview
-  local grids = ElectricityBalance.cell_grids(record, game.surfaces[record.surface_index], ForceScope.force())
   local stacked_height = not left_w and preview_h + POWER_STACK_GAP or nil
   local stack_inset = left_w and 0 or 2 * POWER_STACK_PADDING
-  local _, cards_width = Electricity.render_cell(cards_parent, record, left_w or width - stack_inset, grids,
-    body_height - stack_inset, stacked_height)
+  local metrics, cards_width = Electricity.render_cell(cards_parent, record, left_w or width - stack_inset, grids,
+    body_height - stack_inset, stacked_height, internal_only)
+  local kind = Cells.power_type(record, nil, internal_only)
+  if metrics.generator_count > 0 then
+    kind = (record.electric_count or 0) > 0 and "hybrid" or "electricity"
+  end
+  title.ssk_cell_power_type.caption = Loc(kind == "hybrid" and "elec-power-hybrid"
+    or kind == "electricity" and "elec-cell-type-electricity"
+    or kind == "storage" and "elec-cell-type-storage" or "elec-cell-type-production")
   local preview_w = left_w and width - POWER_COLUMN_GAP - left_w or cards_width
   local body_tags = body.tags
   if body_tags.cell ~= record.id then
@@ -801,14 +800,28 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
   local ids = Flow.scope_ids(state.sidx, state.scope)
   local child_ids = record and Flow.scope_ids(state.sidx, record.id)
   local parent = child_ids and #child_ids > 0 and record or nil
+  local grid_cache, selected_grids, selected_internal = {}
+  local function selected_connections()
+    if not selected_grids then
+      selected_grids, selected_internal = ElectricityBalance.cell_connections(record, grid_cache)
+    end
+    return selected_grids, selected_internal
+  end
   local has_power = not state.tutorial_preview and Cells.has_power_tab(record)
   UI.sanitize_view(state)
   if state.view ~= "power" then state.defaulted_power = nil end
   local selection = state.selected or false
   if state.power_selection ~= selection then
     if not state.view or state.defaulted_power then
-      local start_power = has_power and not parent and record
-        and (Cells.power_type(record) ~= "production" or not next(record.members))
+      local start_power
+      if has_power and not parent then
+        local internal
+        if (record.generator_count or 0) > 0 and next(record.members) then
+          local _
+          _, internal = selected_connections()
+        end
+        start_power = not next(record.members) or Cells.power_type(record, grid_cache, internal) ~= "production"
+      end
       state.view = start_power and "power" or nil
       state.defaulted_power = start_power or nil
     end
@@ -996,7 +1009,7 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
       icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
     end
     if icon then return "[img=" .. icon .. "] " end
-    return Cells.power_type(record) == "electricity" and Cells.POWER_BADGE or ""
+    return Cells.power_type(record, grid_cache) == "electricity" and Cells.POWER_BADGE or ""
   end
   local function add_cell_name(id, missing, has_children, favourite)
     local name = (missing and "[img=utility/warning_icon] " or "") .. sidebar_icon(records[id]) .. cell_name(id)
@@ -1011,7 +1024,7 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
   if state.scope then
     local name = cell_name(state.scope)
     local record = records[state.scope]
-    if Cells.power_type(record) == "electricity" then name = sidebar_icon(record) .. name end
+    if Cells.power_type(record, grid_cache) == "electricity" then name = sidebar_icon(record) .. name end
     items[#items + 1] = Loc("cells-whole-named", name)
     nav[#nav + 1] = { id = state.scope, whole = true }
     signature[#signature + 1] = "whole" .. name
@@ -1132,7 +1145,7 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
   if state.view == "power" then
     local power = views.ssk_cell_power
     power.style.width, power.style.height = view_width, view_height
-    fill_power(power, state, record, cell_name, editable, content_width, content_height)
+    fill_power(power, state, record, cell_name, editable, content_width, content_height, selected_connections())
     state.rendered_selection = false
     return
   end

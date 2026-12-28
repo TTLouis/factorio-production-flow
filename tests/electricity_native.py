@@ -18,7 +18,10 @@ COMMON_SHOTS = ("balance", "ordinary-cell-flow", "ordinary-cell-editor")
 POWER_SHOTS = ("ordinary-cell-power", "balance-electricity-network", "plant-editor",
                "generator-only-power", "generator-only-flow", "balance-electricity-starred-problems",
                "balance-electricity-history-1m")
-MATRIX_SHOTS = ("balance-deficit", "balance-deficit-history", "power-deficit-overflow")
+MATRIX_SHOTS = ("balance-deficit", "balance-deficit-history", "power-deficit-overflow",
+                "power-internal-grid", "flow-internal-grid", "balance-cell-machines-electricity",
+                "balance-cell-entries-electricity", "balance-electricity-jump-flyout",
+                "balance-electricity-history-jump-flyout")
 HOOK = "  ForceScope.each(tick_team, e.tick)"
 
 
@@ -52,7 +55,7 @@ def main():
     parser.add_argument("--locale", default="en", help="Factorio client locale (default: en)")
     parser.add_argument("--ui-scale", type=float, default=1.0, help="Manual UI scale (default: 1.0)")
     parser.add_argument("--scenario", choices=("default", "matrix"), default="default",
-                        help="Add Balance deficit and Cells Power overflow captures with matrix")
+                        help="Add Balance deficit, map locator, and Cells Power overflow captures with matrix")
     args = parser.parse_args()
     if not re.fullmatch(r"[a-zA-Z]{2,3}(?:-[a-zA-Z0-9]+)*", args.locale):
         parser.error("--locale must be a Factorio locale code such as en, ru or zh-CN")

@@ -165,9 +165,9 @@ local nauvis = { index = 1, name = "nauvis" }
 nauvis.find_entities_filtered = function(filter)
   local t, allowed = {}, {}
   if type(filter.type)=="table" then for _,name in ipairs(filter.type) do allowed[name]=true end
-  else allowed[filter.type]=true end
+  elseif filter.type then allowed[filter.type]=true end
   for _,list in ipairs({machines,MOCK_CHESTS}) do for _,e in ipairs(list) do
-    if e.valid and e.surface==nauvis and allowed[e.type] then t[#t+1]=e end
+    if e.valid and e.surface==nauvis and (not filter.type or allowed[e.type]) then t[#t+1]=e end
   end end
   return t
 end

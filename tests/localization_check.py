@@ -144,6 +144,8 @@ def raw_text_errors(source, name="source"):
         if name == "data.lua" and (value in ("PAGEUP", "PAGEDOWN") or
                                    re.fullmatch(r"SHIFT \+ mouse-wheel-(?:up|down)", value)):
             continue
+        if name.endswith("export_csv.lua") and value == "W":
+            continue  # Stable CSV unit code.
         if name.endswith("export_json.lua") and value in ("Production Flow", "TTLouis"):
             continue  # Stable generator metadata.
         if name.endswith("export_sankeymatic.lua") and value == "Generated from Production Flow by TTLouis":

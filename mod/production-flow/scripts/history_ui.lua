@@ -696,7 +696,7 @@ function H.update_electricity_live(panel, tooltip, live, stock_note, jump)
       index = header.ssk_history_from_zero.get_index_in_parent(), style = "tool_button", sprite = "utility/map" }
     button.visible, button.enabled, button.tags, button.tooltip = true, jump.enabled, jump.tags, jump.tooltip
   elseif button then
-    button.visible = false
+    button.visible, button.toggled = false, false
   end
   local body = panel.ssk_history_scroll.ssk_history_body
   local note = body.ssk_history_stock_note
@@ -730,7 +730,7 @@ local function update_heading(panel, header, width, key, h)
       heading.visible = false
     end
     local jump = header.ssk_history_electricity_jump
-    if jump then jump.visible = false end
+    if jump then jump.visible, jump.toggled = false, false end
     MaterialPicker.update_heading(header.ssk_material_heading, key)
   end
   header.ssk_history_from_zero.tooltip = Loc(electricity and "elec-chart-from-zero" or "history-fix-the-bottom-of-the-made-and")

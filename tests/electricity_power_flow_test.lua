@@ -302,8 +302,408 @@ chart = Flow.build(1, {mode = "measured", period = 60})
 Flow.measured_rates = measured_rates
 assert(chart.nodes["recipe/copper-cable"] and chart.nodes[rx] and chart.nodes[power])
 
+local Electricity = TREQ("scripts.electricity")
+local Grids = TREQ("scripts.electricity_balance")
+local Balance = TREQ("scripts.balance")
+local Csv = TREQ("scripts.export_csv")
+local Sampler = TREQ("scripts.sampler")
+local old_find, old_surface_valid, old_force_index = surface.find_entities_filtered, surface.valid, player.force.index
+local old_poles, old_rates, old_precision = storage.balance_electricity_poles, Sampler.cell_rates, defines.flow_precision_index
+local old_balance_rows = Balance.rows
+surface.valid, player.force.index = true, 1
+storage.balance_electricity_poles, defines.flow_precision_index = nil, { one_minute = 1, ten_minutes = 2 }
+
+local function grid(id)
+  local network = { valid = true, flow_last_tick = { primary_demand = 0, secondary_demand = 0,
+    primary_demand_usage = 0, secondary_demand_usage = 0, tertiary_demand = 0, tertiary_output = 0,
+    tertiary_demand_usage = 0, tertiary_output_usage = 0,
+    secondary_output = 100, secondary_output_usage = id == 0 and 1 or 0 } }
+  local sub = { valid = true, id = id, parent_network = network }
+  network.sub_networks = { sub }
+  return sub
+end
+
+local main_sub, internal_sub, other_sub = grid(0), grid(14), grid(20)
+local history_reads = 0
+main_sub.parent_network.statistics = {
+  valid = true, input_counts = {["test-assembly"] = 1}, output_counts = {["test-turbine"] = 1}, storage_counts = {},
+  get_flow_count = function(query)
+    history_reads = history_reads + 1
+    return query.category == "output" and 48500 or 1000
+  end,
+}
+local function pole(x, sub)
+  local e = entity("electric-pole", "pole", { get_supply_area_distance = function(q)
+    assert(q.name == "normal")
+    return 2
+  end })
+  e.position, e.electric_network = { x = x, y = 0 }, sub
+  return e
+end
+
+local main_pole, local_pole, far_pole = pole(-45, main_sub), pole(5, internal_sub), pole(-75, main_sub)
+local other_pole = pole(70, other_sub)
+local wind = entity("solar-panel", "test-wind", { get_max_energy_production = per_tick(80e3) })
+local pump = entity("pump", "test-pump", {})
+solar.position, wind.position, pump.position = {x = 4, y = 0}, {x = 7, y = 0}, {x = 5, y = 1}
+turbine.position, reactor.position, exchanger.position = {x = 0, y = 0}, {x = -4, y = 0}, {x = -1, y = 0}
+turbine.electric_networks, solar.electric_networks = {main_sub}, {internal_sub}
+wind.electric_networks, pump.electric_networks = {internal_sub}, {internal_sub}
+local accumulator = entity("accumulator", "test-store", {})
+accumulator.energy, accumulator.electric_buffer_size = 2e6, 5e6
+accumulator.position, accumulator.electric_networks = {x = 1, y = 0}, {main_sub}
+local area_scans, pole_scans = 0, 0
+local edge_entity
+surface.find_entities_filtered = function(filter)
+  if filter.type == "electric-pole" then
+    pole_scans = pole_scans + 1
+    return {main_pole, local_pole, far_pole, other_pole}
+  end
+  if filter.area and filter.force == player.force and not filter.type and not filter.name then
+    area_scans = area_scans + 1
+    assert(filter.area[1][1] == 3 and filter.area[2][1] == 7, "Only the bootstrap bounds may be probed")
+    return edge_entity and {local_pole, pump, edge_entity} or {local_pole, pump}
+  end
+  return old_find(filter)
+end
+
+local fuel_key, spent_key, steam_key = reactor_fuel, "item/depleted-uranium-fuel-cell", "fluid/steam"
+reactor.temperature, reactor.prototype.heat_buffer_prototype = 650, {specific_heat = 1}
+exchanger.temperature = 600
+exchanger.prototype.heat_energy_source_prototype = {min_working_temperature = 500, specific_heat = 1}
+local plant = record(members(reactor, exchanger, turbine, solar, wind, accumulator))
+plant.name, plant.generator_count = "Bootstrap nuclear", 3
+plant.ports = { inputs = {[fuel_key] = true, ["fluid/water"] = true},
+  outputs = {[Power.electricity] = true, [Power.heat] = true, [spent_key] = true, [steam_key] = true} }
+local grids, internal = Grids.cell_connections(plant)
+assert(#grids == 2 and grids[1].id == 0 and not grids[1].internal and grids[2].id == 14 and grids[2].internal)
+assert(internal[solar.unit_number] and internal[wind.unit_number] and not internal[turbine.unit_number])
+assert(pole_scans == 1 and area_scans == 1)
+local bounds = storage.balance_electricity_poles[surface.index].bounds[0][player.force.index]
+assert(bounds.pole_count == 2 and bounds.min_x == -77 and bounds.max_x == -43)
+local metrics = Electricity.cell(plant)
+close_to(metrics.capacity_w, 5.82e6)
+close_to(metrics.generated_w, 2.91e6)
+close_to(metrics.internal_capacity_w, 140e3)
+assert(metrics.internal_generator_count == 2 and metrics.unmeasured_generators == 0 and not metrics.partial)
+local parent = player.gui.screen.add {type = "flow", name = "bootstrap_power_test"}
+Electricity.render_cell(parent, plant, 720, grids, nil, nil, internal)
+local generation = parent.ssk_power_cards.ssk_power_generation.ssk_power_card_scroll.ssk_power_card_content
+assert(generation.ssk_power_generation_load.visible and generation.ssk_power_generation_load.value == 0.5)
+local summary = generation.ssk_power_summary.children
+assert(LOC(summary[5].caption) == "Internal generation (rated)" and summary[6].style.name == "grey_label")
+assert(LOC(generation.ssk_power_grids.ssk_power_rows.children[4].caption):find("Internal", 1, true))
+assert(generation.ssk_power_grids.ssk_power_rows.children[6].tags.ssk_electricity == "open_grid")
+parent.destroy()
+
+edge_entity = entity("assembling-machine", "test-large-load", {})
+edge_entity.electric_networks = {internal_sub}
+edge_entity.bounding_box = {left_top = {x = 6, y = 0}, right_bottom = {x = 14, y = 1}}
+local external, no_internal = Grids.cell_connections(plant)
+assert(not external[1].internal and not external[2].internal and not next(no_internal),
+  "Equipment outside the cell makes even a compact grid external")
+edge_entity = nil
+local standalone = record(members(solar, wind))
+standalone.generator_count = 2
+standalone.members[999] = {valid = false}
+local island, excluded = Grids.cell_connections(standalone)
+assert(island[1].internal and not next(excluded) and Cells.power_type(standalone) == "electricity",
+  "A stale reference to the last removed crafter cannot hide an isolated plant's output")
+close_to(Electricity.cell(standalone).capacity_w, 140e3)
+local standalone_nuclear = record(members(reactor, exchanger, turbine))
+standalone_nuclear.generator_count = 1
+turbine.electric_networks = {}
+assert(Cells.power_type(standalone_nuclear) == "electricity")
+close_to(Electricity.cell(standalone_nuclear).capacity_w, 5.82e6)
+turbine.electric_networks = {main_sub}
+
+do
+  fusion_reactor.position, fusion_reactor.electric_networks = {x = 5, y = 0}, {internal_sub}
+  fusion_reactor.prototype.electric_energy_source_prototype = {}
+  fusion_generator.electric_networks = {main_sub}
+  local fusion = record(members(fusion_reactor, fusion_generator, solar))
+  local _, internal = Grids.cell_connections(fusion)
+  assert(internal[fusion_reactor.unit_number] and internal[solar.unit_number])
+  fusion.ports = Cells.boundary(fusion)
+  local fuel_cell, plasma_flow = "item/fusion-power-cell", "fluid/fusion-plasma#power-flow"
+  assert(fusion.ports.inputs[fuel_cell] and not fusion.ports.inputs["fluid/fusion-plasma"])
+  storage.production_cells.records = {[1] = fusion}
+  for _, mode in ipairs({"capacity", "measured"}) do
+    local full = mode == "capacity"
+    local flow = Flow.build(1, {mode = mode, period = 60})
+    local fr, fg = "recipe/test-fusion-reactor#power-stage", "recipe/test-fusion-generator#power-stage"
+    link(flow, fuel_cell .. "#power-flow", fr, full and 0.0025 or 0.00125, full and 100 or 50)
+    link(flow, fr, plasma_flow, full and 4 or 2, full and 100 or 50)
+    link(flow, plasma_flow, fg, 2, 50)
+    assert(not flow.nodes["recipe/test-solar#power-stage"])
+    for _, row in ipairs(Balance.cell_rows(surface.index, true, 60, not full)) do
+      if row.key == Power.electricity then
+        close_to(row.prod, 50e6)
+        close_to(row.cons, 0)
+      end
+    end
+  end
+end
+
+machine.position = {x = 2, y = 0}
+machine.prototype.get_max_energy_usage = per_tick(120e3)
+machine.prototype.electric_energy_source_prototype = {drain = 10e3 / 60}
+machine.electric_networks = {internal_sub}
+local production = record(members(solar), members(machine))
+production.id, production.name, production.generator_count = 2, "Cable assembly", 1
+production.ports = {inputs = {}, outputs = {["item/copper-cable"] = true}}
+assert(Cells.power_type(production) == "production")
+machine.electric_networks = {main_sub}
+assert(Cells.power_type(production) == "production")
+solar.electric_networks = {internal_sub, main_sub}
+assert(Cells.power_type(production) == "electricity", "A generator connected to an external grid contributes output")
+solar.electric_networks = {internal_sub}
+production.power_members, production.generator_count = {}, 0
+storage.production_cells.records = {[1] = plant, [2] = production}
+
+local ask_rates = 0
+Sampler.cell_rates = function(id)
+  ask_rates = ask_rates + 1
+  if id == production.id or (id == plant.id and plant.members[machine.unit_number]) then
+    local half_speed = machine.crafting_speed / storage.graph.recipes["copper-cable"].energy * 0.5
+    return {["copper-cable"] = {normal_cps = half_speed, cps = half_speed}}, 60, 60
+  end
+  return {}, 0, 60
+end
+for _, mode in ipairs({"capacity", "measured"}) do
+  local full = mode == "capacity"
+  local expected = full and 5.82e6 or 2.91e6
+  local cell = Flow.build(1, {mode = mode, period = 60})
+  link(cell, tu, power, expected, expected / 1e6)
+  assert(not cell.nodes["recipe/test-solar#power-stage"] and not cell.nodes["recipe/test-wind#power-stage"] and not cell.partial)
+  local overview = Flow.build(nil, {mode = mode, period = 60})
+  close_to(overview.links["recipe/cell-1>electricity/power#surface-" .. surface.index .. "-output"].rate, expected / 1e6)
+end
+
+local child = record(members(solar, wind))
+child.id, child.parent_id, child.name = 3, plant.id, "Pump bootstrap"
+child.ports = {inputs = {}, outputs = {[Power.electricity] = true}}
+storage.production_cells.records[child.id] = child
+local subdivisions = Flow.build(1, {mode = "capacity", period = 60})
+assert(not subdivisions.links["recipe/cell-3>electricity/power#surface-" .. surface.index .. "-output"])
+close_to(subdivisions.links["recipe/cell-1>electricity/power#surface-" .. surface.index .. "-output"].rate, 5.82)
+storage.production_cells.records[child.id] = nil
+
+local function balance_row(rows, key, id)
+  for _, row in ipairs(rows) do if row.key == key and (not id or row.cell_id == id) then return row end end
+  error("Missing Balance row " .. key)
+end
+for _, measured_mode in ipairs({false, true}) do
+  for _, ports_only in ipairs({false, true}) do
+    local rows = Balance.cell_rows(surface.index, ports_only, 60, measured_mode)
+    local row = balance_row(rows, Power.electricity)
+    close_to(row.prod, measured_mode and 2.91e6 or 5.82e6)
+    close_to(row.cons, measured_mode and 70e3 or 130e3)
+    assert(row.pu == (measured_mode and 0.5 or nil) and row.cu == (measured_mode and 70 / 130 or nil))
+    close_to(row.stock, 2e6)
+    close_to(row.stock_max, 5e6)
+    if not ports_only then
+      close_to(balance_row(rows, steam_key).cons, measured_mode and 30 or 60)
+      close_to(balance_row(rows, Power.heat).prod, measured_mode and 2.91e6 or 100e6)
+    end
+    close_to(balance_row(rows, fuel_key).cons, measured_mode and 0.0001164 or 0.004)
+    close_to(balance_row(rows, spent_key).prod, measured_mode and 0.0001164 or 0.004)
+  end
+  local entries = Balance.cell_entries(surface.index, 60, measured_mode)
+  local entry = balance_row(entries, Power.electricity, plant.id)
+  close_to(entry.prod, measured_mode and 2.91e6 or 5.82e6)
+  assert(entry.pu == 0.5 and entry.stock == 2e6 and entry.stock_max == 5e6 and not entry.activity_status)
+  close_to(balance_row(entries, steam_key, plant.id).prod, measured_mode and 0 or 40)
+  local csv = Csv.cell_entries {sidx = surface.index, period = 60, bal_cell_full_speed = not measured_mode}
+  local rates_csv = Csv.balance(player, {sidx = surface.index, period = 60, bal_cell_capacity = true,
+    bal_cell_full_speed = not measured_mode})
+  for _, data in ipairs({csv, rates_csv}) do
+    local translated = {}
+    for i, value in ipairs(Csv.strings(data)) do translated[i] = LOC(value) end
+    local encoded = Csv.encode(data, translated)
+    assert(encoded:find("Electricity", 1, true) and not encoded:find("table:", 1, true))
+    local seen = {}
+    for _, row in ipairs(data.rows) do
+      if row.kind == "electricity" then
+        assert(row.unit == "W" and row.name)
+        seen[row.id] = true
+      end
+    end
+    assert(seen.power and seen.heat)
+  end
+end
+assert(ask_rates > 0 and pole_scans == 1, "The balance and overview must reuse pole discovery")
+
+local shared_output = record(members(turbine, accumulator))
+shared_output.id, shared_output.ports = 4, plant.ports
+storage.production_cells.records[4] = shared_output
+local owned_row = balance_row(Balance.cell_rows(surface.index, false, 60, true), Power.electricity)
+close_to(owned_row.prod, 2.91e6)
+close_to(owned_row.stock, 2e6)
+close_to(balance_row(Balance.cell_entries(surface.index, 60, false), Power.electricity, 4).prod, 0)
+storage.production_cells.records[4] = nil
+
+plant.members = members(machine)
+storage.production_cells.records[production.id] = nil
+local netted = balance_row(Balance.cell_rows(surface.index, true, 60, false), Power.electricity)
+close_to(netted.prod, 5.82e6 - 130e3)
+close_to(netted.cons, 0)
+do
+  for _, networks in ipairs({{other_sub}, {grid(98)}, {}, {main_sub, other_sub}}) do
+    machine.electric_networks = networks
+    for _, measured_mode in ipairs({false, true}) do
+      local separate = balance_row(Balance.cell_rows(surface.index, true, 60, measured_mode), Power.electricity)
+      close_to(separate.prod, measured_mode and 2.91e6 or 5.82e6)
+      close_to(separate.cons, measured_mode and 70e3 or 130e3)
+    end
+  end
+  machine.electric_networks = {main_sub}
+end
+plant.members = {}
+storage.production_cells.records[production.id] = production
+
+standalone.id, standalone.ports = 5, {inputs = {}, outputs = {[Power.electricity] = true}}
+standalone.power_members = members(entity("solar-panel", "test-disconnected-solar", {
+  get_max_energy_production = per_tick(140e3),
+}))
+storage.production_cells.records[5] = standalone
+local unknown = balance_row(Balance.cell_entries(surface.index, 60, true), Power.electricity, 5)
+assert(unknown.prod == 140e3 and not unknown.pu and not unknown.activity_status)
+assert(not balance_row(Balance.cell_rows(surface.index, false, 60, true), Power.electricity).pu)
+storage.production_cells.records[5] = nil
+
+local condenser_cell = record(members(condenser))
+condenser_cell.id, condenser_cell.ports = 6, {inputs = {[steam_key] = true}, outputs = {["fluid/water"] = true}}
+condenser.prototype.fluidbox_prototypes[2] = fluidbox("output")
+storage.production_cells.records[6] = condenser_cell
+close_to(balance_row(Balance.cell_entries(surface.index, 60, true), "fluid/water", 6).prod, 22.5)
+storage.production_cells.records[6] = nil
+
+local function find(root, matches)
+  if not root then return end
+  if matches(root) then return root end
+  for _, child in ipairs(root.children) do
+    local hit = find(child, matches)
+    if hit then return hit end
+  end
+end
+local function click(button)
+  assert(button and UI.on_click {player_index = player.index, element = button})
+end
+local function history(tabs, index)
+  tabs.selected_tab_index = index
+  assert(UI.on_tab_changed {player_index = player.index, element = tabs})
+end
+
 Cells.cancel(player)
 UI.close(player, true)
+storage.ui = {}
+Balance.rows = function() return {}, 0, {}, false, {} end
+UI.open(player, {width = 1320, height = 820})
+local state = storage.ui[player.index]
+local balance_ui = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_balance
+local function inspector() return balance_ui.ssk_balance_split.ssk_balance_focus.ssk_balance_inspector_tabs end
+local function expect_two_tabs(tabs)
+  assert(#tabs.tabs == 2 and tabs.tabs[1].tab == tabs.ssk_balance_flow_tab and tabs.tabs[2].tab == tabs.ssk_balance_history_tab)
+  assert(tabs.tabs[1].tab.caption[1] == "production-flow.help-flow" and tabs.tabs[2].tab.caption[1] == "production-flow.help-history")
+  assert(not tabs.ssk_balance_cell_history_tab and not tabs.ssk_balance_cell_history_panel)
+end
+local function select_power(action, key, cell_id)
+  click(find(balance_ui.ssk_balance_split.ssk_balance_table, function(el)
+    return el.name == "ssk_bal_inspect" and el.tags.ssk_ui == action and el.tags.key == key
+      and (not cell_id or el.tags.cell_id == cell_id)
+  end))
+end
+state.bal_cell_capacity, state.bal_cell_full_speed = true, true
+UI.refresh(player)
+select_power("focus_item", Power.electricity)
+local tabs = inspector()
+expect_two_tabs(tabs)
+local plot = assert(tabs.ssk_balance_flow_panel.ssk_cell_power_plot)
+assert(plot.ssk_sp and state.bal_cell_power_selected)
+local generation_node, consumption_node = "recipe/cell-1#production", "recipe/cell-2#consumption"
+assert(find(plot, function(el) return el.tags.key == generation_node end))
+assert(find(plot, function(el) return el.tags.key == consumption_node end))
+local zoom = find(tabs.ssk_balance_flow_panel, function(el) return el.tags.ssk_sk == "zoom_in" end)
+click(zoom)
+assert(state.bal_cell_power_fx.chart_zoom)
+history(tabs, 2)
+assert(tabs.ssk_history_panel.ssk_cell_power_history.ssk_history_toolbar and history_reads > 0)
+history(tabs, 1)
+select_power("focus_item", Power.heat)
+history(tabs, 2)
+assert(LOC(tabs.ssk_history_panel.ssk_cell_power_info.caption):find("Heat history", 1, true))
+assert(not tabs.ssk_history_panel.ssk_cell_power_history)
+
+state.bal_cell_capacity, state.bal_cell_entries = false, true
+state.bal_fx.focus, state.bal_mode = nil, "flow"
+UI.refresh(player)
+select_power("bal_cell_entry", Power.electricity)
+tabs = inspector()
+expect_two_tabs(tabs)
+assert(tabs.ssk_balance_flow_panel.ssk_cell_power_plot)
+do
+  storage.production_cells.records[shared_output.id] = shared_output
+  for _, full_speed in ipairs({true, false}) do
+    state.bal_cell_full_speed = full_speed
+    UI.refresh(player)
+    local exported = Csv.cell_entries {sidx = surface.index, period = 60, bal_cell_full_speed = full_speed}
+    local duplicate
+    for _, row in ipairs(exported.rows) do
+      if row.cell_id == shared_output.id and row.kind == "electricity" and row.id == "power" then duplicate = row end
+    end
+    assert(duplicate and duplicate.produced == 0 and duplicate.stock == nil)
+    select_power("bal_cell_entry", Power.electricity, plant.id)
+    assert(find(tabs.ssk_balance_flow_panel.ssk_cell_power_plot, function(el) return el.tags.key == tu end))
+    select_power("bal_cell_entry", Power.electricity, shared_output.id)
+    assert(state.bal_entry_cell_id == shared_output.id)
+    assert(not find(tabs.ssk_balance_flow_panel.ssk_cell_power_plot, function(el) return el.tags.key == tu end),
+      "The duplicate entry's inspector must agree with its zero output in Balance and CSV")
+  end
+  storage.production_cells.records[shared_output.id] = nil
+  state.bal_cell_full_speed = true
+  UI.refresh(player)
+  select_power("bal_cell_entry", Power.electricity, plant.id)
+end
+local group_picker = find(balance_ui, function(el) return el.tags.ssk_ui == "bal_group" end)
+local group_index
+for index, id in pairs(state.bal_entries_group_ids) do
+  if id == "production-flow-electricity" then group_index = index end
+end
+group_picker.selected_index = assert(group_index)
+assert(UI.on_selection {player_index = player.index, element = group_picker})
+select_power("bal_cell_entry", Power.electricity)
+assert(not find(balance_ui, function(el) return el.tags.ssk_ui == "bal_cell_entry" and el.tags.key == steam_key end))
+
+history(tabs, 2)
+expect_two_tabs(tabs)
+assert(state.bal_mode == "history" and tabs.selected_tab_index == 2)
+assert(tabs.ssk_balance_history_tab.tooltip[1] == "production-flow.balance-cell-history-help")
+local cell_history = tabs.ssk_history_panel
+assert(cell_history.ssk_cell_power_history.ssk_history_toolbar)
+assert(cell_history.ssk_cell_power_history.tags.ssk_electricity_history.scope:find("/0/0", 1, true),
+  "Cell History must select the external grid")
+select_power("bal_cell_entry", Power.heat)
+assert(LOC(cell_history.ssk_cell_power_info.caption):find("Heat history", 1, true)
+  and not cell_history.ssk_cell_power_history)
+select_power("bal_cell_entry", Power.electricity)
+local jump = cell_history.ssk_cell_power_header.ssk_material_heading.ssk_jump_to_cells
+assert(jump.tags.cell_id == 1 and jump.enabled)
+click(jump)
+assert(state.tab_id == "cells" and state.cells.selected == 1)
+production.power_members = members(solar)
+production.generator_count, production.electric_count = 1, 1
+machine.electric_networks = {internal_sub}
+UI.show_cell(player, production.id, {width = 1320, height = 820})
+state.cells.view = "power"
+UI.refresh(player)
+local cells_tab = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells
+local power_title = cells_tab.ssk_cell_split.ssk_cell_views.ssk_cell_power.ssk_cell_power_bar.ssk_cell_power_title
+assert(LOC(power_title.ssk_cell_power_type.caption) == "Production")
+UI.close(player, true)
+surface.find_entities_filtered, surface.valid, player.force.index = old_find, old_surface_valid, old_force_index
+storage.balance_electricity_poles, Sampler.cell_rates, defines.flow_precision_index = old_poles, old_rates, old_precision
+Balance.rows = old_balance_rows
 storage.production_cells, storage.ui = old_cells, old_ui
 prototypes.item, prototypes.fluid = old_items, old_fluids
-print("ELECTRICITY POWER FLOW OK: saved boundaries, unfiltered condenser, nuclear, boiler, fusion, solar, fluid fuel and hybrid")
+print("ELECTRICITY POWER FLOW OK: internal grids, saved boundaries, measured/full-speed Balance, CSV and inspector navigation")
