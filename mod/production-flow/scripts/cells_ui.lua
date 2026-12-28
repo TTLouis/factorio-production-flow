@@ -8,13 +8,19 @@ local Sampler = require("scripts.sampler")
 local Su = require("scripts.surfaces")
 local RateUI = require("scripts.cell_rate_ui")
 local RailUI = require("scripts.cell_rail_ui")
+local Electricity = require("scripts.electricity")
+local ElectricityBalance = require("scripts.electricity_balance")
+local Layout = require("scripts.transfer_history_layout")
 
 local UI = {}
 UI.SHOW_RATE_CALCULATOR = false
 -- Vanilla tab strip and its top content padding, as on the Balance tab.
 local TAB_HEADER = 48
 local VIEW_PADDING = 8
+local POWER_COLUMN_GAP, POWER_STACK_GAP, POWER_WIDE_MIN = 8, 8, 820
+local POWER_STACK_PADDING = 4
 local MAP_BAR = 40
+local FLOW_TITLE_HEIGHT = 36
 local SIDEBAR_WIDTH, ACTION_SIZE, SPLIT_GAP = 260, 28, 8
 local WIDE_SIDEBAR_MIN_CONTENT = 820
 UI.ZOOM_MIN, UI.ZOOM_MAX = 0.05, 2
@@ -24,7 +30,7 @@ function UI.area(...)
   local x1, y1, x2, y2
   for _, record in ipairs({ ... }) do
     for unit, p in pairs(record.positions or {}) do
-      local entity = record.members[unit]
+      local entity = record.members[unit] or (record.power_members and record.power_members[unit])
       if entity and entity.valid then p = entity.position end
       x1, y1 = math.min(x1 or p.x, p.x), math.min(y1 or p.y, p.y)
       x2, y2 = math.max(x2 or p.x, p.x), math.max(y2 or p.y, p.y)
@@ -42,6 +48,26 @@ UI.FIT_MARGIN = 0.8
 UI.PAN_STEP = 1 / 8
 
 local function clamp_zoom(zoom) return math.max(UI.ZOOM_MIN, math.min(UI.ZOOM_MAX, zoom)) end
+
+function UI.power_map_view(state, record, cam_w, cam_h)
+  local center, w, h = UI.area(record)
+  if not center then return end
+  local zoom = state.power_maps and state.power_maps[record.id]
+  return { x = center.x, y = center.y, surface = record.surface_index,
+    zoom = zoom or clamp_zoom(UI.FIT_MARGIN * math.min(UI.FIT_MAX, cam_w / (w * 32), cam_h / (h * 32))) }
+end
+
+function UI.power_zoom(state, zoom)
+  if not state.selected then return end
+  zoom = clamp_zoom(zoom)
+  state.power_maps = state.power_maps or {}
+  state.power_maps[state.selected] = zoom
+  return zoom
+end
+
+function UI.power_fit(state)
+  if state.selected and state.power_maps then state.power_maps[state.selected] = nil end
+end
 
 -- The Map tab's view of the selected cell, or of every listed cell for All.
 -- It is fitted to the machines' current positions on each refresh; once the
@@ -81,9 +107,16 @@ function UI.current_view(state)
   return state.maps and state.maps[key] or (fitted and fitted.key == key and fitted or nil)
 end
 
--- Ensures a map view and cell outlines exist even when jumping from the Flow sub-tab.
+-- Ensures a jump target and cell outlines exist even when jumping from the Flow sub-tab.
 function UI.jump_target(player, state)
   local records = Flow.records()
+  if state.view == "power" then
+    local record = state.selected and records[state.selected]
+    local center = record and UI.area(record)
+    if not center then return end
+    Outlines.show(player, records, { state.selected })
+    return { x = center.x, y = center.y, surface = record.surface_index }
+  end
   local ids
   if state.ids then
     ids = {}
@@ -129,6 +162,76 @@ local function cell_actions(bar, edit_name, delete_name)
     sprite = "utility/add", tooltip = Loc("cells-add-subdivision"), tags = { ssk_ui = "cell_subdivide" } }
   bar.add { type = "sprite-button", name = delete_name, style = "tool_button_red",
     sprite = "utility/trash", tooltip = Loc("cells-delete"), tags = { ssk_ui = "cell_delete" } }
+end
+
+local function build_power_preview(parent, height)
+  local preview = parent.add { type = "frame", name = "ssk_cell_power_preview", style = "inside_deep_frame",
+    direction = "vertical" }
+  preview.style.height, preview.style.padding = height, 0
+  local bar = preview.add { type = "frame", name = "ssk_cell_power_preview_bar", style = "shallow_frame",
+    direction = "horizontal" }
+  bar.style.height, bar.style.padding = Layout.STRIP_HEIGHT, { 0, 12 }
+  bar.style.horizontally_stretchable, bar.style.vertical_align = true, "center"
+  local controls = bar.add { type = "flow", name = "ssk_cell_power_preview_controls", direction = "horizontal" }
+  controls.style.vertical_align, controls.style.horizontal_spacing = "center", 8
+  controls.style.horizontally_stretchable = true
+  local caption = controls.add { type = "label", style = "subheader_caption_label", caption = Loc("elec-power-map-overview") }
+  caption.style.single_line, caption.style.horizontally_squashable = true, true
+  controls.add { type = "empty-widget" }.style.horizontally_stretchable = true
+  controls.add { type = "label", caption = Loc("elec-power-map-zoom") }
+  controls.add { type = "slider", name = "ssk_cell_power_zoom", minimum_value = UI.ZOOM_MIN,
+    maximum_value = UI.ZOOM_MAX, value = 0.5, value_step = 0.05, tags = { ssk_ui = "cell_power_zoom" } }
+  map_button(controls, "utility/center", Loc("cells-map-fit"), { ssk_ui = "cell_power_fit" }).name = "ssk_cell_power_fit"
+  map_button(controls, "utility/map", Loc("cells-jump"), { ssk_ui = "cell_jump" }).name = "ssk_cell_power_jump"
+  local camera = preview.add { type = "camera", name = "ssk_cell_power_camera", position = { 0, 0 },
+    surface_index = 1, zoom = 0.5 }
+  camera.style.minimal_height, camera.style.natural_height = 90, 90
+  camera.style.vertically_stretchable = true
+  local empty = preview.add { type = "label", name = "ssk_cell_power_preview_empty", style = "grey_label",
+    caption = Loc("elec-power-map-empty"), visible = false }
+  empty.style.padding = { 4, 8 }
+  empty.style.single_line = false
+end
+
+local function build_power_body(panel, width, height, left_w, preview_h)
+  local tags = { width = width, height = height }
+  local body
+  if left_w then
+    body = panel.add { type = "flow", name = "ssk_cell_power_body", direction = "horizontal", tags = tags }
+    body.style.horizontal_spacing = POWER_COLUMN_GAP
+    local cards = body.add { type = "flow", name = "ssk_cell_power_cards", direction = "vertical" }
+    cards.style.vertical_spacing = POWER_STACK_GAP
+    cards.style.width, cards.style.height, cards.style.padding = left_w, height, 0
+    build_power_preview(body, preview_h)
+  else
+    body = panel.add { type = "scroll-pane", name = "ssk_cell_power_body", style = "naked_scroll_pane",
+      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto", tags = tags }
+    local stack = body.add { type = "flow", name = "ssk_cell_power_stack", direction = "vertical" }
+    stack.style.vertical_spacing = POWER_STACK_GAP
+    build_power_preview(stack, preview_h)
+  end
+  body.style.width, body.style.height, body.style.padding = width, height, left_w and 0 or POWER_STACK_PADDING
+  return body
+end
+
+local function build_power(panel)
+  local bar = panel.add { type = "frame", name = "ssk_cell_power_bar", style = "subheader_frame", direction = "horizontal" }
+  bar.style.height, bar.style.bottom_margin = FLOW_TITLE_HEIGHT, POWER_STACK_GAP
+  bar.style.horizontally_stretchable, bar.style.vertical_align = true, "center"
+  bar.style.top_padding, bar.style.bottom_padding = 0, 0
+  local title = bar.add { type = "flow", name = "ssk_cell_power_title", direction = "horizontal" }
+  title.style.vertical_align, title.style.horizontal_spacing = "center", 4
+  title.style.horizontally_stretchable, title.style.vertically_stretchable = true, false
+  local trail = title.add { type = "flow", name = "ssk_cell_trail", direction = "horizontal", tags = {} }
+  trail.style.vertical_align, trail.style.horizontal_spacing = "center", 6
+  trail.style.left_padding = 8
+  local heading = title.add { type = "label", name = "ssk_cell_heading", style = "subheader_caption_label" }
+  heading.style.single_line, heading.style.horizontally_squashable = true, true
+  local badge = title.add { type = "label", name = "ssk_cell_power_type", style = "grey_label" }
+  badge.style.single_line, badge.style.horizontally_squashable = true, true
+  badge.style.left_margin = 8
+  title.add { type = "empty-widget" }.style.horizontally_stretchable = true
+  cell_actions(title, "ssk_cell_power_edit", "ssk_cell_power_delete")
 end
 
 local function build_map(map, width, height)
@@ -413,6 +516,67 @@ local function fill_trail(trail, state, cell_name)
   trail.visible = #ids > 0
 end
 
+local function fill_power(panel, state, record, cell_name, editable, width, height)
+  local title = panel.ssk_cell_power_bar.ssk_cell_power_title
+  local trail, heading = title.ssk_cell_trail, title.ssk_cell_heading
+  fill_trail(trail, state, cell_name)
+  heading.caption = cell_name(record.id)
+  heading.style.left_padding = trail.visible and 0 or 8
+  local kind = Cells.power_type(record)
+  if (record.generator_count or 0) > 0 then
+    kind = (record.electric_count or 0) > 0 and "hybrid" or "electricity"
+  end
+  title.ssk_cell_power_type.caption = Loc(kind == "hybrid" and "elec-power-hybrid"
+    or kind == "electricity" and "elec-cell-type-electricity"
+    or kind == "storage" and "elec-cell-type-storage" or "elec-cell-type-production")
+  title.ssk_cell_power_edit_subdivide.enabled = editable
+  title.ssk_cell_power_delete.enabled = editable
+
+  local body = panel.ssk_cell_power_body
+  local body_height = math.max(100, height - FLOW_TITLE_HEIGHT - POWER_STACK_GAP)
+  local left_w = width >= POWER_WIDE_MIN and math.floor((width - POWER_COLUMN_GAP) * 0.48)
+  local preview_h = left_w and body_height or math.max(220, math.floor(body_height * 0.48))
+  local tags = body and body.tags or {}
+  if tags.width ~= width or tags.height ~= body_height then
+    if body then body.destroy() end
+    body = build_power_body(panel, width, body_height, left_w, preview_h)
+  end
+  local cards_parent = left_w and body.ssk_cell_power_cards or body.ssk_cell_power_stack
+  local preview = left_w and body.ssk_cell_power_preview or cards_parent.ssk_cell_power_preview
+  local grids = ElectricityBalance.cell_grids(record, game.surfaces[record.surface_index], ForceScope.force())
+  local stacked_height = not left_w and preview_h + POWER_STACK_GAP or nil
+  local stack_inset = left_w and 0 or 2 * POWER_STACK_PADDING
+  local _, cards_width = Electricity.render_cell(cards_parent, record, left_w or width - stack_inset, grids,
+    body_height - stack_inset, stacked_height)
+  local preview_w = left_w and width - POWER_COLUMN_GAP - left_w or cards_width
+  local body_tags = body.tags
+  if body_tags.cell ~= record.id then
+    body_tags.cell = record.id
+    body.tags = body_tags
+    local cards = cards_parent.ssk_power_cards
+    cards.ssk_power_generation.ssk_power_card_scroll.scroll_to_top()
+    cards.ssk_power_storage.ssk_power_card_scroll.scroll_to_top()
+    if not left_w then body.scroll_to_top() end
+  end
+
+  local camera = preview.ssk_cell_power_camera
+  local controls = preview.ssk_cell_power_preview_bar.ssk_cell_power_preview_controls
+  local slider = controls.ssk_cell_power_zoom
+  local empty = preview.ssk_cell_power_preview_empty
+  preview.style.width = preview_w
+  camera.style.width = preview_w - 4
+  slider.style.width = math.max(60, math.min(120, preview_w - 290))
+  empty.style.maximal_width = preview_w - 16
+  local view = UI.power_map_view(state, record, preview_w - 4, math.max(90, preview_h - Layout.STRIP_HEIGHT - 4))
+  local has_area = view ~= nil
+  camera.visible, empty.visible = has_area, not has_area
+  slider.enabled, controls.ssk_cell_power_fit.enabled, controls.ssk_cell_power_jump.enabled = has_area, has_area, has_area
+  if view then
+    camera.surface_index, camera.position, camera.zoom = view.surface, { view.x, view.y }, view.zoom
+    slider.slider_value = view.zoom
+  end
+end
+
 function UI.rail_view(state)
   return state and (state.view == "train_stops" or state.view == "train_history")
 end
@@ -422,18 +586,38 @@ function UI.sanitize_view(state)
   local view = state.view
   if view == "inputs" or view == "outputs" then
     state.view = "train_history"
-  elseif view ~= "map" and not UI.rail_view(state) and not (UI.SHOW_RATE_CALCULATOR and view == "rate") then
+  elseif view ~= "map" and view ~= "power" and not UI.rail_view(state) and not (UI.SHOW_RATE_CALCULATOR and view == "rate") then
     state.view = nil
   end
 end
 
 function UI.stale_views(container)
   local split = container.ssk_cell_split
-  return split and split.tags.ssk_cell_rate_enabled ~= UI.SHOW_RATE_CALCULATOR
+  if not split then return end
+  local views = split.ssk_cell_views
+  if split.tags.ssk_cell_rate_enabled ~= UI.SHOW_RATE_CALCULATOR or not views then return true end
+  local power = views.ssk_cell_power
+  local power_bar = power and power.ssk_cell_power_bar
+  local power_title = power_bar and power_bar.ssk_cell_power_title
+  local power_body = power and power.ssk_cell_power_body
+  if power_body then
+    local column = power_body.ssk_cell_power_cards or power_body.ssk_cell_power_stack
+    local cards = column and column.ssk_power_cards
+    if power_body.ssk_cell_power_cards_scroll or (power_body.type == "flow" and not power_body.ssk_cell_power_cards)
+      or not cards or not cards.ssk_power_generation or not cards.ssk_power_generation.ssk_power_card_scroll
+      or not cards.ssk_power_storage or not cards.ssk_power_storage.ssk_power_card_scroll then return true end
+  end
+  local toolbar = views.ssk_cell_chart.ssk_cell_toolbar
+  return (power and (not power_title or power_title.ssk_cell_power_jump ~= nil
+    or power_bar.direction ~= "horizontal" or power_bar.style.bottom_margin ~= POWER_STACK_GAP))
+    or toolbar.direction ~= "horizontal" or not toolbar.ssk_cell_title.ssk_cell_power_draw_divider
 end
 
-function UI.view_ids(has_rail)
-  local ids = UI.SHOW_RATE_CALCULATOR and {"flow", "rate", "map"} or {"flow", "map"}
+function UI.view_ids(has_rail, has_power)
+  local ids = {"flow"}
+  if has_power then ids[#ids + 1] = "power" end
+  if UI.SHOW_RATE_CALCULATOR then ids[#ids + 1] = "rate" end
+  ids[#ids + 1] = "map"
   if has_rail then
     ids[#ids + 1] = "train_stops"
     ids[#ids + 1] = "train_history"
@@ -484,7 +668,118 @@ local function favourite_order(ids, saved)
   return ordered
 end
 
-function UI.fill(player, container, state, width, height, full, only_auto)
+function UI.plot(container)
+  local split = container and container.ssk_cell_split
+  local views = split and split.ssk_cell_views
+  local chart = views and views.ssk_cell_chart
+  local body = chart and chart.ssk_cell_body
+  return body and body.ssk_cell_plot
+end
+
+function UI.close_flyouts(container)
+  local plot = UI.plot(container)
+  if plot and plot.ssk_settings then plot.ssk_settings.destroy() end
+  if plot then plot.parent.parent.ssk_cell_toolbar.ssk_cell_title.ssk_chart_settings.toggled = false end
+end
+
+local function overview_job(index)
+  local queue = storage.cell_overviews
+  return queue and queue.jobs[index]
+end
+
+function UI.cancel_overview(index)
+  local job = overview_job(index)
+  if not job then return end
+  if job.progress and job.progress.valid then job.progress.destroy() end
+  if job.pane and job.pane.valid then job.pane.visible = true end
+  local queue = storage.cell_overviews
+  queue.jobs[index] = nil
+  if not next(queue.jobs) then storage.cell_overviews = nil end
+end
+
+local function large_overview(ids, records, parent)
+  if #ids > 6 then return true end
+  local count = 0
+  local function count_members(record)
+    for _ in pairs(record.members) do
+      count = count + 1
+      if count > 300 then return true end
+    end
+    for _ in pairs(record.power_members or {}) do
+      count = count + 1
+      if count > 300 then return true end
+    end
+  end
+  if parent and count_members(parent) then return true end
+  for _, id in ipairs(ids) do if count_members(records[id]) then return true end end
+  return false
+end
+
+local function overview_scope(player, state, width, height)
+  return { force = ForceScope.force().index, surface = state.sidx, selected = state.selected,
+    scope = state.scope, mode = UI.mode(state), period = state.period, revision = Cells.revision(),
+    width = width, height = height, scale = player.display_scale }
+end
+
+local function same_scope(a, b)
+  if not (a and b) then return false end
+  for _, key in ipairs({"force", "surface", "selected", "scope", "mode", "period", "revision", "width", "height", "scale"}) do
+    if a[key] ~= b[key] then return false end
+  end
+  return true
+end
+
+function UI.overview_needs_refresh(player, container, state)
+  local scope = state.overview
+  return scope and (scope.revision ~= Cells.revision() or scope.surface ~= state.sidx or scope.period ~= state.period
+    or (not overview_job(player.index) and not SK.draw_pending(player.index)
+      and SK.cell_chart_due(player, UI.plot(container), scope, state.chart) == "redraw"))
+end
+
+local function finish_overview(player, job)
+  if Cells.revision() ~= job.scope.revision then UI.cancel_overview(player.index); return end
+  local graph = Flow.step_overview(job.build)
+  if not graph then return end
+  UI.cancel_overview(player.index)
+  local rows = {}
+  for id, row in pairs(job.build.rows) do rows[id] = { missing = row.missing, sprite = row.sprite, power = row.power } end
+  job.state.overview_rows = rows
+  if not job.build.parent or job.build.parent == job.state.scope then job.state.overview_order = job.build.ids end
+  graph.overview, graph.data_tick = job.scope, job.tick
+  UI.fill(player, job.container, job.state, job.scope.width, job.scope.height, false, job.only_auto, graph)
+end
+
+function UI.step_overviews(tick)
+  local queue = storage.cell_overviews
+  if not queue or queue.last_tick == tick then return end
+  local first, after
+  for index, job in pairs(queue.jobs) do
+    if tick > job.tick then
+      if not first or index < first then first = index end
+      if index > queue.last and (not after or index < after) then after = index end
+    end
+  end
+  local index = after or first
+  if not index then return end
+  queue.last, queue.last_tick = index, tick
+  local job, player = queue.jobs[index], game.get_player(index)
+  local us = storage.ui and storage.ui[index]
+  local frame = player and player.valid ~= false and player.gui.screen.ssk_main
+  local force = frame and ForceScope.view(player)
+  if not (frame and frame.valid and frame.visible ~= false and player.connected ~= false
+    and us and us.tab_id == "cells" and us.cells == job.state and us.cells.overview == job.scope
+    and not us.cells.view and us.sidx == job.scope.surface and us.period == job.scope.period
+    and us.cells.selected == job.scope.selected and us.cells.scope == job.scope.scope
+    and UI.mode(us.cells) == job.scope.mode and player.display_scale == job.scope.scale
+    and force and force.index == job.scope.force and job.container.valid) then
+    UI.cancel_overview(index)
+  else
+    ForceScope.run(force, finish_overview, player, job)
+  end
+  return true
+end
+
+function UI.fill(player, container, state, width, height, full, only_auto, ready)
   local force_data = ForceScope.data()
   -- Like the other tabs, Cells shows the surface chosen in the window header.
   local records = Flow.records()
@@ -497,16 +792,77 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     path[#path + 1], parent = id, id
   end
   state.path, state.scope = path, parent
-  local ids = Flow.ids(state.sidx, state.scope)
   local record = state.selected and records[state.selected]
   if not record or (state.sidx and record.surface_index ~= state.sidx)
     or (record.parent_id ~= state.scope and record.id ~= state.scope) then state.selected = nil end
   -- Inside a cell, nothing selected (older saves, a deleted subdivision) shows the cell whole.
   if state.scope and not state.selected then state.selected = state.scope end
+  record = state.selected and records[state.selected]
+  local ids = Flow.scope_ids(state.sidx, state.scope)
+  local child_ids = record and Flow.scope_ids(state.sidx, record.id)
+  local parent = child_ids and #child_ids > 0 and record or nil
+  local has_power = not state.tutorial_preview and Cells.has_power_tab(record)
+  UI.sanitize_view(state)
+  if state.view ~= "power" then state.defaulted_power = nil end
+  local selection = state.selected or false
+  if state.power_selection ~= selection then
+    if not state.view or state.defaulted_power then
+      local start_power = has_power and not parent and record
+        and (Cells.power_type(record) ~= "production" or not next(record.members))
+      state.view = start_power and "power" or nil
+      state.defaulted_power = start_power or nil
+    end
+    state.power_selection = selection
+  end
+  if not has_power and state.view == "power" then state.view, state.defaulted_power = nil, nil end
+  if UI.rail_view(state) and not next((RailUI.scope(records, ids, state.selected))) then state.view = nil end
+  local overview_ids = not record and ids or parent and child_ids
+  local scope = overview_ids and not state.view and not state.tutorial_preview and overview_scope(player, state, width, height)
+  local plot = UI.plot(container)
+  local matches = same_scope(state.overview, scope)
+  local show = full == "show"
+  if show then full = false end
+  if scope and matches and not state.view and not UI.stale_views(container) then
+    scope = state.overview
+    if not ready and (only_auto or show) and (overview_job(player.index) or SK.draw_pending(player.index)) then return end
+    if show then
+      local due = SK.cell_chart_due(player, plot, scope, state.chart)
+      if not due then return end
+      only_auto = due == "refresh"
+    end
+  end
+  if not ready then
+    UI.cancel_overview(player.index)
+    SK.cancel_draw(player.index)
+  end
+  if not matches or full or not (only_auto or show or ready) then
+    if state.overview or scope then SK.retire_cell_chart(player.index, plot) end
+    state.overview, state.overview_rows, state.overview_order = scope, nil, nil
+  else
+    scope = state.overview
+  end
+  local staged = scope and not game.tick_paused and large_overview(overview_ids, records, parent)
+  local stage
+  if staged or ready then
+    -- Saved boundaries suffice for the immediate list. Legacy boundaries and
+    -- missing-member badges are resolved with the overview's machine batches.
+    local ports = {}
+    for _, id in ipairs(ids) do ports[id] = records[id].ports or { inputs = {}, outputs = {} } end
+    stage = Flow.stages(ids, records, ports)
+    if ready and state.overview_order then
+      ids = state.overview_order
+    else
+      Flow.order_ids(ids, stage)
+    end
+  else
+    ids = Flow.ids(state.sidx, state.scope)
+  end
   local stops, rail_groups = RailUI.scope(records, ids, state.selected)
   local has_rail = next(stops) ~= nil
-  UI.sanitize_view(state)
-  if not has_rail and UI.rail_view(state) then state.view = nil end
+  if state.view then
+    if state.overview then SK.retire_cell_chart(player.index, plot) end
+    state.overview, state.overview_rows, state.overview_order = nil, nil, nil
+  end
   -- Give the list the extra action width only when the Flow toolbar has room.
   local available = width - SPLIT_GAP - 2 * VIEW_PADDING - WIDE_SIDEBAR_MIN_CONTENT
   local sidebar_width = math.max(SIDEBAR_WIDTH, math.min(SIDEBAR_WIDTH + ACTION_SIZE, available))
@@ -516,9 +872,14 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   local split = container.ssk_cell_split
   if full or not split or UI.stale_views(container) or split.tags.ssk_cells_view_padding ~= VIEW_PADDING
     or split.tags.ssk_cells_sidebar_width ~= side
-    or not split.ssk_cell_views.tags.view_ids or state.had_rail ~= has_rail then
-    state.had_rail, state.listed = has_rail, nil
-    container.clear()
+    or not split.ssk_cell_views.tags.view_ids or state.had_rail ~= has_rail or state.had_power ~= has_power then
+    state.had_rail, state.had_power, state.listed = has_rail, has_power, nil
+    if split and not state.tutorial_preview then
+      SK.retire_cell_chart(player.index, plot)
+      SK.retire_cell_layout(player.index, split)
+    else
+      container.clear()
+    end
     split = container.add { type = "flow", name = "ssk_cell_split", direction = "horizontal",
       tags = { ssk_cells_view_padding = VIEW_PADDING, ssk_cells_sidebar_width = side,
         ssk_cell_rate_enabled = UI.SHOW_RATE_CALCULATOR } }
@@ -534,10 +895,10 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     bar.add { type = "sprite-button", name = "ssk_cell_create_help", style = "tool_button",
       sprite = "utility/questionmark", tooltip = Loc("cells-create-help"), tags = { ssk_ui = "cell_create_help" } }
     bar.add { type = "sprite-button", name = "ssk_cell_new_button", style = "tool_button",
-      sprite = "utility/add", tooltip = Loc.join(Loc("cells-tool-description"), "\n", Loc("cells-tips-link")),
+      sprite = "utility/add", tooltip = Loc.join(Loc("elec-cell-tool-description"), "\n", Loc("cells-tips-link")),
       tags = { ssk_ui = "cell_new" } }
     local views = split.add { type = "tabbed-pane", name = "ssk_cell_views", style = "tabbed_pane_with_no_side_padding",
-      tags = { ssk_ui = "cell_views", view_ids = UI.view_ids(has_rail) } }
+      tags = { ssk_ui = "cell_views", view_ids = UI.view_ids(has_rail, has_power) } }
     views.style.top_margin = 0
     -- A fixed width keeps wide cells inside the window; the chart scrolls instead.
     views.style.width = view_width
@@ -545,6 +906,14 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     local right = views.add { type = "frame", name = "ssk_cell_chart", style = "inside_deep_frame", direction = "vertical" }
     views.add_tab(flow_tab, right)
     local panels = {right}
+    if has_power then
+      local power_tab = views.add { type = "tab", name = "ssk_cell_power_tab", caption = Loc("elec-cell-power-tab"),
+        tooltip = Loc("elec-cell-power-tab-tip") }
+      local power = views.add { type = "frame", name = "ssk_cell_power", style = "inside_deep_frame", direction = "vertical" }
+      views.add_tab(power_tab, power)
+      panels[#panels + 1] = power
+      build_power(power)
+    end
     if UI.SHOW_RATE_CALCULATOR then
       local rate_tab = views.add { type = "tab", caption = Loc("cells-rate-tab") }
       local rates = views.add { type = "frame", name = "ssk_cell_rate", style = "inside_deep_frame", direction = "vertical" }
@@ -572,15 +941,25 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     end
     state.map_w, state.map_h = content_width, content_height - MAP_BAR
     build_map(map, content_width, content_height)
-    local toolbar = right.add { type = "frame", name = "ssk_cell_toolbar", style = "subheader_frame", direction = "vertical" }
-    toolbar.style.horizontally_stretchable = true
+    local toolbar = right.add { type = "frame", name = "ssk_cell_toolbar", style = "subheader_frame", direction = "horizontal" }
+    toolbar.style.horizontally_stretchable, toolbar.style.vertical_align = true, "center"
+    toolbar.style.top_padding, toolbar.style.bottom_padding = 0, 0
     local title = toolbar.add { type = "flow", name = "ssk_cell_title", direction = "horizontal" }
     title.style.vertical_align = "center"
+    title.style.horizontally_stretchable, title.style.vertically_stretchable = true, false
     local trail = title.add { type = "flow", name = "ssk_cell_trail", direction = "horizontal", tags = {} }
     trail.style.vertical_align, trail.style.horizontal_spacing = "center", 6
     trail.style.left_padding = 8
-    title.add { type = "label", name = "ssk_cell_heading", style = "subheader_caption_label" }
+    local heading = title.add { type = "label", name = "ssk_cell_heading", style = "subheader_caption_label" }
+    heading.style.single_line, heading.style.horizontally_squashable = true, true
     title.add { type = "empty-widget" }.style.horizontally_stretchable = true
+    local draw = title.add { type = "label", name = "ssk_cell_power_draw", style = "subheader_semibold_label",
+      tooltip = Loc("elec-cell-full-speed-draw-tip") }
+    draw.style.single_line, draw.style.right_padding = true, 8
+    draw.visible = false
+    local divider = title.add { type = "line", name = "ssk_cell_power_draw_divider", direction = "vertical" }
+    divider.style.height, divider.style.right_margin = 20, 8
+    divider.visible = false
     title.add { type = "switch", name = "ssk_cell_mode", allow_none_state = false,
       left_label_caption = Loc("cells-mode-measured"), right_label_caption = Loc("cells-mode-capacity"),
       left_label_tooltip = Loc("cells-mode-measured-tip"), right_label_tooltip = Loc("cells-mode-capacity-tip"),
@@ -593,6 +972,7 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     SK.settings_button(title, state.chart)
     title.add { type = "empty-widget" }.style.width = 8
     cell_actions(title, "ssk_cell_edit_button", "ssk_cell_delete_button")
+    toolbar.style.height = FLOW_TITLE_HEIGHT
     -- Capacity adds the ratio list to the right of the chart.
     local body = right.add { type = "flow", name = "ssk_cell_body", direction = "horizontal" }
     body.style.horizontal_spacing = 8
@@ -608,11 +988,18 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   local force = ForceScope.force()
   local favs = favourites(player, force) or {}
   local items, nav, signature, expanded = { (#path > 0 and Loc("cells-return-all") or Loc("cells-all")) }, { { depth = 0, ancestor = #path > 0 } }, {}, false
+  local function sidebar_icon(record)
+    local row = state.overview_rows and state.overview_rows[record.id]
+    local icon
+    if row then icon = row.sprite
+    elseif not staged or record.display_item then
+      icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
+    end
+    if icon then return "[img=" .. icon .. "] " end
+    return Cells.power_type(record) == "electricity" and Cells.POWER_BADGE or ""
+  end
   local function add_cell_name(id, missing, has_children, favourite)
-    local record = records[id]
-    local icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
-    local name = (missing and "[img=utility/warning_icon] " or "")
-      .. (icon and "[img=" .. icon .. "] " or "") .. cell_name(id)
+    local name = (missing and "[img=utility/warning_icon] " or "") .. sidebar_icon(records[id]) .. cell_name(id)
     items[#items + 1] = name
     signature[#signature + 1] = id .. (has_children and "+" or "") .. (favourite and "*" or "-") .. name
   end
@@ -623,24 +1010,30 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   -- Under the returns, the cell being shown stays selectable as a whole.
   if state.scope then
     local name = cell_name(state.scope)
+    local record = records[state.scope]
+    if Cells.power_type(record) == "electricity" then name = sidebar_icon(record) .. name end
     items[#items + 1] = Loc("cells-whole-named", name)
     nav[#nav + 1] = { id = state.scope, whole = true }
     signature[#signature + 1] = "whole" .. name
   end
   for _, id in ipairs(favourite_order(ids, favs)) do
     local has_children = children[id] and #children[id] > 0
-    add_cell_name(id, Cells.missing(records[id]) > 0, has_children, favs[id])
+    -- Scan power slots only when inspecting their cell. A solar farm can have
+    -- thousands of members, even when its row is incidental to this view.
+    local row = state.overview_rows and state.overview_rows[id]
+    local missing = row and row.missing or not staged and Cells.missing(records[id], id ~= state.selected) or 0
+    add_cell_name(id, missing > 0, has_children, favs[id])
     nav[#nav + 1] = { id = id, expandable = has_children }
     expanded = expanded or has_children
   end
-  local scope = table.concat(path, ",") .. ":" .. tostring(state.sidx)
-  local listed = table.concat(signature, ",") .. ":" .. scope
+  local list_scope = table.concat(path, ",") .. ":" .. tostring(state.sidx)
+  local listed = table.concat(signature, ",") .. ":" .. list_scope
   local overlay_w = (expanded and 3 or 2) * ACTION_SIZE
   local scroll = sidebar.ssk_cell_list_scroll
-  if not scroll or scroll.tags.scope ~= scope or scroll.tags.actions_width ~= overlay_w then
+  if not scroll or scroll.tags.scope ~= list_scope or scroll.tags.actions_width ~= overlay_w then
     if scroll then scroll.destroy() end
     scroll = sidebar.add { type = "scroll-pane", name = "ssk_cell_list_scroll", style = "naked_scroll_pane",
-      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto", tags = {scope = scope, actions_width = overlay_w} }
+      horizontal_scroll_policy = "never", vertical_scroll_policy = "auto", tags = {scope = list_scope, actions_width = overlay_w} }
     scroll.style.horizontally_stretchable, scroll.style.height = true, height - 40
     local line = scroll.add { type = "flow", name = "ssk_cell_list_line", direction = "horizontal" }
     line.style.horizontal_spacing = 0
@@ -708,6 +1101,8 @@ function UI.fill(player, container, state, width, height, full, only_auto)
   end
   if view and state.view == "map" then
     Outlines.show(player, records, state.selected and { state.selected } or ids)
+  elseif state.view == "power" and record then
+    Outlines.show(player, records, { state.selected })
   else
     Outlines.clear(player.index, "map")
   end
@@ -734,6 +1129,13 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     return
   end
   if state.view == "map" then state.rendered_selection = false; return end
+  if state.view == "power" then
+    local power = views.ssk_cell_power
+    power.style.width, power.style.height = view_width, view_height
+    fill_power(power, state, record, cell_name, editable, content_width, content_height)
+    state.rendered_selection = false
+    return
+  end
   if state.view == "rate" then
     local panel, selected = views.ssk_cell_rate, state.selected and records[state.selected]
     RateUI.render(panel, selected, state.period, content_width, only_auto)
@@ -741,7 +1143,6 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     return
   end
   local mode = UI.mode(state)
-  local graph = UI.graph(state)
   local right = views.ssk_cell_chart
   local bar = right.ssk_cell_toolbar
   bar.ssk_cell_title.ssk_cell_heading.caption = state.selected and cell_name(state.selected) or Loc("cells-all")
@@ -752,17 +1153,74 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     bar.ssk_cell_title.ssk_cell_heading.style.left_padding = trail.visible and 0 or 8
   end
   bar.ssk_cell_title.ssk_cell_mode.switch_state = mode == "capacity" and "right" or "left"
-  graph.empty = #ids == 0 and Loc("cells-empty-surface", Su.rich(state.sidx and game.surfaces[state.sidx] or player.surface))
-    or graph.choose_outputs and Loc("cells-choose-outputs")
-    or mode == "measured" and Loc("cells-flow-no-crafts", Sampler.duration(graph.requested or state.period or Sampler.DEFAULT_PERIOD))
-    or Loc("cells-flow-empty")
+  local draw = bar.ssk_cell_title.ssk_cell_power_draw
+  local has_consumers = not state.tutorial_preview and record and (record.electric_count or 0) > 0
+  local power
+  if has_consumers then
+    if staged or ready then
+      local row = state.overview_rows and state.overview_rows[record.id]
+      power = row and row.power
+    else
+      power = Electricity.consumer_draw(record)
+    end
+  end
+  draw.visible = power and power.consumer_count > 0 or false
+  bar.ssk_cell_title.ssk_cell_power_draw_divider.visible = draw.visible
+  if draw.visible then
+    draw.caption = Loc("elec-cell-full-speed-draw", Electricity.watts(power.draw_w))
+  end
   local chart = state.chart
   if chart.show_labels == nil then chart.show_labels = true end
+  chart.sidx, chart.period = state.sidx, state.period
+  chart.cell_panel = not state.tutorial_preview or nil
+  chart.split_raw, chart.is_cell_chart = false, true
+  local controls = bar.ssk_cell_title
+  controls.ssk_show_labels.state = chart.show_labels == true
+  controls.ssk_chart_settings.toggled = chart.settings_open == true
+  controls.ssk_cell_flow_jump.enabled = state.selected ~= nil
   local changed = state.rendered_selection ~= state.selected
   state.rendered_selection = state.selected
   local body = right.ssk_cell_body
   local plot = body.ssk_cell_plot
-  local view_h = math.max(100, content_height - 40)
+  local view_h = math.max(100, content_height - FLOW_TITLE_HEIGHT - 4)
+  if staged and not ready then
+    local sidebar_stage = (not parent or parent.id == state.scope) and stage
+    local build_ids = {}
+    for i, id in ipairs(overview_ids) do
+      build_ids[i] = id
+      if not records[id].ports then sidebar_stage = nil end
+    end
+    local job = { container = container, state = state, scope = scope, only_auto = only_auto, tick = game.tick,
+      build = Flow.start_overview(parent and parent.id, { mode = mode, period = state.period, surface = state.sidx,
+        scope = state.scope, consumer_draw = has_consumers }, build_ids, sidebar_stage) }
+    local pane = plot.ssk_sp
+    if not pane or not pane.ssk_canvas then
+      if pane then pane.visible = false end
+      if body.ssk_cell_ratio then
+        body.ssk_cell_ratio.destroy()
+        plot.style.minimal_width, plot.style.maximal_width = 0, content_width
+        plot.style.horizontally_stretchable = true
+      end
+      local progress = plot.add { type = "flow", direction = "vertical", name = "ssk_cell_collecting" }
+      progress.style.width, progress.style.height = content_width, view_h
+      progress.style.horizontal_align, progress.style.vertical_align = "center", "center"
+      progress.add { type = "label", caption = Loc("sankey-drawing-chart") }
+      job.progress, job.pane = progress, pane
+    end
+    if chart.settings_open or plot.ssk_settings then
+      SK.cell_settings(plot, chart, content_width, view_h, mode == "measured")
+    end
+    local queue = storage.cell_overviews or { jobs = {}, last = 0 }
+    queue.jobs[player.index], storage.cell_overviews = job, queue
+    return
+  end
+  local graph = ready or UI.graph(state)
+  graph.chart_zoom, graph.overview = true, scope
+  graph.empty = #ids == 0 and Loc("cells-empty-surface", Su.rich(state.sidx and game.surfaces[state.sidx] or player.surface))
+    or graph.choose_outputs and Loc("cells-choose-outputs")
+    or graph.power_flow and Loc(mode == "measured" and "elec-flow-idle" or "elec-flow-no-capacity")
+    or mode == "measured" and Loc("cells-flow-no-crafts", Sampler.duration(graph.requested or state.period or Sampler.DEFAULT_PERIOD))
+    or Loc("cells-flow-empty")
   -- The ratio panel uses a quarter of the Flow area, with room for its columns on smaller windows.
   -- The subdivision lesson uses the whole Tips and tricks pane for its chart.
   local ratio = not state.tutorial_preview and mode == "capacity" and graph.ratio
@@ -780,11 +1238,9 @@ function UI.fill(player, container, state, width, height, full, only_auto)
     plot.style.minimal_width, plot.style.maximal_width = 0, content_width
     plot.style.horizontally_stretchable = true
   end
-  SK.fill(player, plot, chart, plot_width, view_h, full or changed, only_auto, graph)
-  bar.ssk_cell_title.ssk_zoom.caption = SK.zoom_caption(chart)
-  bar.ssk_cell_title.ssk_show_labels.state = chart.show_labels == true
-  bar.ssk_cell_title.ssk_chart_settings.toggled = chart.settings_open == true
-  bar.ssk_cell_title.ssk_cell_flow_jump.enabled = state.selected ~= nil
+  SK.fill(player, plot, chart, plot_width, view_h, full or changed, only_auto, graph, nil, nil,
+    scope and controls.ssk_zoom)
+  controls.ssk_zoom.caption = SK.zoom_caption(chart)
   -- Cap the viewport to the frame so content wider than the chart scrolls.
   if plot.ssk_sp then plot.ssk_sp.style.maximal_width = plot_width end
 end

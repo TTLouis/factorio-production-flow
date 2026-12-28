@@ -705,7 +705,9 @@ end
 
 local function show_train_rates(player, side, key, full_rate, other)
   local views = cells_tab(player).ssk_cell_views
-  assert(#views.tabs == 4 and not views.ssk_cell_inputs and not views.ssk_cell_outputs)
+  local ids = views.tags.view_ids
+  assert(table.concat(ids, ",") == "flow,power,map,train_stops,train_history")
+  assert(#views.tabs == #ids and not views.ssk_cell_inputs and not views.ssk_cell_outputs)
   assert(storage.ui[player.index].cells.view == "train_history" and views.tags.view_ids[views.selected_tab_index] == "train_history")
   local panel = views.ssk_cell_train_history
   click(player, panel, "ssk_ui", "cell_interval_refresh")
@@ -1838,7 +1840,7 @@ local function tick_train_rates(player, UI)
       log("STATION RATES NATIVE PASS")
     elseif view == "cells_flow" then
       local pane = cells_tab(player).ssk_cell_views
-      assert(table.concat(pane.tags.view_ids, ",") == "flow,map,train_stops,train_history")
+      assert(#pane.tabs == 5 and table.concat(pane.tags.view_ids, ",") == "flow,power,map,train_stops,train_history")
       assert(us.cells.view == nil and pane.selected_tab_index == 1 and not pane.ssk_cell_rate)
       log("CELLS SUBTAB FALLBACK NATIVE PASS")
     end
@@ -2582,7 +2584,7 @@ function T.tick(UI)
     assert(buttons[#buttons - 1] == bar.ssk_cell_create_help and buttons[#buttons] == bar.ssk_cell_new_button,
       "Create help must sit beside the add button")
     assert(bar.ssk_cell_create_help.tooltip[1] == "production-flow.cells-create-help")
-    assert(bar.ssk_cell_new_button.tooltip[2][1] == "production-flow.cells-tool-description"
+    assert(bar.ssk_cell_new_button.tooltip[2][1] == "production-flow.elec-cell-tool-description"
       and bar.ssk_cell_new_button.tooltip[4][1] == "production-flow.cells-tips-link")
     click(player, bar, "ssk_ui", "cell_create_help")
     local tabs = player.gui.screen.ssk_help.ssk_help_inner.ssk_help_tabs

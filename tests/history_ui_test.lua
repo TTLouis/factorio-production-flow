@@ -28,7 +28,7 @@ us.bal_history_from_zero = nil
 local fx = SK.balance_state(us)
 local saved_focus = fx.focus
 fx.focus = "item/iron-plate"
-local request, data_state, stock_transport_incomplete, receipt_fixture
+local request, data_state, stock_transport_incomplete, receipt_fixture, usage_fixture
 History.build = function(surface, period, key)
   request = { surface, period, key }
   local fluid = key:sub(1, 6) == "fluid/"
@@ -78,7 +78,7 @@ History.build = function(surface, period, key)
       { start_tick = 5100, end_tick = 6000, seconds = 15, made = 2, used = 8, net = -6, uses = uses,
         usage_detail = details },
     },
-    usage_keys = { "item/steel-plate", History.OTHER },
+    usage_keys = usage_fixture or { "item/steel-plate", History.OTHER },
     usage_totals = { ["item/steel-plate"] = 255, ["item/iron-gear-wheel"] = 42.5, other = 42.5 },
     stock_supported = not fluid,
     stock_transport_incomplete = stock_transport_incomplete,
@@ -143,7 +143,33 @@ assert(sections[1].name == "ssk_history_rate_title" and sections[#sections].name
   "History must show Rate history, Net rate, then Chest stock")
 local compact_fraction = (stock_camera.style.height + net_camera.style.height + 84) / us.bal_height
 assert(math.abs(compact_fraction - 1 / 3) < 0.02, "stock and net should share a third of the inspector")
-assert(named(root, "ssk_history_products").column_count == 4, "consumption entries must fit on one row")
+local function check_usage_layout(shown)
+  local products = named(root, "ssk_history_products")
+  assert(products.column_count == 4 and products.style.horizontal_spacing == 8,
+    "Consumption entries must fit on one row")
+  local available = camera.style.width - (shown - 1) * 8
+  local cell_width = math.floor(available / shown)
+  local rate_width = math.min(84, math.floor(cell_width * 0.45))
+  for i, entry in ipairs(products.children) do
+    assert(entry.visible == (i <= shown), "Only current usage slots should appear")
+    if entry.visible then
+      assert(entry.material_name.style.width == math.max(40, cell_width - rate_width - 4)
+        and entry.rate.style.width == rate_width and entry.rate.style.horizontal_align == "right")
+    end
+  end
+  assert(products.style.left_margin + cell_width * shown + (shown - 1) * 8 == camera.style.width,
+    "The last usage rate must align with Average used")
+end
+check_usage_layout(2)
+local usage_keys = {"item/steel-plate", "item/iron-gear-wheel", "item/iron-plate", History.OTHER}
+for _, count in ipairs({1, 3, 4}) do
+  usage_fixture = {table.unpack(usage_keys, 1, count)}
+  UI.refresh(player, true)
+  check_usage_layout(count)
+end
+usage_fixture = nil
+UI.refresh(player, true)
+check_usage_layout(2)
 local rate_targets = camera.parent.ssk_history_tooltips.children
 local net_targets = net_camera.parent.ssk_history_tooltips.children
 local stock_targets = stock_camera.parent.ssk_history_tooltips.children

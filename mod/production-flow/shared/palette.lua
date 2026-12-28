@@ -1,5 +1,5 @@
 -- Ribbon / node colour palette. Shared by data stage (sprite tints) and control stage.
--- 16 colours that differ in hue AND lightness (high contrast on Factorio's dark GUI),
+-- 24 colours that differ in hue and lightness (high contrast on Factorio's dark GUI),
 -- plus a neutral grey (stubs) and a dim grey (de-emphasised on hover).
 -- Alpha is baked into the sprite prototypes (GUI sprites cannot be tinted at runtime).
 local P = {}
@@ -23,6 +23,14 @@ P.colors = {
   { 0xFF, 0xFA, 0xC8 }, -- 14 beige
   { 0xAA, 0xFF, 0xC3 }, -- 15 mint
   { 0xFF, 0xD8, 0xB1 }, -- 16 apricot
+  { 0x72, 0xB9, 0xFF }, -- 17 sky blue
+  { 0xFF, 0x70, 0x72 }, -- 18 coral
+  { 0xDC, 0xAB, 0x26 }, -- 19 amber
+  { 0x17, 0x87, 0x55 }, -- 20 emerald
+  { 0x83, 0x86, 0xD7 }, -- 21 periwinkle
+  { 0x60, 0xD9, 0xAD }, -- 22 seafoam
+  { 0xB7, 0x56, 0x8E }, -- 23 orchid
+  { 0xCF, 0x5A, 0x39 }, -- 24 terracotta
 }
 P.NCAT = #P.colors
 -- Muted colours keep the graph readable without stacking translucent fragments.
@@ -42,8 +50,8 @@ for i, c in ipairs(P.colors) do
   P.quiet[i] = {math.floor(c[1]*0.52+40*0.48), math.floor(c[2]*0.52+42*0.48), math.floor(c[3]*0.52+44*0.48)}
 end
 function P.muted(i) return i <= P.NCAT and P.DIM + i or i end
--- Transfers ribbon shades (shared/ribbon_shades.lua), appended after the quiet
--- range so the Sankey colour indices above stay unchanged. Night-vision GUI
+-- Transfers ribbon shades (shared/ribbon_shades.lua) follow the quiet range.
+-- Night-vision GUI
 -- plots draw curves with these exact colours instead of the nearest Sankey hue.
 local plot = require("shared.plot_colors")
 P.RIBBON = P.count
@@ -60,6 +68,7 @@ P.INSPECTOR_FOLDED = P.OVERVIEW_DIM + 1
 P.count = P.INSPECTOR_FOLDED
 local inspector_folded = { 0x96, 0x96, 0x96 }
 local materials = {
+  power=3, heat=5,
   ["iron-ore"]=4, ["iron-plate"]=4, ["steel-plate"]=4, ["molten-iron"]=4,
   ["copper-ore"]=5, ["copper-plate"]=5, ["copper-cable"]=5, ["molten-copper"]=5,
   water=7, steam=12, ["sulfuric-acid"]=3, sulfur=3, ["petroleum-gas"]=6,

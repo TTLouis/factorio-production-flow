@@ -4,17 +4,55 @@ package.path = "./?.lua;" .. package.path
 -- ---------- mock GUI ----------
 local Elem = {}
 local RESERVED = {}
-for w in ("name caption value style visible text state tabs children children_names parent type index gui player_index tooltip sprite tags location direction elem_value items selected_index enabled selected_tab_index badge_text drag_target auto_center number position surface zoom column_count resize_to_sprite clicked_sprite hovered_sprite elem_type horizontal_scroll_policy vertical_scroll_policy entity anchor"):gmatch("%S+") do RESERVED[w] = true end
+for w in ("name caption value style visible text state toggled switch_state tabs children children_names parent type index gui player_index tooltip sprite tags location direction elem_value items selected_index enabled selected_tab_index badge_text drag_target auto_center number position surface zoom column_count resize_to_sprite clicked_sprite hovered_sprite elem_type horizontal_scroll_policy vertical_scroll_policy entity anchor"):gmatch("%S+") do RESERVED[w] = true end
+local GUI_PROPERTIES = {
+  toggled = { button = true, ["sprite-button"] = true, error = "Only callable on button.", default = false },
+  state = { checkbox = true, radiobutton = true, error = "Only callable on checkbox or radiobutton." },
+  switch_state = { switch = true, error = "Only callable on switch." },
+  selected_index = { ["drop-down"] = true, ["list-box"] = true, error = "Only callable on dropdown or listbox." },
+}
 LABELS = 0
 local function invalidate_tree(element)
   for _, child in ipairs(element.children) do invalidate_tree(child) end
   element.valid = false
 end
+-- Factorio copies tags on read and write. Only nested, gap-free sequences keep numeric keys.
+local function copy_tags(tags, dictionary)
+  local size, count = #tags, 0
+  for key in pairs(tags) do
+    count = count + 1
+    if type(key) ~= "number" or key % 1 ~= 0 or key < 1 or key > size then dictionary = true end
+  end
+  dictionary = dictionary or count ~= size
+  local copy = {}
+  for key, value in pairs(tags) do
+    copy[dictionary and tostring(key) or key] = type(value) == "table" and copy_tags(value) or value
+  end
+  return copy
+end
+
+local SPACING_DIRECTIONS = { horizontal_spacing = "horizontal", vertical_spacing = "vertical" }
+local function new_style(spec, name)
+  local values = spec.type == "table" and { column_alignments = {} } or {}
+  values.name = name or spec.style or spec.type
+  return setmetatable({}, {
+    __index = values,
+    __newindex = function(_, key, value)
+      local direction = SPACING_DIRECTIONS[key]
+      if direction and spec.type ~= "table"
+        and not (spec.type == "flow" and (spec.direction or "horizontal") == direction) then
+        error(key .. " requires a table or " .. direction .. " flow", 2)
+      end
+      values[key] = value
+    end,
+  })
+end
+
 local function new_elem(spec, parent)
-  local e = { children = {}, style = {}, valid = true, tags = spec.tags or {}, name = spec.name, type = spec.type,
-              parent = parent, spec = spec, state = spec.state, selected_tab_index = 1 }
-  for k, v in pairs(spec) do if e[k] == nil then e[k] = v end end
+  local e = { children = {}, stored_style = new_style(spec), valid = true, stored_tags = {}, name = spec.name, type = spec.type,
+              parent = parent, spec = spec, selected_tab_index = 1 }
   setmetatable(e, Elem)
+  for k, v in pairs(spec) do if k ~= "style" and rawget(e, k) == nil then e[k] = v end end
   e.add = function(sp) assert(sp.type, "no type")
     if sp.name then assert(not RESERVED[sp.name], "reserved GUI name: " .. sp.name) end
     if sp.type == "label" then LABELS = LABELS + 1 end local c = new_elem(sp, e); table.insert(e.children, sp.index or #e.children+1, c); return c end
@@ -25,8 +63,15 @@ local function new_elem(spec, parent)
     if e.parent then for i,c in ipairs(e.parent.children) do if c==e then return i end end end
   end
   e.destroy = function() Elem.destroy(e) end
-  e.add_tab = function() end
-  e.remove_tab = function() end
+  if e.type == "tabbed-pane" then
+    e.tabs = {}
+    e.add_tab = function(tab, content) e.tabs[#e.tabs + 1] = { tab = tab, content = content } end
+    e.remove_tab = function(tab)
+      for i, pair in ipairs(e.tabs) do
+        if pair.tab == tab then table.remove(e.tabs, i); return end
+      end
+    end
+  end
   e.focus = function() e.focused = true end
   e.select_all = function() e.selected_all = true end
   e.bring_to_front = function() end
@@ -34,8 +79,22 @@ local function new_elem(spec, parent)
   return e
 end
 Elem.__index = function(t, k)
+  if k == "tags" then return copy_tags(t.stored_tags, true) end
+  if k == "style" then return t.stored_style end
+  local property = GUI_PROPERTIES[k]
+  if property then
+    if not property[t.type] then error(property.error, 2) end
+    return property.default
+  end
   for _, c in ipairs(rawget(t, "children")) do if c.name == k and c.valid then return c end end
   return nil
+end
+Elem.__newindex = function(t, k, v)
+  if k == "tags" then t.stored_tags = copy_tags(v, true); return end
+  if k == "style" then t.stored_style = new_style(t.spec, v); return end
+  local property = GUI_PROPERTIES[k]
+  if property and not property[t.type] then error(property.error, 2) end
+  rawset(t, k, v)
 end
 function Elem.add(self, spec) assert(spec.type, "no type"); local c = new_elem(spec, self); table.insert(self.children, spec.index or #self.children+1, c); return c end
 function Elem.clear(self) for _, c in ipairs(self.children) do invalidate_tree(c) end; self.children = {} end
@@ -167,6 +226,18 @@ MOCK_CHESTS[1]={valid=true,type="container",unit_number=800001,surface=nauvis,fo
     {name="electronic-circuit",count=200+game.tick/50,quality="normal"}} end} end}
 handlers.init()
 assert(player.gui.top.ssk_toggle, "toolbar button missing")
+assert(loadfile(TESTDIR .. "/electricity_cells_test.lua"))(handlers, event_filters)
+if arg[1] == "cells-electricity" then return end
+dofile(TESTDIR .. "/electricity_power_flow_test.lua")
+if arg[1] == "power-flow" then return end
+dofile(TESTDIR .. "/electricity_balance_ui_test.lua")
+if arg[1] == "balance-electricity" then return end
+dofile(TESTDIR .. "/electricity_charts_test.lua")
+if arg[1] == "electricity-charts" then return end
+if arg[1] == "cells-overview" then
+  dofile(TESTDIR .. "/cells_overview_jobs_test.lua")(handlers)
+  return
+end
 print("graph:", storage.graph.n_nodes, storage.graph.n_recipes, storage.graph.n_reversing, "tracked:", #storage.mlist)
 
 -- simulate 5 minutes: machines craft at speed/energy per second
@@ -328,5 +399,6 @@ dofile(TESTDIR .. "/mining_graph_test.lua")
 dofile(TESTDIR .. "/return_zoom_test.lua")
 dofile(TESTDIR .. "/chart_multitick_test.lua")(handlers, root)
 dofile(TESTDIR .. "/sankey_cache_test.lua")(handlers, nth, root)
+dofile(TESTDIR .. "/cells_overview_jobs_test.lua")(handlers)
 dofile(TESTDIR .. "/export_test.lua")(handlers)
 print("ALL OK")

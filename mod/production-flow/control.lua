@@ -16,6 +16,8 @@ local CellCapacity = require("scripts.cell_capacity")
 local Mining = require("scripts.mining_details")
 local CellTips = require("scripts.cell_tips")
 local Export = require("scripts.export")
+local CellSelection = require("shared.cell_selection")
+local ElectricityBalance = require("scripts.electricity_balance")
 
 local WINDOW_SHORTCUT = require("shared.window_shortcut")
 local STATS_EVERY = 60
@@ -46,6 +48,7 @@ end
 -- Re-baseline statistics because the engine may combine cumulative counters.
 if defines.events.on_forces_merged then
   script.on_event(defines.events.on_forces_merged, function(e)
+    ElectricityBalance.on_force_changed()
     Export.on_forces_merged(e.source_index, e.destination.index)
     UI.discard_all_hidden()
     Mining.invalidate(nil, nil, e.source_index, e.destination.index)
@@ -176,8 +179,9 @@ end)
 ---------------------------------------------------------------------------
 local build_filter = { {filter="type",type="container"}, {filter="type",type="logistic-container"},
   {filter="type",type="temporary-container"}, {filter="type",type="cargo-landing-pad"}, {filter="type",type="space-platform-hub"},
-  {filter="type",type="storage-tank"}, {filter="type",type="mining-drill"} }
+  {filter="type",type="electric-pole"}, {filter="type",type="mining-drill"} }
 for _, t in ipairs(Sampler.TYPES) do build_filter[#build_filter + 1] = { filter = "type", type = t } end
+for _, t in ipairs(CellSelection.power_types) do build_filter[#build_filter + 1] = { filter = "type", type = t } end
 
 -- The original registry also detects eventless changes of entity ownership.
 -- Additional teams keep only their own machines and storage containers.
@@ -197,6 +201,7 @@ for _, name in ipairs({ "on_built_entity", "on_robot_built_entity", "script_rais
   local id = defines.events[name]
   if id then
     script.on_event(id, function(e)
+      ElectricityBalance.on_pole_changed(e.entity)
       add_entity(e.entity)
       ForceScope.run(e.entity.force, Cells.on_built, e.entity)
       invalidate_drill(e.entity)
@@ -204,15 +209,20 @@ for _, name in ipairs({ "on_built_entity", "on_robot_built_entity", "script_rais
   end
 end
 script.on_event(defines.events.on_entity_cloned, function(e)
+  ElectricityBalance.on_pole_changed(e.destination)
   add_entity(e.destination)
   ForceScope.run(e.destination.force, Cells.on_cloned, e.source, e.destination)
   invalidate_drill(e.destination)
 end, build_filter)
-local drill_filter = { { filter = "type", type = "mining-drill" } }
-for _, name in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died", "script_raised_destroy" }) do
+local removal_filter = { { filter = "type", type = "mining-drill" }, { filter = "type", type = "electric-pole" } }
+for _, name in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died",
+                        "script_raised_destroy", "on_space_platform_mined_entity" }) do
   local id = defines.events[name]
   if id then
-    script.on_event(id, function(e) invalidate_drill(e.entity) end, drill_filter)
+    script.on_event(id, function(e)
+      ElectricityBalance.on_pole_changed(e.entity)
+      invalidate_drill(e.entity)
+    end, removal_filter)
   end
 end
 -- removals are handled lazily by the sampler (invalid entities are dropped on visit)
@@ -224,6 +234,7 @@ if defines.events.on_resource_depleted then
 end
 if defines.events.on_surface_cleared then
   script.on_event(defines.events.on_surface_cleared, function(e)
+    ElectricityBalance.on_surface_deleted(e.surface_index)
     Mining.invalidate(e.surface_index, true)
   end)
 end
@@ -249,6 +260,10 @@ if track_cargo then
     Transfers.on_delivered(e)
   end)
 end
+
+script.on_event(defines.events.on_surface_deleted, function(e)
+  ElectricityBalance.on_surface_deleted(e.surface_index)
+end)
 
 script.on_event(defines.events.on_pre_surface_deleted, function(e)
   Export.on_surface_deleted(e.surface_index)
@@ -352,6 +367,7 @@ on_player_event(defines.events.on_player_changed_surface, function(e)
   UI.on_surface_changed(player)
 end)
 script.on_event(defines.events.on_player_changed_force, function(e)
+  ElectricityBalance.on_force_changed()
   Export.cancel(e.player_index)
   local player = game.get_player(e.player_index)
   if e.force and e.force.valid ~= false then ForceScope.run(e.force, Cells.cancel, player) end

@@ -1161,7 +1161,7 @@ function V.step_layout(L, us, request)
     if done then request.work = nil end
     return false
   end
-  finish_layout(L, us, request.signature, request.return_room)
+  finish_layout(L, us, request.signature, request.return_room, request.source)
   return true
 end
 
@@ -1169,10 +1169,23 @@ function V.build(player, us, W, viewH, source, automatic, defer)
   local pi = player.index
   local sidx = us.sidx or player.surface.index -- surfaces are never combined
   local m, nodes, links, reversing, recipes
+  local fixed_columns = source and source.electricity
   if source then
-    -- Cell graphs are self-contained; they carry no history or recorded transport.
+    -- Supplied graphs are self-contained, with no material history or transport.
     m = { residuals = {}, seconds = 0 }
     nodes, links = source.nodes, source.links
+    if fixed_columns then
+      -- Layout adds positions, ports and endpoint references to its working graph.
+      nodes, links = {}, {}
+      for key, node in pairs(source.nodes) do
+        nodes[key] = {}
+        for field, value in pairs(node) do nodes[key][field] = value end
+      end
+      for key, link in pairs(source.links) do
+        links[key] = {}
+        for field, value in pairs(link) do links[key][field] = value end
+      end
+    end
   else
     m = Model.build(sidx, us.period, defer ~= nil and defer ~= false)
     nodes, links, reversing, recipes = build_graph(pi, m, us)
@@ -1281,7 +1294,10 @@ function V.build(player, us, W, viewH, source, automatic, defer)
   local present = {}
   for _, n in pairs(nodes) do present[n.tier] = true end
   local all_tiers = {}
-  for _, t in ipairs(tier_list) do if us.neighborhood or present[t] then all_tiers[#all_tiers + 1] = t end end
+  local keep_empty_columns = us.neighborhood or fixed_columns and next(nodes)
+  for _, t in ipairs(tier_list) do
+    if keep_empty_columns or present[t] then all_tiers[#all_tiers + 1] = t end
+  end
   local lo = us.tier_lo or -math.huge
   local hi = us.tier_hi or math.huge
   if hi < lo then hi = lo end
@@ -1313,7 +1329,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
   -- "sqrt" height mode draws every ribbon at the square root of its rate
   local sq = ((us.heights or us.height_mode) == "sqrt") and math.sqrt or function(x) return x end
   local function factor_of(n)
-    if n.kind == "fluid" then return ff end
+    if n.kind == "fluid" and not n.power_flow then return ff end
     if n.kind == "group" and (n.flow_kind == "fluid" or (n.members and kind(n.members[1]) == "fluid")) then return ff end
     return 1
   end
@@ -1330,7 +1346,8 @@ function V.build(player, us, W, viewH, source, automatic, defer)
     n.stub_out = (n.kind == "item" or n.kind == "fluid")
       and math.max(0, n.cons - n.sout - (n.loop_out or 0) - (n.return_out or 0) - cat_out) or 0
     -- production that reaches this node through a drawn link; the rest is "other sources"
-    local shown = 0
+    -- Power graphs record their production directly in the link weights.
+    local shown = n.power_flow and n.sin or 0
     local looped = {}
     for _, lp in ipairs(n.loops) do if (lp.back or lp.late) and not lp.out then looped[lp.what] = true end end
     for _, c in ipairs(n.contrib or {}) do
@@ -1475,7 +1492,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
   for _, n in pairs(nodes) do
     if (n.mining_rate or 0) > 0 then has_mining = true; break end
   end
-  if (not focused and us.split_raw ~= false) or (us.neighborhood and has_mining) then
+  if not fixed_columns and ((not focused and us.split_raw ~= false) or (us.neighborhood and has_mining)) then
     local occupied, remap, compact_tiers = {}, {}, {}
     for _, n in pairs(nodes) do occupied[n.ci] = true end
     for ci, tier in ipairs(col_tiers) do
@@ -1635,9 +1652,10 @@ function V.build(player, us, W, viewH, source, automatic, defer)
     if automatic and us.render_fingerprint == L.render_fingerprint then return nil, m, L end
   end
   us.keep_layout = us.layout_snapshot and us.layout_snapshot.signature == signature or false
-  if defer and full_chart and next(nodes) and large_layout(L, us.layout == "lanes", defer) then
-    defer.request = {width=W, height=viewH, lanes=us.layout == "lanes", signature=signature,
-      return_room=return_room, work={}}
+  local staged_lanes = full_chart and us.layout == "lanes"
+  if defer and (full_chart or source and source.overview) and next(nodes) and large_layout(L, staged_lanes, defer) then
+    defer.request = {width=W, height=viewH, lanes=staged_lanes, signature=signature,
+      return_room=return_room, source=source ~= nil, work={}}
     return L, m
   end
   if us.neighborhood then Neighborhood.layout(L, us, W, viewH, V)
@@ -2236,9 +2254,8 @@ function V.route(L, us, inspector)
   end
 end
 
--- Contrast colouring (graph colouring): nodes next to each other in a column, and ribbons
--- that enter the same node, never share a colour. Previous colours are kept when possible
--- so nothing flickers between refreshes.
+-- Contrast colouring separates neighbours in a column, linked nodes and
+-- ribbons sharing either endpoint. Keep compatible assignments across refreshes.
 local function contrast_color(s)
   local h = 0
   for i = 1, #s do h = (h * 33 + string.byte(s, i)) % 1000003 end
@@ -2249,22 +2266,33 @@ local function contrast_colors(L, us)
   local K = palette.NCAT
   us.colors = us.colors or {}
   local nbr = {}
+  local function colorable(n) return n.kind ~= "mining" and n.kind ~= "folded" and n.kind ~= "via" end
   local function add(a, b)
-    if a == b or a.kind == "mining" or b.kind == "mining" then return end
+    if a == b or not colorable(a) or not colorable(b) then return end
     nbr[a] = nbr[a] or {}; nbr[b] = nbr[b] or {}
     nbr[a][b] = true; nbr[b][a] = true
   end
   for _, col in ipairs(L.cols) do
     local list = {}
     for _, n in ipairs(col) do
-      if n.kind ~= "mining" then list[#list + 1] = n end
+      if colorable(n) then list[#list + 1] = n end
     end
-    table.sort(list, function(a, b) return a.y < b.y end)
+    table.sort(list, function(a, b)
+      if a.y ~= b.y then return a.y < b.y end
+      return a.key < b.key
+    end)
     for i = 1, #list - 1 do add(list[i], list[i + 1]) end
-    for _, n in ipairs(col) do
+    for _, n in ipairs(list) do
       for i = 1, #n.ins do
         for j = i + 1, #n.ins do add(n.ins[i].a, n.ins[j].a) end
-        if i > 1 then add(n.ins[i - 1].a, n.ins[i].a) end
+        add(n.ins[i].a, n)
+      end
+    end
+    for _, n in ipairs(col) do
+      local outs = n.outs or {}
+      for i = 1, #outs do
+        for j = i + 1, #outs do add(outs[i].b, outs[j].b) end
+        add(n, outs[i].b)
       end
     end
   end
@@ -2273,7 +2301,9 @@ local function contrast_colors(L, us)
   for _, n in pairs(L.nodes) do
     if n.kind == "mining" then
       us.colors[n.key] = nil
-    else
+    elseif n.kind == "folded" then
+      n.color = palette.INSPECTOR_FOLDED
+    elseif colorable(n) then
       local d = 0
       for _ in pairs(nbr[n] or {}) do d = d + 1 end
       deg[n] = d
@@ -2284,31 +2314,40 @@ local function contrast_colors(L, us)
     if deg[a] ~= deg[b] then return deg[a] > deg[b] end
     return a.key < b.key
   end)
+  local assigned, counts, preferences = {}, {}, {}
   for _, n in ipairs(order) do
     local base = n.base or n.key
     local used = {}
-    for m in pairs(nbr[n] or {}) do if m.color then used[m.color] = true end end
-    local pref = us.colors[base] or contrast_color(base)
-    local c = pref
-    for i = 0, K - 1 do
-      local cand = (pref - 1 + i) % K + 1
-      if not used[cand] then c = cand; break end
+    for m in pairs(nbr[n] or {}) do if assigned[m] then used[assigned[m]] = true end end
+    local saved = us.colors[n.key] or us.colors[base]
+    local pref = saved and saved >= 1 and saved <= K and saved or contrast_color(base)
+    local c = saved == pref and not used[pref] and pref or nil
+    if not c then
+      local least = math.huge
+      for i = 0, K - 1 do
+        local candidate = (pref - 1 + i) % K + 1
+        local count = counts[candidate] or 0
+        if not used[candidate] and count < least then c, least = candidate, count end
+      end
     end
-    n.color = c
-    us.colors[base] = c
+    c = c or pref
+    n.color, assigned[n] = c, c
+    counts[c] = (counts[c] or 0) + 1
+    preferences[base] = preferences[base] or c
+    preferences[n.key] = c
   end
+  for key, color in pairs(preferences) do us.colors[key] = color end
 end
 
 function V.assign_colors(L, us)
-  if us.neighborhood then
-    local color = us.color_mode == "contrast" and contrast_color or palette.material
+  if us.color_mode == "contrast" then
+    contrast_colors(L, us)
+  elseif us.neighborhood then
     for _, n in pairs(L.nodes) do
       if not n.mining then
-        n.color = n.kind == "folded" and palette.INSPECTOR_FOLDED or color(n.group_key or n.key)
+        n.color = n.kind == "folded" and palette.INSPECTOR_FOLDED or palette.material(n.group_key or n.key)
       end
     end
-  elseif us.color_mode == "contrast" then
-    contrast_colors(L, us)
   else
     for _, n in pairs(L.nodes) do
       if n.kind ~= "mining" then n.color = palette.material(n.key) end

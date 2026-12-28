@@ -39,13 +39,17 @@ local function owned(entity, force)
   return entity and entity.valid and entity.force == force
 end
 
+local function member(record, unit)
+  return record.members[unit] or (record.power_members and record.power_members[unit])
+end
+
 local function signature(entries, force)
   local parts = {}
   for _, entry in ipairs(entries) do
     local record = entry.record
     parts[#parts + 1] = tostring(entry.id) .. "@" .. record.surface_index .. "=" .. tostring(record.name)
     for _, unit in ipairs(sorted_keys(record.positions)) do
-      local entity = record.members[unit]
+      local entity = member(record, unit)
       parts[#parts + 1] = unit .. (owned(entity, force) and "+" or "-")
     end
     for _, unit in ipairs(sorted_keys(record.stops)) do
@@ -93,7 +97,7 @@ local function draw(player, entry, objects)
   local chart_fill = { r = color.r * CHART_FILL, g = color.g * CHART_FILL, b = color.b * CHART_FILL, a = CHART_FILL }
   local top, left, right
   for _, unit in ipairs(sorted_keys(record.positions)) do
-    local entity = record.members[unit]
+    local entity = member(record, unit)
     local live = owned(entity, ForceScope.view(player))
     local lt, rb = box_of(live and entity, record.positions[unit])
     if lt and rb then
@@ -189,14 +193,18 @@ end
 -- Outlines the machines, stops and buffers of a cell being created or edited.
 function O.show_draft(player, draft, next_id, vacant)
   local positions = {}
-  for unit, entity in pairs(draft.members or {}) do
-    if owned(entity, ForceScope.view(player)) then
-      positions[unit] = { x = entity.position.x, y = entity.position.y, w = entity.tile_width, h = entity.tile_height }
+  local force = ForceScope.view(player)
+  for _, members in ipairs({draft.members or {}, draft.power_members or {}}) do
+    for unit, entity in pairs(members) do
+      if owned(entity, force) then
+        positions[unit] = { x = entity.position.x, y = entity.position.y, w = entity.tile_width, h = entity.tile_height }
+      end
     end
   end
   for unit, spot in pairs(vacant or draft.vacant or {}) do positions[unit] = spot end
   return show(player, "draft", { { id = draft.id or next_id, record = { surface_index = draft.surface_index,
-    name = draft.name, members = draft.members or {}, positions = positions, stops = draft.stops } } })
+    name = draft.name, members = draft.members or {}, power_members = draft.power_members,
+    positions = positions, stops = draft.stops } } })
 end
 
 -- Keeps the Map's outlines when the window closes for a jump to remote view.

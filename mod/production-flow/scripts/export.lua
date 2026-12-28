@@ -77,7 +77,9 @@ end
 local function chart_source(us)
   if us.tab_id == "sankey" then return us end
   if us.tab_id == "focus" then return SK.focus_state(us) end
-  if us.tab_id == "balance" and (us.bal_mode or "flow") == "flow" then return SK.balance_state(us) end
+  if us.tab_id == "balance" and not us.bal_electricity_selected and (us.bal_mode or "flow") == "flow" then
+    return SK.balance_state(us)
+  end
   if us.tab_id == "cells" and us.cells and us.cells.chart and (us.cells.view or "flow") == "flow" then return us.cells.chart end
 end
 
@@ -127,7 +129,9 @@ end
 local function view_name(us)
   if us.tab_id == "sankey" then return "full_sankey" end
   if us.tab_id == "focus" then return "focus", us.fx and us.fx.focus end
-  if us.tab_id == "balance" then return "balance", us.bal_fx and us.bal_fx.focus end
+  if us.tab_id == "balance" then
+    return "balance", not us.bal_electricity_selected and us.bal_fx and us.bal_fx.focus or nil
+  end
   if us.tab_id == "cells" then return "cells", us.cells and us.cells.selected and tostring(us.cells.selected) or nil end
   return "transfers"
 end
@@ -153,9 +157,13 @@ function Export.options(us)
   local ready = source ~= nil and (source.view ~= "focus" or source.focus ~= nil)
   add("chart", PICTURE, Loc("export-chart"), ready, source and Loc("export-pick-material") or Loc("export-no-chart"))
   if us.tab_id == "balance" then
+    local grid = us.bal_electricity_selected
     if us.bal_mode == "history" or us.bal_mode == "cell_history" then
-      add("history", TABLE, Loc("export-history-data"), us.bal_fx and us.bal_fx.focus ~= nil, Loc("export-pick-material"))
-    else add("graph", TABLE, Loc("export-graph-data"), ready, Loc("export-pick-material")) end
+      local has_material = not grid and us.bal_fx ~= nil and us.bal_fx.focus ~= nil
+      add("history", TABLE, Loc("export-history-data"), has_material, grid and Loc("export-no-data") or Loc("export-pick-material"))
+    else
+      add("graph", TABLE, Loc("export-graph-data"), ready, grid and Loc("export-no-data") or Loc("export-pick-material"))
+    end
     add("balance", TABLE, Loc("export-balance-table"))
   elseif us.tab_id == "transfers" then
     add("transfers", TABLE, Loc("export-transfer-data"))

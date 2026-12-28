@@ -28,7 +28,11 @@ end
 local function fuel_for(machine, burner, candidates)
   local live = machine.burner
   local burning = live and live.currently_burning
-  if burning then return burning.name end
+  if burning then
+    local item = burning.name
+    if type(item) == "string" then return prototypes.item[item] end
+    return item
+  end
   local fuel
   for key in pairs(candidates) do
     local item = key:sub(1, 5) == "item/" and prototypes.item[key:sub(6)]
@@ -44,16 +48,24 @@ end
 
 -- Full-speed crafts and estimated burner demand, grouped by fuel and recipe.
 -- A stopped burner uses an unambiguous fuel from the cell's products or inputs.
-function Capacity.rates(members, shared, inputs, estimate_fuel)
-  local rates, fuels, burners = {}, {}, {}
+function Capacity.start_rates(members, shared, inputs, estimate_fuel)
   local recipes = storage.graph and storage.graph.recipes
-  if not recipes then return rates, fuels end
-  local index = estimate_fuel and (storage.cell_burner_prototypes or Capacity.index())
+  return { members = members, shared = shared, inputs = inputs, rates = {}, fuels = {}, burners = {},
+    units = recipes and sorted_keys(members) or {}, at = 1,
+    index = recipes and estimate_fuel and (storage.cell_burner_prototypes or Capacity.index()) }
+end
 
-  for _, unit in ipairs(sorted_keys(members)) do
+function Capacity.step_rates(work, limit)
+  local rates, fuels, burners = work.rates, work.fuels, work.burners
+  local members, shared, index = work.members, work.shared, work.index
+  local recipes = storage.graph and storage.graph.recipes
+  while work.at <= #work.units and limit > 0 do
+    local unit = work.units[work.at]
+    work.at, limit = work.at + 1, limit - 1
     if not (shared and shared[unit]) then
       local machine = members[unit]
-      local name, force_recipe = Sampler.current_recipe(machine)
+      local name, force_recipe
+      if machine.valid ~= false then name, force_recipe = Sampler.current_recipe(machine) end
       local recipe = recipes[name]
       if recipe and recipe.energy > 0 then
         local normal = machine.crafting_speed / recipe.energy
@@ -71,17 +83,23 @@ function Capacity.rates(members, shared, inputs, estimate_fuel)
     end
   end
 
-  if #burners == 0 then return rates, fuels end
-  local candidates = {}
-  for key in pairs(inputs or {}) do candidates[key] = true end
-  for name, rate in pairs(rates) do
-    for _, product in ipairs(recipes[name].products) do
-      if rate.normal * product.amount + rate.bonus * product.prod > 0 then candidates[product.key] = true end
+  if work.at <= #work.units then return limit end
+  if #burners == 0 then return limit, rates, fuels end
+  if not work.candidates then
+    local candidates = {}
+    for key in pairs(work.inputs or {}) do candidates[key] = true end
+    for name, rate in pairs(rates) do
+      for _, product in ipairs(recipes[name].products) do
+        if rate.normal * product.amount + rate.bonus * product.prod > 0 then candidates[product.key] = true end
+      end
     end
+    work.candidates, work.burner_at = candidates, 1
   end
-  for _, entry in ipairs(burners) do
+  while work.burner_at <= #burners and limit > 0 do
+    local entry = burners[work.burner_at]
+    work.burner_at, limit = work.burner_at + 1, limit - 1
     local machine, burner = entry.machine, entry.burner
-    local fuel = fuel_for(machine, burner, candidates)
+    local fuel = machine.valid ~= false and fuel_for(machine, burner, work.candidates)
     if fuel and fuel.fuel_value > 0 and burner.effectivity > 0 then
       local energy = machine.prototype.get_max_energy_usage(machine.quality) * 60
       local usage = energy * math.max(0.2, 1 + (machine.consumption_bonus or 0))
@@ -91,6 +109,12 @@ function Capacity.rates(members, shared, inputs, estimate_fuel)
       fuels[key] = users
     end
   end
+  if work.burner_at > #burners then return limit, rates, fuels end
+  return limit
+end
+
+function Capacity.rates(members, shared, inputs, estimate_fuel)
+  local _, rates, fuels = Capacity.step_rates(Capacity.start_rates(members, shared, inputs, estimate_fuel), math.huge)
   return rates, fuels
 end
 

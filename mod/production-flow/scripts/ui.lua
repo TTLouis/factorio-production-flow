@@ -13,6 +13,8 @@ local SHORTCUT = require("shared.window_shortcut")
 local Sampler = require("scripts.sampler")
 local SK = require("scripts.sankey_ui")
 local BalanceUI = require("scripts.balance_ui")
+local ElectricityCharts = require("scripts.electricity_charts")
+local ElectricityBalance = require("scripts.electricity_balance")
 local Su = require("scripts.surfaces")
 local Help = require("scripts.help_ui")
 local MaterialPicker = require("scripts.material_picker")
@@ -107,6 +109,7 @@ local function ustate(pi)
     s.renderer, s.startup_renderer = renderer, renderer
     if s.fx then s.fx.renderer = renderer end
     if s.bal_fx then s.bal_fx.renderer = renderer end
+    if s.bal_elec_fx then s.bal_elec_fx.renderer = renderer end
   end
   -- Replace the unpublished grouped default once. Later explicit grouping
   -- choices survive reopening the window and loading the save.
@@ -289,13 +292,42 @@ local function sync_balance_cell_history(player, modes, us, inspector_height, en
   return panel
 end
 
+local function clear_grid_inspector(player, modes)
+  HistoryUI.clear_hover(player.index)
+  SK.end_hover(player.index)
+  Canvas.clear(player.index)
+  local flow, history = modes.ssk_balance_flow_panel, modes.ssk_history_panel
+  flow.clear()
+  history.clear()
+  local tags = history.tags
+  tags.ssk_electricity_history = nil
+  history.tags = tags
+end
+
+local function sync_grid_inspector(player, modes, us, grid)
+  local tags = modes.tags
+  local source = grid and table.concat({ grid.force, grid.surface, grid.id, grid.anchor, tostring(grid.shared) }, ":") or nil
+  if tags.grid_source == source then return false end
+  clear_grid_inspector(player, modes)
+  if us.bal_elec_fx then
+    us.bal_elec_fx.sel, us.bal_elec_fx.pinned, us.bal_elec_fx.settings_open = nil, nil, nil
+  end
+  tags.grid_source = source
+  modes.tags = tags
+  modes.ssk_balance_flow_tab.tooltip = grid and Loc("elec-bal-grid-inspect")
+    or Loc(tags.cell_capacity and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-inputs-and")
+  modes.ssk_balance_history_tab.tooltip = grid and Loc("elec-bal-grid-inspect")
+    or Loc(tags.cell_capacity and "balance-measured-inspector-help" or "ui-show-the-selected-material-s-rates-and")
+  return true
+end
+
 function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph)
   local pane_height = tab_pane_height(us)
   local inspector_height = pane_height - BALANCE_TAB_HEADER_HEIGHT
   local split = c.ssk_balance_split
   local modes = split and split.ssk_balance_focus.ssk_balance_inspector_tabs
-  if not modes or not modes.ssk_balance_flow_tab then
-    c.clear()
+  if not modes or not modes.ssk_balance_flow_tab or (modes.tags.grid_source and #modes.tabs > 2) then
+    if split then split.destroy() end
     split = c.add { type = "flow", name = "ssk_balance_split", direction = "horizontal" }
     split.style.horizontal_spacing = 12
     split.style.width = us.canvas_w
@@ -346,14 +378,29 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   if entries and (us.bal_entry_material ~= fx.focus or not balance_entry_record(us.sidx, us.bal_entry_cell_id, fx.focus)) then
     clear_balance_entry(us)
   end
-  local first, first_cell, selected_cell, linked_stock = BalanceUI.fill(player, left, us, scope_caption(player, us),
+  local first, first_cell, selected_cell, linked_stock, grid = BalanceUI.fill(player, left, us, scope_caption(player, us),
     only_auto or keep_rows, keep_rows and not only_auto,
     entries and CellsUI.favourites(player), entries and CellsUI.favourite_scope())
+  us.bal_electricity_selected = grid ~= nil or nil
+  local grid_changed = sync_grid_inspector(player, modes, us, grid)
   if not fx.focus then
     fx.focus = first
     if entries and first_cell then us.bal_entry_cell_id, us.bal_entry_material = first_cell, first end
   end
   fx.sel = fx.focus
+  if grid then
+    if modes.ssk_balance_cell_history_tab then sync_balance_cell_history(player, modes, us, inspector_height) end
+    local index = us.bal_mode == "history" and 2 or 1
+    if modes.selected_tab_index ~= index then modes.selected_tab_index = index end
+    if index == 2 then
+      ElectricityCharts.fill_history(player, modes.ssk_history_panel, us, grid,
+        us.bal_chart_w, inspector_height, SK.toolbar_height(fx), only_auto)
+    else
+      ElectricityCharts.fill_flow(player, modes.ssk_balance_flow_panel, us, grid,
+        us.bal_chart_w, inspector_height, grid_changed, only_auto, refresh_graph)
+    end
+    return
+  end
   local entry = entries and selected_cell == us.bal_entry_cell_id
     and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
   local jump, name = entry and selected_cell, entry and entry.name
@@ -369,6 +416,7 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   local flow = modes.ssk_balance_flow_panel
   fx.canvas_w = us.bal_chart_w
   fx.canvas_h = inspector_height - SK.toolbar_height(fx)
+  if grid_changed then only_auto = false end
   if not only_auto or fx.live ~= false then
     SK.fill(player, flow, fx, fx.canvas_w, fx.canvas_h, false, only_auto, nil, refresh_graph, left)
   end
@@ -489,12 +537,13 @@ local function switch_balance_cell_scope(player, us, option, enabled)
   elseif us.bal_cell_capacity then swap_balance_selection(us) end
   us.bal_cell_entries = enabled and option == "bal_cell_entries"
   us.bal_cell_capacity = enabled and option == "bal_cell_capacity"
+  if enabled then us.bal_electricity_selected = nil end
   if us.bal_cell_entries then swap_balance_selection(us, "bal_entry_other_selection")
   elseif us.bal_cell_capacity then swap_balance_selection(us) end
 end
 
 local function chart_settings_open(us)
-  for _, s in pairs({ us, us.fx, us.bal_fx, us.cells and us.cells.chart }) do
+  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.cells and us.cells.chart }) do
     if s.settings_open then return true end
   end
   return us.bal_settings_open == true
@@ -509,11 +558,12 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   end
   local us = ustate(player.index)
   local id = us.tab_id
-  if id ~= "sankey" then SK.cancel_draw(player.index) end
+  if id ~= "cells" then CellsUI.cancel_overview(player.index) end
+  if id ~= "sankey" and id ~= "cells" then SK.cancel_draw(player.index) end
   if id ~= "sankey" and id ~= "focus" then clear_scroll_thumbs(player) end
   if id ~= "cells" then CellOutlines.clear(player.index, "map") end
   local c = content(player, id)
-  if not c then SK.cancel_draw(player.index); return end
+  if not c then CellsUI.cancel_overview(player.index); SK.cancel_draw(player.index); return end
   if us.window_tab ~= id then
     local parked = us.window_tab == "sankey" and SK.park_chart(player.index, content(player, "sankey").ssk_chart)
     if not parked then SK.discard_retired(player.index, true) end
@@ -530,29 +580,40 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
     SK.close_balance_overflow(player)
   end
   us.sidx = surface
+  if id ~= "cells" and us.cells and us.cells.overview
+    and (us.cells.overview.surface ~= surface or us.cells.overview.period ~= us.period) then
+    SK.retire_cell_chart(player.index, CellsUI.plot(content(player, "cells")))
+    us.cells.overview, us.cells.overview_rows, us.cells.overview_order = nil, nil, nil
+  end
   local due
   if id == "sankey" then SK.restore_chart(player.index) end
-  if full == "show" then
+  if full == "show" and id ~= "cells" then
     full = not (id == "sankey" and SK.chart_matches(player, c.ssk_chart, us))
     if not full then due = SK.chart_due(player, us) or "current" end
   end
   update_header(player,us)
   RateCard.refresh(player, us, full or due ~= nil, not only_auto)
+  -- Balance resolves its visible grid or material before the flyout reads it.
+  if id == "balance" then
+    fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph)
+  end
   -- Chart settings use the same corner of the window.
   local frame = window(player)
   if chart_settings_open(us) then ExportUI.close(frame, player)
   else ExportUI.sync(frame, us, player) end
+  if id == "balance" then return end
   if id == "cells" then
     us.cells = us.cells or {}
     us.cells.chart = us.cells.chart or {}
     local previous_view = us.cells.view
     CellsUI.sanitize_view(us.cells)
-    if only_auto and previous_view == us.cells.view and not CellsUI.stale_views(c)
-      and us.cells.view ~= "rate" and not CellsUI.rail_view(us.cells)
+    us.cells.period, us.cells.sidx = us.period, us.sidx
+    local stale_overview = only_auto and CellsUI.overview_needs_refresh(player, c, us.cells)
+    if not stale_overview and only_auto and previous_view == us.cells.view and not CellsUI.stale_views(c)
+      and us.cells.view ~= "rate" and us.cells.view ~= "power" and not CellsUI.rail_view(us.cells)
       and (CellsUI.mode(us.cells) ~= "measured" or (us.cells.view ~= "map"
         and (us.cells.chart.live == false or us.cells.chart.oversized))) then return end
-    us.cells.period, us.cells.sidx = us.period, us.sidx
-    CellsUI.fill(player, c, us.cells, us.canvas_w, tab_pane_height(us), full, only_auto)
+    CellsUI.fill(player, c, us.cells, us.canvas_w, tab_pane_height(us), full, only_auto and not stale_overview)
     return
   end
   if id == "focus" then
@@ -582,7 +643,7 @@ end
 local function close_chart_settings(us)
   local open = us.selection_actions ~= nil
   us.selection_actions = nil
-  for _, s in pairs({ us, us.fx, us.bal_fx, us.cells and us.cells.chart }) do
+  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.cells and us.cells.chart }) do
     if s.settings_open then s.settings_open, open = nil, true end
   end
   return open
@@ -601,12 +662,16 @@ local function destroy_window(player)
   local index = player.index
   local us, f = storage.ui and storage.ui[index], player.gui.screen[WIN]
   SK.cancel_draw(index)
+  CellsUI.cancel_overview(index)
   SK.discard_retired(index)
   SK.drop_parked(index)
   SK.clear_window_state(index)
   Canvas.clear(index)
   forget_hidden(index)
-  if us then us.window_key, us.window_tab = nil, nil end
+  if us then
+    us.window_key, us.window_tab = nil, nil
+    if us.cells then us.cells.overview, us.cells.overview_rows, us.cells.overview_order = nil, nil, nil end
+  end
   if f then f.destroy() end
 end
 
@@ -627,12 +692,14 @@ function UI.close(player, destroy)
   Export.cancel_copy(player.index)
   ExportUI.close_copy(player)
   SK.cancel_draw(player.index)
+  CellsUI.cancel_overview(player.index)
   if open and keep then
     -- Dismiss everything that floats over the tabs while its controls are reachable.
     ExportUI.close(open, player)
     close_balance_settings(player, us)
     close_chart_settings(us)
     SK.close_flyouts(content(player, "sankey").ssk_chart)
+    CellsUI.close_flyouts(content(player, "cells"))
     SK.end_hover(player.index)
   end
   release_chart_zoom(player)
@@ -649,7 +716,7 @@ function UI.close(player, destroy)
   if not keep then
     destroy_window(player)
   elseif open then
-    -- Only Full Sankey can reuse its drawing. Other tabs draw again when shown.
+    -- Keep the Full Sankey camera. Cells retains its sprite plot in the tab.
     if us.window_tab ~= "sankey" then Canvas.clear(player.index) end
     storage.ui_hidden = storage.ui_hidden or {}
     storage.ui_hidden[player.index] = {us = us, expires = game.tick + HIDDEN_TICKS}
@@ -681,6 +748,7 @@ function UI.expire_hidden(tick)
       hidden[index] = nil
       if f and f.visible == false then
         local tabs = f.ssk_inner.ssk_tabs
+        SK.retire_cell_chart(index, CellsUI.plot(tabs.content_cells))
         SK.retire_window(index, tabs.content_sankey.ssk_chart)
         storage.ui_disposing = storage.ui_disposing or {}
         storage.ui_disposing[index] = true
@@ -691,6 +759,7 @@ function UI.expire_hidden(tick)
 end
 
 function UI.sanitize_saved_states()
+  for index in pairs(storage.cell_overviews and storage.cell_overviews.jobs or {}) do CellsUI.cancel_overview(index) end
   SK.cancel_draws()
   for _,us in pairs(storage.ui or {}) do
     if us.bal_cell_entries then us.bal_cell_capacity = nil end
@@ -704,6 +773,7 @@ end
 
 local function clear_view(index)
   SK.cancel_draw(index)
+  CellsUI.cancel_overview(index)
   SK.discard_retired(index)
   MachineStatus.on_player_removed(index)
   if storage.chart_wheel_zoom then storage.chart_wheel_zoom[index] = nil end
@@ -734,6 +804,7 @@ function UI.on_player_left(index)
     UI.discard_hidden(player)
   end
   SK.cancel_draw(index)
+  CellsUI.cancel_overview(index)
   SK.discard_retired(index)
 end
 
@@ -885,7 +956,9 @@ function UI.dimensions(res, scale)
 end
 
 local function chart_state(us)
-  if us.tab_id == "balance" then return SK.balance_state(us) end
+  if us.tab_id == "balance" then
+    return us.bal_electricity_selected and SK.electricity_state(us) or SK.balance_state(us)
+  end
   if us.tab_id == "cells" then return us.cells and us.cells.chart or us end
   return us.tab_id == "focus" and SK.focus_state(us) or us
 end
@@ -919,7 +992,9 @@ function UI.on_sankey_viewport_setting_changed(player)
 end
 
 function UI.on_sankey_ribbon_setting_changed(player)
-  if UI.is_open(player) and ustate(player.index).tab_id == "sankey" then
+  if not UI.is_open(player) then return end
+  local tab = ustate(player.index).tab_id
+  if tab == "sankey" or tab == "cells" then
     UI.refresh(player, false, false, true, true)
   end
 end
@@ -1158,6 +1233,7 @@ local function switch_tab(player, us, id)
   SK.close_balance_overflow(player)
   close_balance_settings(player, us)
   SK.cancel_draw(player.index)
+  CellsUI.cancel_overview(player.index)
   MaterialPicker.close(player)
   close_inspectors(player)
   ExportUI.close_copy(player, window(player))
@@ -1165,6 +1241,7 @@ local function switch_tab(player, us, id)
   if close_chart_settings(us) and us.tab_id == "sankey" then
     SK.close_flyouts(content(player, "sankey").ssk_chart)
   end
+  if us.tab_id == "cells" then CellsUI.close_flyouts(content(player, "cells")) end
   SK.end_hover(player.index)
   us.tab_id = id
   UI.refresh(player, false, "show")
@@ -1186,6 +1263,71 @@ local function show_tab(player, us, id)
   end
   us.tab_id = id
   UI.open(player)
+end
+
+local function electricity_click(player, us, el)
+  local tags, force = el.tags, ForceScope.force()
+  if ForceScope.view(player) ~= force or tags.force ~= force.index or tags.surface ~= sidx_for(player, us) then return end
+  local action, parent = tags.ssk_electricity, el.parent
+  if action == "open_grid" then
+    local state = us.tab_id == "cells" and us.cells
+    local pane = state and content(player, "cells")
+    local split = pane and pane.ssk_cell_split
+    local power = split and split.ssk_cell_views.ssk_cell_power
+    local body = power and power.ssk_cell_power_body
+    while parent and parent ~= body do parent = parent.parent end
+    if not parent or not state or state.view ~= "power" or state.selected ~= tags.cell then return end
+    local cells = ForceScope.data().production_cells
+    local record = cells and cells.records[state.selected]
+    if not record then return end
+    for _, grid in ipairs(ElectricityBalance.cell_grids(record, game.surfaces[tags.surface], force)) do
+      if grid.anchor == tags.anchor then
+        if us.bal_cell_entries then switch_balance_cell_scope(player, us, "bal_cell_entries", false) end
+        if us.bal_cell_capacity then switch_balance_cell_scope(player, us, "bal_cell_capacity", false) end
+        BalanceUI.grid_preferences(us, true).selected = grid.anchor
+        us.bal_mode = "flow"
+        show_tab(player, us, "balance")
+        return
+      end
+    end
+    return
+  end
+  if us.tab_id ~= "balance" or us.bal_cell_capacity or us.bal_cell_entries then return end
+  if action == "jump_grid" then
+    if not el.enabled or not us.bal_electricity_selected then return end
+    local surface = game.surfaces[tags.surface]
+    local _, _, anchors = ElectricityBalance.networks(surface, force)
+    local target, position, pole = ElectricityBalance.jump_target(anchors[tags.anchor], surface)
+    if not target then return end
+    UI.close(player)
+    player.set_controller { type = defines.controllers.remote, surface = target, position = position }
+    if pole then player.centered_on = pole end
+    return
+  end
+  if action ~= "inspect" and action ~= "favorite" then return end
+  local pane = content(player, "balance")
+  local split = pane and pane.ssk_balance_split
+  local root = split and split.ssk_balance_table.ssk_bal_root
+  local list = root and root.ssk_bal_list.ssk_bal_items
+  while parent and parent ~= list do parent = parent.parent end
+  if not parent then return end
+  if action == "favorite" then
+    BalanceUI.toggle_grid_favourite(us, tags.anchor)
+    UI.refresh(player)
+    return
+  end
+  local preferences = BalanceUI.grid_preferences(us, true)
+  if us.bal_electricity_selected and (preferences.selected == tags.anchor or tags.selected) then return end
+  HistoryUI.clear_hover(player.index)
+  SK.end_hover(player.index)
+  SK.close_balance_overflow(player)
+  MaterialPicker.close(player)
+  close_inspectors(player)
+  close_balance_settings(player, us)
+  close_chart_settings(us)
+  ExportUI.close(window(player), player)
+  preferences.selected = tags.anchor
+  UI.refresh(player, false, false, true)
 end
 
 function UI.on_click(e)
@@ -1233,6 +1375,7 @@ function UI.on_click(e)
   if Cells.on_click(player, el) then return true end
   if MachineStatus.on_click(player, el, UI.close) then return true end
   local us = ustate(e.player_index)
+  if tags.ssk_electricity then electricity_click(player, us, el); return true end
   if RateCard.on_click(player, el, us, UI.close) then return true end
   if e.alt and tags.ssk_card_material then
     return RateCard.toggle(player, us, tags.ssk_card_material)
@@ -1345,6 +1488,9 @@ function UI.on_click(e)
   elseif a == "cell_map_fit" and us.tab_id == "cells" then
     CellsUI.fit(us.cells)
     UI.refresh(player)
+  elseif a == "cell_power_fit" and us.tab_id == "cells" and us.cells.view == "power" then
+    CellsUI.power_fit(us.cells)
+    UI.refresh(player)
   elseif a == "cell_delete" and us.tab_id == "cells" and us.cells.selected then
     Cells.prompt_delete(player, us.cells.selected, true, UI.close)
   elseif a == "help" or a == "transfer_help" or (a == "cell_create_help" and us.tab_id == "cells") then
@@ -1402,9 +1548,11 @@ function UI.on_click(e)
       end
     end
   elseif a == "bal_update" and us.tab_id == "balance" then
+    if not us.bal_cell_capacity and not us.bal_cell_entries then BalanceUI.refresh_electricity(us) end
     UI.refresh(player)
   elseif a == "refresh" then
     if us.tab_id=="transfers" and us.se_logistics then us.se_logistics.rescan_endpoints=true end
+    if us.tab_id == "balance" and not us.bal_cell_capacity and not us.bal_cell_entries then BalanceUI.refresh_electricity(us) end
     UI.refresh(player, false, false, false, true)
   elseif a == "bal_more" and us.tab_id == "balance" then
     local limit_field = balance_filter_prefix(us) .. "limit"
@@ -1448,9 +1596,13 @@ function UI.on_click(e)
     if target == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     if SK.select_focus(fx, key) then fx.pinned = nil
     elseif r == "focus_material" then fx.sel = nil end
-    if target == "balance" then us.bal_mode = "flow" end
+    if target == "balance" then
+      BalanceUI.clear_grid_selection(us)
+      us.bal_mode = "flow"
+    end
     show_tab(player, us, target)
   elseif a == "focus_item" or a == "bal_material" then
+    if us.tab_id == "balance" then BalanceUI.clear_grid_selection(us) end
     if us.tab_id == "balance" and us.bal_cell_entries then clear_balance_entry(us) end
     local fx = us.tab_id == "balance" and SK.balance_state(us) or SK.focus_state(us)
     local previous = fx.focus
@@ -1473,6 +1625,7 @@ function UI.change_observed_force(player, force)
   clear_view(player.index)
   local us = ustate(player.index)
   us.observed_force, us.tab_id, us.period = force, tab, period
+  us.bal_grid_preferences = old.bal_grid_preferences
   us.spectator_access = ForceScope.spectator(player)
   if surface then
     for _, choice in ipairs(ForceScope.run(force or player.force, surface_choices, nil, force or player.force)) do
@@ -1539,6 +1692,10 @@ function UI.on_selection(e)
     Cells.on_split_mode(game.get_player(e.player_index), el)
     return true
   end
+  if tags.ssk_cell_type then
+    Cells.on_type(game.get_player(e.player_index), el)
+    return true
+  end
   local handled, key, target = MaterialPicker.selection(e)
   if handled then
     if key then
@@ -1556,6 +1713,7 @@ function UI.on_selection(e)
           chart.focus_hist, chart.focus_forward, chart.earlier_focus_materials = {}, {}, nil
           chart.focus_trail_prefix = nil
         else
+          BalanceUI.clear_grid_selection(us)
           if us.bal_cell_entries then clear_balance_entry(us) end
           SK.select_focus(chart, key)
         end
@@ -1636,7 +1794,8 @@ function UI.on_selection(e)
     UI.refresh(game.get_player(e.player_index))
     return true
   end
-  local chart = chart_state(ustate(e.player_index))
+  local us = ustate(e.player_index)
+  local chart = chart_state(us)
   local previous = chart.focus
   local r = SK.on_selection(e, chart)
   if not r then return false end
@@ -1786,6 +1945,13 @@ function UI.on_tab_changed(e)
     local c = content(player, "balance")
     local split = c and c.ssk_balance_split
     if us.tab_id ~= "balance" or not split or f ~= split.ssk_balance_focus.ssk_balance_inspector_tabs then return false end
+    if us.bal_electricity_selected then
+      us.bal_mode = f.selected_tab_index == 2 and "history" or "flow"
+      close_chart_settings(us)
+      clear_grid_inspector(player, f)
+      UI.refresh(player, false, false, true)
+      return true
+    end
     HistoryUI.clear_hover(e.player_index)
     us.bal_mode = f.selected_tab_index == 3 and f.ssk_balance_cell_history_tab and "cell_history"
       or f.selected_tab_index == 2 and "history" or "flow"
@@ -1887,6 +2053,15 @@ function UI.on_value_changed(e)
       el.parent.parent.ssk_cell_camera.zoom = view.zoom
     end
     return true
+  elseif el.tags.ssk_ui == "cell_power_zoom" then
+    local us = ustate(e.player_index)
+    local state = us.cells
+    local camera = el.parent.parent.parent.ssk_cell_power_camera
+    if us.tab_id == "cells" and state and state.view == "power" and camera and camera.visible then
+      local zoom = CellsUI.power_zoom(state, el.slider_value)
+      if zoom then camera.zoom = zoom end
+    end
+    return true
   elseif el.tags.ssk_ui == "rail_preview_zoom" then
     local state = ustate(e.player_index).cells
     if state and state.rail then
@@ -1937,8 +2112,12 @@ function UI.auto_refresh(phase, slots)
 end
 
 function UI.step_chart_draws(tick)
-  local player = SK.step_draws(tick)
-  if player then sync_scroll_thumbs(player) end
+  -- Share the draw budget with data preparation while both queues have work.
+  local drawing = storage.sk_draws or storage.sk_retired
+  if (drawing and tick % 2 == 0) or not CellsUI.step_overviews(tick) then
+    local player = SK.step_draws(tick)
+    if player then sync_scroll_thumbs(player) end
+  end
   SK.step_inspections(tick)
   for index in pairs(storage.ui_disposing or {}) do
     if not SK.retiring(index) then
@@ -1962,7 +2141,9 @@ function UI.on_force_changed(player)
   UI.ensure_button(player)
   UI.close(player, true)
   RateCard.close_scoped(player)
+  local old = storage.ui and storage.ui[player.index]
   clear_view(player.index)
+  if old and old.bal_grid_preferences then ustate(player.index).bal_grid_preferences = old.bal_grid_preferences end
 end
 
 function UI.on_chart_surface_deleted(index)
@@ -1975,6 +2156,7 @@ function UI.on_chart_surface_deleted(index)
     if us and (us.sidx == index or canvas_deleted) then UI.discard_hidden(player) end
     if us and (us.sidx == index or canvas_deleted and us.renderer == "poly") then
       SK.cancel_draw(player.index)
+      CellsUI.cancel_overview(player.index)
       us.render_fingerprint = nil
       local render = storage.sk_render and storage.sk_render[player.index]
       if render then render.completed_canvas = nil end

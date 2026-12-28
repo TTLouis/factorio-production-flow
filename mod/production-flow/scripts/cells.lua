@@ -1,3 +1,5 @@
+local PowerFlow = require("scripts.cell_power_flow")
+local Electricity = require("scripts.electricity")
 local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local Selection = require("shared.cell_selection")
@@ -28,6 +30,9 @@ local function split_edited(session)
 end
 local supported = {}
 for _, kind in ipairs(Selection.types) do supported[kind] = true end
+local power_types = Selection.power_equipment
+local type_options = { "auto", "production", "electricity" }
+Cells.POWER_BADGE = "[img=tooltip-category-electricity] "
 
 local function state()
   local force_data = ForceScope.data()
@@ -62,15 +67,15 @@ function Cells.prune_transport_adjustments()
   end
 end
 
-local function eligible(entity, surface_index)
-  return entity.valid and supported[entity.type] and entity.unit_number
+local function eligible(entity, surface_index, types)
+  return entity.valid and types[entity.type] and entity.unit_number
     and (entity.surface_index or entity.surface.index) == surface_index and entity.force == ForceScope.force()
 end
 
-local function live_members(entities, surface_index)
+local function live_members(entities, surface_index, types)
   local members, count = {}, 0
-  for _, entity in pairs(entities) do
-    if eligible(entity, surface_index) and not members[entity.unit_number] then
+  for _, entity in pairs(entities or {}) do
+    if eligible(entity, surface_index, types or supported) and not members[entity.unit_number] then
       members[entity.unit_number] = entity
       count = count + 1
     end
@@ -86,25 +91,25 @@ local function position_key(position)
   return math.floor(position.x * 2 + 0.5) .. ":" .. math.floor(position.y * 2 + 0.5)
 end
 
-local function spot(entity)
-  return { x = entity.position.x, y = entity.position.y, w = entity.tile_width, h = entity.tile_height }
+local function spot(entity, power)
+  return { x = entity.position.x, y = entity.position.y, w = entity.tile_width, h = entity.tile_height,
+    power_kind = power and entity.type or nil,
+    electric = not power and entity.prototype and entity.prototype.electric_energy_source_prototype ~= nil or nil }
 end
 
-local function positions_of(members)
+local function positions_of(members, power_members)
   local positions = {}
-  for unit, entity in pairs(members) do
+  for unit, entity in pairs(members or {}) do
     if entity.valid then positions[unit] = spot(entity) end
+  end
+  for unit, entity in pairs(power_members or {}) do
+    if entity.valid then positions[unit] = spot(entity, true) end
   end
   return positions
 end
 
-local function vacant_slots(record)
-  local vacant = {}
-  local positions = record.positions or {}
-  for unit, entity in pairs(record.members) do
-    if not entity.valid and positions[unit] then vacant[unit] = positions[unit] end
-  end
-  return vacant
+local function member_at(record, unit)
+  return (record.power_members and record.power_members[unit]) or record.members[unit]
 end
 
 local function draft_vacancies(draft)
@@ -112,16 +117,19 @@ local function draft_vacancies(draft)
   if not original or original.surface_index ~= draft.surface_index then return vacant end
   local positions = original.positions or {}
   for unit in pairs(draft.vacant or {}) do
-    local entity = original.members[unit]
+    local entity = member_at(original, unit)
     if entity and not entity.valid then vacant[unit] = positions[unit] end
   end
   for unit, entity in pairs(draft.members or {}) do
     if not entity.valid then vacant[unit] = positions[unit] end
   end
+  for unit, entity in pairs(draft.power_members or {}) do
+    if not entity.valid then vacant[unit] = positions[unit] end
+  end
   return vacant
 end
 
-local function keep_vacancies(draft, members, positions)
+local function keep_vacancies(draft, members, power_members, positions)
   local vacant = draft_vacancies(draft)
   if not next(vacant) then return end
   local occupied = {}
@@ -129,7 +137,8 @@ local function keep_vacancies(draft, members, positions)
   for unit, position in pairs(vacant) do
     local key = position_key(position)
     if not occupied[key] then
-      members[unit], positions[unit], occupied[key] = draft.original.members[unit], position, true
+      local group = position.power_kind and power_members or members
+      group[unit], positions[unit], occupied[key] = member_at(draft.original, unit), position, true
     end
   end
 end
@@ -140,12 +149,43 @@ local function count_keys(map)
   return count
 end
 
+local storage_types = Selection.reserves
+
+function Cells.power_type(record)
+  if record.type_override then return record.type_override end
+  if (record.generator_count or 0) > 0 then return "electricity" end
+  if (record.reserve_count or record.accumulator_count or 0) > 0 and not next(record.members or {}) then return "storage" end
+  return "production"
+end
+
+function Cells.has_power_tab(record)
+  return record ~= nil and ((record.generator_count or 0) > 0
+    or (record.reserve_count or record.accumulator_count or 0) > 0
+    or (record.electric_count or 0) > 0
+    or record.type_override == "electricity" or record.type_override == "storage")
+end
+
+Cells.has_power = Cells.has_power_tab
+
+local function add_unit(units, unit, id)
+  local list = units[unit]
+  if not list then list = {}; units[unit] = list end
+  list[#list + 1] = id
+  return list
+end
+
+function Cells.revision()
+  local cells = ForceScope.data().production_cells
+  return cells and cells.revision or 0
+end
+
 -- storage.production_cells.slots[surface_index][position_key][cell_id] = unit_number
 -- storage.cell_units[unit_number] = { cell_id, ... } is read by the sampler to
 -- attribute measured crafts; ids are sorted so attribution order is stable.
 function Cells.reindex()
   local cells = state()
-  local slots, units, children = {}, {}, {}
+  cells.revision = (cells.revision or 0) + 1
+  local slots, units, power_units, children = {}, {}, {}, {}
   local ids = {}
   for id in pairs(cells.records) do ids[#ids + 1] = id end
   table.sort(ids)
@@ -154,22 +194,33 @@ function Cells.reindex()
     local scope = record.parent_id or 0
     children[scope] = children[scope] or {}
     children[scope][#children[scope] + 1] = id
-    if not record.positions then record.positions = positions_of(record.members) end
+    if not record.positions then record.positions = positions_of(record.members, record.power_members) end
     record.since = record.since or game.tick
     local by_key = slots[record.surface_index] or {}
     slots[record.surface_index] = by_key
+    local generators, consumers, reserves = 0, 0, 0
     for unit, position in pairs(record.positions) do
+      local entity = member_at(record, unit)
+      if entity and entity.valid then
+        if record.power_members and record.power_members[unit] then
+          position.power_kind = entity.type
+        else
+          position.electric = entity.prototype and entity.prototype.electric_energy_source_prototype ~= nil or nil
+        end
+      end
+      if Selection.generators[position.power_kind] then generators = generators + 1 end
+      if storage_types[position.power_kind] then reserves = reserves + 1 end
+      if position.electric then consumers = consumers + 1 end
       local key = position_key(position)
       by_key[key] = by_key[key] or {}
       by_key[key][id] = unit
     end
-    for unit in pairs(record.members) do
-      local list = units[unit]
-      if not list then list = {}; units[unit] = list end
-      list[#list + 1] = id
-    end
+    record.generator_count, record.electric_count = generators, consumers
+    record.reserve_count = reserves
+    for unit in pairs(record.members) do add_unit(units, unit, id) end
+    for unit in pairs(record.power_members or {}) do add_unit(power_units, unit, id) end
   end
-  cells.slots, cells.children = slots, children
+  cells.slots, cells.power_units, cells.children = slots, power_units, children
   -- Only peers compete in an overview; ancestor inclusion is intentional.
   local shared = {}
   for unit, list in pairs(units) do
@@ -187,6 +238,16 @@ function Cells.reindex()
   end
   Sampler.set_cell_membership(next(units) and units or nil, next(shared) and shared or nil)
   Rail.reindex(cells.records)
+end
+
+local function includes_members(parent, child)
+  for unit in pairs(child.members or {}) do
+    if not parent.members[unit] then return false end
+  end
+  for unit in pairs(child.power_members or {}) do
+    if not (parent.power_members and parent.power_members[unit]) then return false end
+  end
+  return true
 end
 
 -- Destination ids can already exist, including the same parent and child ids.
@@ -217,47 +278,58 @@ function Cells.valid_hierarchy(records, record)
     seen[current.id] = true
     current = current.parent_id and records[current.parent_id]
   end
-  if parent then
-    for unit in pairs(record.members) do
-      if not parent.members[unit] then return false, "cells-outside-parent" end
-    end
-  end
+  if parent and not includes_members(parent, record) then return false, "cells-outside-parent" end
   for _, child in pairs(records) do
     if child.parent_id == record.id then
       if child.surface_index ~= record.surface_index then return false, "cells-child-members" end
-      for unit in pairs(child.members) do
-        if not record.members[unit] then return false, "cells-child-members" end
-      end
+      if not includes_members(record, child) then return false, "cells-child-members" end
     end
   end
   return true
 end
 
-function Cells.missing(record)
-  return count_keys(vacant_slots(record))
+function Cells.missing(record, crafting_only)
+  local positions = record.positions or {}
+  local count = 0
+  for unit, entity in pairs(record.members) do
+    if not entity.valid and positions[unit] then count = count + 1 end
+  end
+  if not crafting_only then
+    for unit, entity in pairs(record.power_members or {}) do
+      if not entity.valid and positions[unit] then count = count + 1 end
+    end
+  end
+  return count
 end
 
--- Called for every built or revived crafting machine. Re-attaches it to each cell
--- whose member at the same position is gone. Valid members are never replaced.
+-- Reattach a built member to any matching vacant slot at its position.
 function Cells.on_built(entity)
   local force_data = ForceScope.data()
   local cells = force_data.production_cells
-  if not (cells and next(cells.records) and entity and entity.valid and supported[entity.type]) then return end
-  if not cells.slots then Cells.reindex() end
+  if not (cells and next(cells.records) and entity and entity.valid) then return end
+  local power = power_types[entity.type]
+  if not (power or supported[entity.type]) then return end
+  if not (cells.slots and cells.power_units) then Cells.reindex() end
   local surface_index = entity.surface_index or entity.surface.index
   local by_key = cells.slots[surface_index]
   local slot = by_key and by_key[position_key(entity.position)]
   if not slot then return end
   local unit = entity.unit_number
-  if not (unit and eligible(entity, surface_index)) then return end
+  if not (unit and eligible(entity, surface_index, power and power_types or supported)) then return end
   local affected_units
   for id, old in pairs(slot) do
     local record = cells.records[id]
-    local previous = record and record.members[old]
-    if record and old ~= unit and not (previous and previous.valid) and not record.members[unit] then
-      record.members[old], record.positions[old] = nil, nil
-      record.members[unit] = entity
-      record.positions[unit] = spot(entity)
+    local position = record and record.positions[old]
+    local old_kind = position and position.power_kind
+    local matches = power and old_kind and (old_kind == entity.type
+      or (Selection.generators[old_kind] and Selection.generators[entity.type])) or not power and not old_kind
+    local group = record and (power and record.power_members or not power and record.members)
+    local previous = group and group[old]
+    if matches and previous and not previous.valid and old ~= unit and not group[unit] then
+      local replacement = spot(entity, power)
+      group[old], record.positions[old] = nil, nil
+      group[unit], record.positions[unit] = entity, replacement
+      record.electric_count = (record.electric_count or 0) + (replacement.electric and 1 or 0) - (position.electric and 1 or 0)
       slot[id] = unit
       affected_units = affected_units or {}
       affected_units[old] = true
@@ -265,15 +337,21 @@ function Cells.on_built(entity)
     end
   end
   if affected_units then
+    cells.revision = (cells.revision or 0) + 1
     local new_units, new_shared = {}, {}
     local sorted_ids = {}
     for id in pairs(cells.records) do sorted_ids[#sorted_ids + 1] = id end
     table.sort(sorted_ids)
+    if power then
+      for target in pairs(affected_units) do cells.power_units[target] = nil end
+    end
     for target in pairs(affected_units) do
       local list, counts = {}, {}
       for _, id in ipairs(sorted_ids) do
         local record = cells.records[id]
-        if record.members[target] then
+        if power then
+          if record.power_members and record.power_members[target] then add_unit(cells.power_units, target, id) end
+        elseif record.members[target] then
           list[#list + 1] = id
           local scope = record.parent_id or 0
           counts[scope] = (counts[scope] or 0) + 1
@@ -288,7 +366,7 @@ function Cells.on_built(entity)
         if next(sh) then new_shared[target] = sh end
       end
     end
-    Sampler.update_cell_units(affected_units, new_units, new_shared)
+    if not power then Sampler.update_cell_units(affected_units, new_units, new_shared) end
   end
 end
 
@@ -301,10 +379,11 @@ local CLONE_GRACE_TICKS = 600
 
 function Cells.on_cloned(source, destination)
   local force_data = ForceScope.data()
+  local cells = force_data.production_cells
   local units = force_data.cell_units
-  local ids = units and source and source.valid and source.unit_number and units[source.unit_number]
+  local unit = source and source.valid and source.unit_number
+  local ids = unit and ((units and units[unit]) or (cells and cells.power_units and cells.power_units[unit]))
   if not (ids and destination and destination.valid and destination.unit_number) then return end
-  local cells = state()
   local pending = cells.clones or {}
   local origin = source.position
   cells.clones = pending
@@ -315,6 +394,9 @@ function Cells.on_cloned(source, destination)
       if not move then
         local live = {}
         for unit, entity in pairs(record.members) do
+          if entity.valid then live[unit] = true end
+        end
+        for unit, entity in pairs(record.power_members or {}) do
           if entity.valid then live[unit] = true end
         end
         move = { first = game.tick, live = live, map = {} }
@@ -328,7 +410,26 @@ function Cells.on_cloned(source, destination)
 end
 
 local function translated_slot(position, dx, dy)
-  return { x = position.x + dx, y = position.y + dy, w = position.w, h = position.h }
+  return { x = position.x + dx, y = position.y + dy, w = position.w, h = position.h,
+    power_kind = position.power_kind, electric = position.electric }
+end
+
+local function move_members(record, move, surface, uniform, dx, dy)
+  local members, power_members, positions = {}, {}, {}
+  local function move_group(original, group, power)
+    for unit, entity in pairs(original or {}) do
+      local copy = move.map[unit]
+      if copy and copy.valid then
+        group[copy.unit_number], positions[copy.unit_number] = copy, spot(copy, power)
+      elseif uniform and not move.live[unit] and record.positions[unit] then
+        group[unit], positions[unit] = entity, translated_slot(record.positions[unit], dx, dy)
+      end
+    end
+  end
+  move_group(record.members, members)
+  move_group(record.power_members, power_members, true)
+  record.members, record.power_members = members, next(power_members) and power_members or nil
+  record.positions, record.surface_index = positions, surface
 end
 
 ---@param final boolean? Decide now (the source surface is being deleted).
@@ -344,14 +445,15 @@ function Cells.resolve_clones(final)
     if record and not record.parent_id then
       local remaining, surface, complete = false, nil, true
       for unit in pairs(move.live) do
-        local original = record.members[unit]
+        local original = member_at(record, unit)
         if original and original.valid then remaining = true end
         local copy = move.map[unit]
         if not (copy and copy.valid) then
           complete = false
         else
           surface = surface or copy.surface.index
-          if not eligible(copy, surface) then complete = false end
+          local power = record.power_members and record.power_members[unit]
+          if not eligible(copy, surface, power and power_types or supported) then complete = false end
         end
       end
       if remaining then
@@ -359,13 +461,10 @@ function Cells.resolve_clones(final)
       elseif not final and game.tick <= move.first then
         waiting = true
       elseif complete and surface then
-        local members, positions = {}, {}
         local dx, dy, uniform = nil, nil, true
         for unit in pairs(move.live) do
           local copy = move.map[unit]
-          local position = spot(copy)
-          members[copy.unit_number] = copy
-          positions[copy.unit_number] = position
+          local position = copy.position
           local origin = (move.origins and move.origins[unit]) or record.positions[unit]
           if origin then
             local x, y = position.x - origin.x, position.y - origin.y
@@ -377,30 +476,13 @@ function Cells.resolve_clones(final)
         end
         -- Vacant slots have no clone. A common offset locates them on the new
         -- surface. With inconsistent offsets there is no safe replacement slot.
-        if uniform then
-          for unit, entity in pairs(record.members) do
-            if not entity.valid and not move.live[unit] and record.positions[unit] then
-              members[unit], positions[unit] = entity, translated_slot(record.positions[unit], dx, dy)
-            end
-          end
-        end
-        record.members, record.positions, record.surface_index = members, positions, surface
+        move_members(record, move, surface, uniform, dx, dy)
         -- The root's complete move decides the whole tree. Descendants use the
         -- same mapping, never move independently on a partial child clone.
         local function move_children(parent_id)
           for _, child_id in ipairs((cells.children and cells.children[parent_id]) or {}) do
             local child = cells.records[child_id]
-            local child_members, child_positions = {}, {}
-            for unit in pairs(child.members) do
-              local copy = move.map[unit]
-              if copy and copy.valid then
-                child_members[copy.unit_number], child_positions[copy.unit_number] = copy, spot(copy)
-              elseif uniform and not move.live[unit] and child.positions[unit] then
-                child_members[unit] = child.members[unit]
-                child_positions[unit] = translated_slot(child.positions[unit], dx, dy)
-              end
-            end
-            child.members, child.positions, child.surface_index = child_members, child_positions, surface
+            move_members(child, move, surface, uniform, dx, dy)
             move_children(child_id)
           end
         end
@@ -418,9 +500,9 @@ end
 local SIDES = { "inputs", "outputs" }
 Cells.SIDES = SIDES
 
-local function boundary_flows(members, inputs)
+local function boundary_flows(members, inputs, rates, fuels)
   local net, produced, consumed = {}, {}, {}
-  local rates, fuels = Capacity.rates(members, nil, inputs, inputs ~= nil)
+  if not rates then rates, fuels = Capacity.rates(members, nil, inputs, inputs ~= nil) end
   Capacity.flows(rates,
     function(_, key, rate)
       net[key] = (net[key] or 0) - rate
@@ -552,9 +634,10 @@ local function main_product(produced, before, rates)
   return best:sub(1, 5) == "item/" and best:sub(6) or best
 end
 
-local function suggested_item(members, inputs)
-  local net, produced, rates, fuels = boundary_flows(members, inputs or {})
+local function suggested_item(members, inputs, power_members, rates, fuels)
+  local net, produced, rates, fuels = boundary_flows(members, inputs or {}, rates, fuels)
   return main_product(produced, material_order(net, produced, rates, fuels).outputs, rates)
+    or PowerFlow.display_item(power_members)
 end
 
 local function copy_ports(ports)
@@ -567,24 +650,42 @@ end
 
 -- Default boundary from the recipes and the belts, pipes and chests crossing
 -- the drag area. Burner fuel made inside the cell is not an output.
-local function initial_ports(draft, net, produced, consumed, rates, fuels)
+local function add_power_ports(ports, power, produced, consumed, net, fuels)
+  -- Use production topology for power intermediates even if rated stages are
+  -- mismatched or the drag crosses part of the heat/steam network.
+  for key in pairs(power.inputs) do
+    if power.outputs[key] then
+      ports.inputs[key], ports.outputs[key] = nil, nil
+    elseif not produced[key] or (net[key] or 0) + power.net[key] < 0 then
+      ports.inputs[key], ports.outputs[key] = true, nil
+    end
+  end
+  for key in pairs(power.outputs) do
+    if not (power.inputs[key] or fuels[key]) and not consumed[key] then
+      ports.inputs[key], ports.outputs[key] = nil, true
+    end
+  end
+end
+
+local function initial_ports(draft, net, produced, consumed, rates, fuels, power)
   local ports = copy_ports(PortSuggestions.suggest(net, produced, consumed, rates, fuels,
     game.surfaces[draft.surface_index], draft.selection_area))
   for fuel in pairs(fuels) do ports.outputs[fuel] = nil end
+  add_power_ports(ports, power, produced, consumed, net, fuels)
   return ports
 end
 
 -- Proposed subdivisions get their ports when first opened or applied, so an
 -- Shift-drag does not scan the boundary of every proposal at once.
-local function ensure_ports(draft, members)
+local function ensure_ports(draft, members, power_members)
   if draft.ports then return end
   local net, produced, rates, fuels, consumed = boundary_flows(members, {})
-  draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels)
+  draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels, PowerFlow.ports(power_members))
 end
 
 local function port_prototype(key)
   local kind, name = key:match("^(%a+)/(.+)$")
-  return kind == "item" and prototypes.item[name] or kind == "fluid" and prototypes.fluid[name] or nil
+  return PowerFlow.port(key) or kind == "item" and prototypes.item[name] or kind == "fluid" and prototypes.fluid[name] or nil
 end
 
 local function display_prototype(key)
@@ -599,16 +700,143 @@ local function remember_name(player, draft)
   if form then draft.name = form.ssk_cell_name_column.ssk_cell_name.text end
 end
 
+-- Track steam tanks and tanks deliberately dragged into a thermal plant.
+-- Train buffers retain their ownership even when the drag includes generators.
+local function filter_power_tanks(draft, power_members, vacant)
+  local thermal = false
+  for _, entity in pairs(power_members) do
+    if entity.type == "generator" then thermal = true; break end
+  end
+  if not thermal then
+    for _, position in pairs(vacant or {}) do
+      if position.power_kind == "generator" then thermal = true; break end
+    end
+  end
+  local rail = ForceScope.data().cell_rail
+  local buffers = {}
+  for _, stop in pairs(draft.stops or {}) do
+    for unit in pairs(stop.buffers) do buffers[unit] = true end
+  end
+  for unit, entity in pairs(power_members) do
+    if entity.type == "storage-tank" then
+      local station = rail and rail.buffers and rail.buffers[unit]
+      local owner = station and rail.stops[station]
+      local original = draft.original and draft.original.power_members
+      if buffers[unit] or (owner and owner.cell ~= draft.id)
+        or not (thermal or (original and original[unit]) or Electricity.contains_steam(entity)) then
+        power_members[unit] = nil
+      end
+    end
+  end
+end
+
+local function draft_members(draft)
+  local members, count = live_members(draft.members, draft.surface_index)
+  local power_members = live_members(draft.power_members, draft.surface_index, power_types)
+  local vacant = draft_vacancies(draft)
+  filter_power_tanks(draft, power_members, vacant)
+  local positions = positions_of(members, power_members)
+  if draft.id then keep_vacancies(draft, members, power_members, positions) end
+  return members, power_members, positions, count > 0 or next(power_members) ~= nil
+end
+
+local function power_counts(power_members, vacant)
+  local generators, reserves = 0, 0
+  local function count(kind)
+    if Selection.generators[kind] then generators = generators + 1 end
+    if storage_types[kind] then reserves = reserves + 1 end
+  end
+  for _, entity in pairs(power_members or {}) do
+    if entity.valid then count(entity.type) end
+  end
+  for _, position in pairs(vacant or {}) do count(position.power_kind) end
+  return generators, reserves
+end
+
+local function resolved_type(draft, vacant)
+  local generators, reserves = power_counts(draft.power_members, vacant or draft_vacancies(draft))
+  local kind = Cells.power_type { type_override = draft.type_override, generator_count = generators,
+    reserve_count = reserves, members = draft.members }
+  return kind, generators
+end
+
+local function type_preview(draft, vacant)
+  local kind, generators = resolved_type(draft, vacant)
+  local resolved = Loc(kind == "electricity" and "elec-cell-type-electricity"
+    or kind == "storage" and "elec-cell-type-storage" or "elec-cell-type-production")
+  return generators > 0 and Loc("elec-cell-type-preview", resolved, generators) or resolved
+end
+
+function Cells.on_type(player, element)
+  if not ForceScope.can_edit_cells(player) then return end
+  local draft = state().drafts[player.index]
+  local choice = type_options[element.selected_index]
+  if not draft or not choice then return end
+  draft.type_override = choice ~= "auto" and choice or nil
+  if draft.proposed then draft.touched = true end
+  remember_name(player, draft)
+  Cells.open(player)
+end
+
 -- A saved cell's boundary. Cells saved before boundaries were chosen by hand
 -- keep every net flow of their machines.
-function Cells.boundary(record, members)
+function Cells.boundary(record, members, rates, fuels, power)
   if record.ports then return record.ports end
-  local net = boundary_flows(members or Cells.members(record))
-  return net_ports(net)
+  local net, produced, _, fuels, consumed = boundary_flows(members or Cells.members(record), nil, rates, fuels)
+  local ports = net_ports(net)
+  add_power_ports(ports, power or PowerFlow.ports(Cells.power_members(record)), produced, consumed, net, fuels)
+  return ports
 end
 
 function Cells.members(record)
   return live_members(record.members, record.surface_index)
+end
+
+-- The caller checks the Cells revision before resuming a scan. A replacement
+-- changes the member table and invalidates its iterator.
+function Cells.step_members(record, scan, limit, visit)
+  local positions = record.positions or {}
+  while limit > 0 do
+    local is_power = scan.scanning_power
+    local members = is_power and (record.power_members or {}) or record.members
+    local unit, entity = next(members, scan.cursor)
+    if unit then
+      scan.cursor, limit = unit, limit - 1
+      if eligible(entity, record.surface_index, is_power and power_types or supported) then
+        local live_unit = entity.unit_number
+        local found = is_power and scan.power_members or scan.members
+        if not found[live_unit] then
+          found[live_unit] = entity
+          if is_power then
+            local priority = Selection.generators[entity.type] and 2 or 1
+            local best = scan.power_display_unit
+            if not best or priority > scan.power_priority or (priority == scan.power_priority and live_unit < best) then
+              scan.power_display_unit, scan.power_priority = live_unit, priority
+            end
+          end
+          if visit then visit(live_unit, entity, is_power) end
+        end
+      elseif not is_power and not entity.valid and positions[unit] then
+        scan.missing = scan.missing + 1
+      end
+    elseif is_power or not record.power_members then
+      return limit, true
+    else
+      scan.scanning_power, scan.cursor, scan.power_members = true, nil, {}
+    end
+  end
+  return limit, false
+end
+
+function Cells.power_members(record)
+  return (live_members(record.power_members, record.surface_index, power_types))
+end
+
+function Cells.has_power_members(record)
+  for _, entity in pairs(record.power_members or {}) do
+    if eligible(entity, record.surface_index, power_types) then return true end
+  end
+  return false
 end
 
 -- Display items are stored as an item name (older cells and items) or a typed
@@ -621,9 +849,15 @@ local function display_key(value)
 end
 
 -- The typed key of the cell's display item or fluid.
-function Cells.display_item(record, members)
-  if record.display_item ~= nil then return display_key(record.display_item) end
-  return display_key(suggested_item(members, record.ports and record.ports.inputs))
+function Cells.display_item(record, members, rates, fuels, power_members)
+  local value = record.display_item
+  power_members = power_members or record.power_members
+  if value == nil then value = suggested_item(members, record.ports and record.ports.inputs, power_members, rates, fuels) end
+  -- Older power cells may have been saved before the automatic icon existed.
+  if value == false then value = PowerFlow.display_item(power_members) end
+  local key = display_key(value)
+  local virtual = key and PowerFlow.port(key)
+  return virtual and virtual.sprite or key
 end
 
 function Cells.close(player)
@@ -735,6 +969,52 @@ function Cells.on_rail_role(player, element)
   end
 end
 
+local function power_equipment_summary(panel, draft, power_members, vacant)
+  if not next(power_members) and resolved_type(draft, vacant) ~= "electricity" then return end
+  local group = panel.add { type = "flow", name = "ssk_cell_power_equipment", direction = "vertical" }
+  group.style.horizontally_stretchable, group.style.vertical_spacing = true, 0
+  local title = group.add { type = "frame", style = "subheader_frame" }
+  title.style.horizontally_stretchable = true
+  title.add { type = "label", caption = Loc("elec-editor-equipment"), style = "subheader_caption_label" }
+  local list = group.add { type = "flow", direction = "vertical" }
+  list.style.padding = 8
+  list.style.vertical_spacing = 2
+  local totals = Electricity.summary(draft)
+  local thermal, storage_counts = {}, {}
+  for _, entity in pairs(power_members) do
+    local kind = entity.type
+    local counts = kind == "accumulator" or kind == "storage-tank" or kind == "heat-pipe" or kind == "heat-interface"
+    local group_counts = counts and storage_counts or thermal
+    if kind == "boiler" and entity.prototype and entity.prototype.heat_energy_source_prototype then kind = "exchanger" end
+    if not Selection.generators[kind] then group_counts[kind] = (group_counts[kind] or 0) + 1 end
+  end
+  local function line(caption)
+    local label = list.add { type = "label", caption = caption }
+    label.style.single_line, label.style.maximal_width = false, 348
+  end
+  local function equipment(...)
+    local parts = {}
+    for i = 1, select("#", ...) do
+      local part = select(i, ...)
+      if part then parts[#parts + 1] = part end
+    end
+    if #parts > 0 then line(Loc.join_list(parts, " · ")) end
+  end
+  line(Loc("elec-editor-generators", totals.generator_count, Electricity.watts(totals.capacity_w)))
+  equipment(
+    thermal.reactor and Loc("elec-editor-reactors", thermal.reactor),
+    thermal.exchanger and Loc("elec-editor-exchangers", thermal.exchanger),
+    thermal.boiler and Loc("elec-editor-boilers", thermal.boiler),
+    thermal["fusion-reactor"] and Loc("elec-editor-fusion-reactors", thermal["fusion-reactor"]))
+  equipment(
+    storage_counts.accumulator and Loc("elec-editor-accumulators", storage_counts.accumulator),
+    storage_counts["storage-tank"] and Loc("elec-editor-tanks", storage_counts["storage-tank"]),
+    storage_counts["heat-pipe"] and Loc("elec-editor-heat-pipes", storage_counts["heat-pipe"]),
+    storage_counts["heat-interface"] and Loc("elec-editor-heat-interfaces", storage_counts["heat-interface"]))
+  local consumers = Electricity.consumer_draw(draft).consumer_count
+  if consumers > 0 then line(Loc("elec-editor-consumers", consumers)) end
+end
+
 function Cells.open(player, focus_side, focus_key)
   Cells.close(player)
   if not ForceScope.can_edit_cells(player) then return end
@@ -759,7 +1039,10 @@ function Cells.open(player, focus_side, focus_key)
   bar.style.horizontally_stretchable = true
   if draft then
     local members, count = live_members(draft.members, draft.surface_index)
-    bar.add { type = "label", style = "subheader_caption_label", caption = Loc("cells-machine-count", count) }
+    local power_members, power_count = live_members(draft.power_members, draft.surface_index, power_types)
+    local total = count + power_count
+    bar.add { type = "label", style = "subheader_caption_label",
+      caption = power_count > 0 and Loc("elec-cell-member-count", total) or Loc("cells-machine-count", count) }
     local missing = count_keys(vacant)
     if missing > 0 then
       bar.add { type = "label", name = "ssk_cell_missing", style = "subheader_caption_label",
@@ -767,9 +1050,9 @@ function Cells.open(player, focus_side, focus_key)
     end
     local right = bar.add { type = "empty-widget" }
     right.style.horizontally_stretchable = true
-    action(bar, "add", "utility/add", Loc("cells-add-machines"))
-    action(bar, "remove", "utility/close", Loc("cells-remove-machines"), "tool_button_red").enabled = count > 0
-    action(bar, "select", "utility/cross_select", Loc("cells-reselect"))
+    action(bar, "add", "utility/add", Loc("elec-cell-add-members"))
+    action(bar, "remove", "utility/close", Loc("elec-cell-remove-members"), "tool_button_red").enabled = total > 0
+    action(bar, "select", "utility/cross_select", Loc("elec-cell-reselect-members"))
     if missing > 0 then action(bar, "forget", "utility/trash", Loc("cells-forget-missing"), "tool_button_red") end
     do
       local session = draft.session
@@ -817,7 +1100,7 @@ function Cells.open(player, focus_side, focus_key)
       local actions = group.add { type = "flow", name = "actions", direction = "horizontal" }
       local add = actions.add { type = "sprite-button", style = "tool_button", sprite = "utility/add",
         tooltip = Loc("cells-add-subdivision"), tags = { ssk_cell = "draft_add" } }
-      add.enabled = count > 0
+      add.enabled = total > 0
       if session and session.active > 0 then
         actions.add { type = "sprite-button", name = "discard", style = "tool_button_red", sprite = "utility/trash",
           tooltip = Loc("cells-discard-subdivision"), tags = { ssk_cell = "draft_discard" } }
@@ -832,12 +1115,26 @@ function Cells.open(player, focus_side, focus_key)
     name_column.add { type = "label", caption = Loc("cells-name") }
     local field = name_column.add { type = "textfield", name = "ssk_cell_name", text = draft.name }
     field.style.horizontally_stretchable = true
+    field.style.maximal_width = 0
     field.focus()
+    name_column.add { type = "label", caption = Loc("elec-cell-type") }.style.top_margin = 4
+    local type_field = name_column.add { type = "drop-down", name = "ssk_cell_type", tags = { ssk_cell_type = true },
+      items = { Loc("elec-cell-type-auto"), Loc("elec-cell-type-production"), Loc("elec-cell-type-electricity") },
+      selected_index = draft.type_override == "electricity" and 3 or draft.type_override == "production" and 2 or 1 }
+    type_field.style.horizontally_stretchable = true
+    local preview = name_column.add { type = "label", name = "ssk_cell_type_preview", style = "grey_label",
+      caption = type_preview(draft, vacant) }
+    preview.style.single_line = false
+    preview.style.maximal_width = 260
 
     local net, produced, rates, fuels, consumed = boundary_flows(members, draft.ports and draft.ports.inputs or {})
+    local power = PowerFlow.ports(power_members, draft.ports and draft.ports.inputs)
     local candidates = net_ports(net)
     local order = material_order(net, produced, rates, fuels)
-    if not draft.ports then draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels) end
+    if not draft.ports then draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels, power) end
+    for key in pairs(power.inputs) do candidates.inputs[key] = true end
+    for key in pairs(power.fuels) do candidates.inputs[key] = true end
+    for key in pairs(power.outputs) do candidates.outputs[key] = true end
     -- Offer internal ingredients and products as excluded choices as well.
     for key in pairs(consumed) do candidates.inputs[key] = true end
     for key in pairs(produced) do candidates.outputs[key] = true end
@@ -855,11 +1152,14 @@ function Cells.open(player, focus_side, focus_key)
     -- Any item or fluid can represent the cell. Until the player picks one, it
     -- follows the cell's main product.
     if not (draft.display_chosen and display_key(draft.display_item)) then
-      draft.display_item, draft.display_chosen = main_product(produced, order.outputs, rates), nil
+      draft.display_item = main_product(produced, order.outputs, rates) or PowerFlow.display_item(power_members)
+      draft.display_chosen = nil
     end
     local item_column = form.add { type = "flow", name = "ssk_cell_item_column", direction = "vertical" }
     item_column.add { type = "label", caption = Loc("cells-display-item") }
     Picker.button(item_column, display_key(draft.display_item), "cell", "ssk_cell_display_item")
+
+    power_equipment_summary(panel, draft, power_members, vacant)
 
     local ports = panel.add { type = "flow", name = "ssk_cell_ports", direction = "vertical" }
     ports.style.padding = 8
@@ -888,8 +1188,10 @@ function Cells.open(player, focus_side, focus_key)
       for _, key in ipairs(listed) do
         local included = selected[key] == true
         local hint = included and Loc("cells-port-deselect") or Loc("cells-port-select")
-        local button = grid.add { type = "sprite-button", style = "slot_button", sprite = key,
-          tooltip = { "", port_prototype(key).localised_name, "\n", hint },
+        local prototype = port_prototype(key)
+        local virtual = PowerFlow.port(key)
+        local button = grid.add { type = "sprite-button", style = "slot_button", sprite = virtual and virtual.sprite or key,
+          tooltip = { "", prototype.localised_name, "\n", hint },
           tags = { ssk_cell = "port", side = side, key = key } }
         button.toggled = included
         button.style.draw_grayscale_picture = not included
@@ -931,7 +1233,7 @@ function Cells.open(player, focus_side, focus_key)
       selected_index = selected, tooltip = Loc("cells-list-surface-tip"),
       tags = { ssk_cell_list_surface = true, surfaces = listed } }
     surfaces.style.width = 180
-    action(bar, "select", "utility/add", Loc.join(Loc("cells-tool-description"), "\n", Loc("cells-tips-link")))
+    action(bar, "select", "utility/add", Loc.join(Loc("elec-cell-tool-description"), "\n", Loc("cells-tips-link")))
     local rows = panel.add { type = "scroll-pane", style = "naked_scroll_pane", direction = "vertical", horizontal_scroll_policy = "never" }
     rows.style.maximal_height = 350
     rows.style.padding = 8
@@ -954,13 +1256,20 @@ function Cells.open(player, focus_side, focus_key)
       shown[id] = true
       local record = cells.records[id]
       local _, count = live_members(record.members, record.surface_index)
+      local _, power_count = live_members(record.power_members, record.surface_index, power_types)
       local missing = Cells.missing(record)
       local surface = game.surfaces[record.surface_index]
       local row = rows.add { type = "flow" }
       -- Same surface label as the Production Flow header's surface picker.
       local where = Su.rich(surface)
-      local caption = missing > 0 and Loc("cells-row-missing", record.name, where, count, missing)
-        or Loc("cells-row", record.name, where, count)
+      local name = Cells.power_type(record) == "electricity" and Cells.POWER_BADGE .. record.name or record.name
+      local caption
+      if power_count > 0 or next(record.power_members or {}) then
+        caption = missing > 0 and Loc("elec-cell-row-missing", name, where, count + power_count, missing)
+          or Loc("elec-cell-row", name, where, count + power_count)
+      else
+        caption = missing > 0 and Loc("cells-row-missing", name, where, count, missing) or Loc("cells-row", name, where, count)
+      end
       local label = row.add { type = "label", caption = caption }
       label.style.single_line = false
       local indent = math.min(depth, 5) * 14
@@ -1024,8 +1333,8 @@ function Cells.apply_composite(player, root)
   for index, draft in ipairs(entries) do
     local name = (draft.name or ""):match("^%s*(.-)%s*$")
     if name == "" or #name > 120 then player.print(Loc("cells-name-required")); return false end
-    local members, count = live_members(draft.members or {}, draft.surface_index)
-    if count == 0 then player.print(Loc("cells-no-machines")); return false end
+    local members, power_members, positions, populated = draft_members(draft)
+    if not populated then player.print(Loc("elec-cell-no-members")); return false end
     local parent_index = index > 1 and draft.parent_draft
     if index > 1 and (type(parent_index) ~= "number" or parent_index < 0 or parent_index >= index - 1 or parent_index % 1 ~= 0) then
       player.print(Loc("cells-parent-changed")); return false
@@ -1033,8 +1342,8 @@ function Cells.apply_composite(player, root)
     local parent = index > 1 and records[parent_index + 1] or nil
     if parent then
       if parent.surface_index ~= draft.surface_index then player.print(Loc("cells-wrong-surface")); return false end
-      for unit in pairs(members) do
-        if not parent.members[unit] then player.print(Loc("cells-outside-parent")); return false end
+      if not includes_members(parent, { members = members, power_members = power_members }) then
+        player.print(Loc("cells-outside-parent")); return false
       end
     end
     if Rail.conflict(index == 1 and root.id or nil, draft.stops) then player.print(Loc("rail-selection-conflict")); return false end
@@ -1046,7 +1355,7 @@ function Cells.apply_composite(player, root)
         buffer_units[buffer] = true
       end
     end
-    ensure_ports(draft, members)
+    ensure_ports(draft, members, power_members)
     local locked = { inputs = {}, outputs = {} }
     for _, side in ipairs(SIDES) do
       for port in pairs(draft.ports[side]) do
@@ -1054,12 +1363,11 @@ function Cells.apply_composite(player, root)
       end
     end
     local display = draft.display_chosen and display_key(draft.display_item) and draft.display_item
-      or suggested_item(members, locked.inputs)
-    local positions = positions_of(members)
+      or suggested_item(members, locked.inputs, power_members)
     if index == 1 and root.id then
-      keep_vacancies(root, members, positions)
       local valid, reason = Cells.valid_hierarchy(cells.records, {
-        id = root.id, parent_id = root.parent_id, surface_index = root.surface_index, members = members })
+        id = root.id, parent_id = root.parent_id, surface_index = root.surface_index,
+        members = members, power_members = power_members })
       if not valid then
         if reason == "cells-outside-parent" then player.print(Loc("cells-outside-parent"))
         elseif reason == "cells-child-members" then player.print(Loc("cells-child-members"))
@@ -1070,7 +1378,9 @@ function Cells.apply_composite(player, root)
     local id = index == 1 and root.id or cells.next_id + index - (root.id and 2 or 1)
     records[index] = { id = id, parent_id = parent and parent.id or (index == 1 and root.parent_id or nil), name = name,
       surface_index = draft.surface_index, members = members, positions = positions, since = index == 1 and root.original and root.original.since or game.tick,
-      display_item = display or false, ports = locked, stops = draft.stops }
+      power_members = next(power_members) and power_members or nil, type_override = draft.type_override,
+      display_item = display or false, display_auto = next(power_members) and not draft.display_chosen or nil,
+      ports = locked, stops = draft.stops }
   end
   for _, record in ipairs(records) do cells.records[record.id] = record end
   cells.next_id = cells.next_id + #records - (root.id and 1 or 0)
@@ -1156,8 +1466,9 @@ function Cells.on_click(player, element)
     if record then
       cells.drafts[player.index] = { id = record.id, name = record.name,
         surface_index = record.surface_index, members = record.members, original = record,
+        power_members = record.power_members, type_override = record.type_override,
         parent_id = record.parent_id, parent_original = record.parent_id and cells.records[record.parent_id],
-        display_item = record.display_item, display_chosen = record.display_item and true or nil,
+        display_item = record.display_item, display_chosen = record.display_item and not record.display_auto or nil,
         ports = copy_ports(Cells.boundary(record)), stops = Rail.copy(record.stops), suggested_stops = {} }
       for unit in pairs(record.stops or {}) do cells.drafts[player.index].suggested_stops[unit] = true end
       Cells.open(player)
@@ -1197,6 +1508,8 @@ function Cells.on_click(player, element)
   elseif tag == "forget" and draft then
     remember_name(player, draft)
     draft.members = live_members(draft.members, draft.surface_index)
+    draft.power_members = live_members(draft.power_members, draft.surface_index, power_types)
+    filter_power_tanks(draft, draft.power_members)
     draft.vacant = nil
     Cells.open(player)
   elseif (tag == "port" or tag == "port_suggestion" or tag == "port_add") and draft then
@@ -1263,22 +1576,21 @@ function Cells.on_click(player, element)
       Cells.open(player)
       return true
     end
-    local members, count = live_members(draft.members, draft.surface_index)
-    if count == 0 then player.print(Loc("cells-no-machines")); return true end
+    local members, power_members, positions, populated = draft_members(draft)
+    if not populated then player.print(Loc("elec-cell-no-members")); return true end
     if Rail.conflict(draft.id, draft.stops) then player.print(Loc("rail-selection-conflict")); return true end
     local id = draft.id or cells.next_id
+    ensure_ports(draft, members, power_members)
     local display_item = draft.display_item
     if not (draft.display_chosen and display_key(display_item)) then
-      display_item = suggested_item(members, draft.ports and draft.ports.inputs)
+      display_item = suggested_item(members, draft.ports and draft.ports.inputs, power_members)
     end
-    local positions = positions_of(members)
-    keep_vacancies(draft, members, positions)
     local parent = draft.parent_id and cells.records[draft.parent_id]
     if draft.parent_id and (not parent or (draft.parent_original and parent ~= draft.parent_original)) then
       player.print(Loc("cells-parent-changed")); return true
     end
     local valid, reason = Cells.valid_hierarchy(cells.records,
-      { id = id, parent_id = draft.parent_id, surface_index = draft.surface_index, members = members })
+      { id = id, parent_id = draft.parent_id, surface_index = draft.surface_index, members = members, power_members = power_members })
     if not valid then
       if reason == "cells-outside-parent" then player.print(Loc("cells-outside-parent"))
       elseif reason == "cells-child-members" then player.print(Loc("cells-child-members"))
@@ -1296,7 +1608,9 @@ function Cells.on_click(player, element)
     if not draft.id then cells.next_id = id + 1 end
     cells.records[id] = { id = id, name = name, parent_id = draft.parent_id, surface_index = draft.surface_index, members = members,
       positions = positions, since = draft.original and draft.original.since or game.tick,
-      display_item = display_item or false, ports = locked, stops = draft.stops }
+      power_members = next(power_members) and power_members or nil, type_override = draft.type_override,
+      display_item = display_item or false, display_auto = next(power_members) and not draft.display_chosen or nil,
+      ports = locked, stops = draft.stops }
     cells.drafts[player.index] = nil
     Cells.reindex()
     Cells.open(player)
@@ -1404,14 +1718,30 @@ local function merge_area(a, b)
   }
 end
 
-local function refresh_suggested_ports(draft, members, surface)
+local function refresh_suggested_ports(draft, members, power_members)
   local net, produced, rates, fuels, consumed = boundary_flows(members, {})
-  if not draft.ports then
-    draft.ports = initial_ports(draft, net, produced, consumed, rates, fuels)
+  local power = PowerFlow.ports(power_members, draft.ports and draft.ports.inputs)
+  if draft.id and draft.ports then
+    if not next(power.net) or not draft.original then return end
+    local old_power = PowerFlow.ports(draft.original.power_members, draft.original.ports and draft.original.ports.inputs)
+    local before, after = copy_ports(), copy_ports()
+    add_power_ports(before, old_power, produced, consumed, net, fuels)
+    add_power_ports(after, power, produced, consumed, net, fuels)
+    -- Existing selections belong to the saved cell. Suggest ports that only
+    -- became relevant after the equipment edit.
+    local overrides = draft.port_overrides or {}
+    for _, side in ipairs(SIDES) do
+      local opposite = side == "inputs" and "outputs" or "inputs"
+      for key in pairs(after[side]) do
+        if not before[side][key] and not draft.ports[opposite][key] and not overrides[key] then
+          draft.ports[side][key] = true
+        end
+      end
+    end
     return
   end
-  if draft.id then return end
-  local suggested = PortSuggestions.suggest(net, produced, consumed, rates, fuels, surface, draft.selection_area)
+  local suggested = initial_ports(draft, net, produced, consumed, rates, fuels, power)
+  if not draft.ports then draft.ports = suggested; return end
   local overrides = draft.port_overrides or {}
   local off = draft.off_ports or { inputs = {}, outputs = {} }
   local all = {}
@@ -1552,6 +1882,11 @@ function Cells.on_selected(e, proposing)
       found = Rail.select_buffers(draft, draft.buffer_stop, candidates)
     end
     if not found then player.print(Loc("rail-no-selection")); return end
+    if draft.power_members then
+      draft.vacant = draft_vacancies(draft)
+      draft.power_members = live_members(draft.power_members, surface_index, power_types)
+      filter_power_tanks(draft, draft.power_members, draft.vacant)
+    end
     draft.selection_mode, draft.buffer_stop = nil, nil
     Cells.open(player)
     cursor.clear()
@@ -1559,53 +1894,60 @@ function Cells.on_selected(e, proposing)
     return
   end
   local members, count = live_members(e.entities, surface_index)
+  local power_members = live_members(e.entities, surface_index, power_types)
+  local dragged_power = power_members
   draft = draft or { name = "", surface_index = surface_index }
-  if draft.selection_mode == "remove" then
-    local remaining = live_members(draft.members, surface_index)
+  local mode = draft.selection_mode
+  local vacant = (mode == "add" or mode == "remove") and draft_vacancies(draft) or nil
+  if mode == "remove" then
     local removed = false
-    for id in pairs(members) do
-      if remaining[id] then
-        remaining[id] = nil
-        removed = true
+    local function subtract(remaining, dragged)
+      for id in pairs(dragged) do
+        if remaining[id] then remaining[id], removed = nil, true end
       end
+      return remaining
     end
-    if not removed then player.print(Loc("cells-no-members-in-area")); return end
-    members = remaining
-  elseif count == 0 then
-    player.print(Loc("cells-no-machines"))
-    return
-  elseif draft.selection_mode == "add" then
+    members = subtract(live_members(draft.members, surface_index), members)
+    power_members = subtract(live_members(draft.power_members, surface_index, power_types), power_members)
+    if not removed then player.print(Loc("elec-cell-no-members-in-area")); return end
+  elseif mode == "add" then
     local merged = live_members(draft.members, surface_index)
     for id, entity in pairs(members) do merged[id] = entity end
     members = merged
+    power_members = live_members(draft.power_members, surface_index, power_types)
+    for id, entity in pairs(dragged_power) do power_members[id] = entity end
   end
+  filter_power_tanks(draft, power_members, vacant)
+  if mode ~= "remove" and count == 0 then
+    local selected = false
+    for unit in pairs(dragged_power) do
+      if power_members[unit] then selected = true; break end
+    end
+    if not selected then player.print(Loc("elec-cell-no-members")); return end
+  end
+  local selection = { members = members, power_members = power_members }
   if draft.session and draft ~= draft.session.root then
     local parent_index = draft.parent_draft
     local parent = parent_index == 0 and draft.session.root or draft.session.staged[parent_index]
     if not parent or parent.surface_index ~= surface_index then player.print(Loc("cells-parent-changed")); return end
-    for unit in pairs(members) do
-      if not parent.members[unit] then player.print(Loc("cells-outside-parent")); return end
-    end
+    if not includes_members(parent, selection) then player.print(Loc("cells-outside-parent")); return end
   end
   if draft.parent_id then
     local parent = cells.records[draft.parent_id]
     if not parent or (draft.parent_original and draft.parent_original ~= parent) then
       player.print(Loc("cells-parent-changed")); return
     end
-    for unit in pairs(members) do
-      if not parent.members[unit] then player.print(Loc("cells-outside-parent")); return end
-    end
+    if not includes_members(parent, selection) then player.print(Loc("cells-outside-parent")); return end
   end
   local first_selection = not draft.id and not draft.initial_selection_completed
-  local mode = draft.selection_mode
   if mode == "add" then
     draft.selection_area = merge_area(draft.selection_area, e.area)
   elseif mode ~= "remove" then
     draft.selection_area = e.area
   end
   -- Add and Remove keep vacancies. Replace starts from the dragged machines.
-  draft.vacant = (mode == "add" or mode == "remove") and draft_vacancies(draft) or nil
-  draft.members, draft.selection_mode = members, nil
+  draft.vacant = vacant
+  draft.members, draft.power_members, draft.selection_mode = members, power_members, nil
   if draft.proposed then draft.touched = true end
   if first_selection then
     draft.initial_selection_completed = true
@@ -1617,9 +1959,9 @@ function Cells.on_selected(e, proposing)
     table.sort(stops, function(a, b) return a.unit_number < b.unit_number end)
     Rail.select_stops(draft, stops)
   end
+  local _, claimed = staged_claims(draft)
+  refresh_suggested_ports(draft, members, power_members)
   if next(members) then
-    refresh_suggested_ports(draft, members, e.surface)
-    local _, claimed = staged_claims(draft)
     local reserved, physical = reserve_selected_storage(first_selection and e.entities or {}, claimed)
     local net, units = nil, {}
     for unit in pairs(draft.stops or {}) do units[#units + 1] = unit end
@@ -1631,12 +1973,22 @@ function Cells.on_selected(e, proposing)
         record_physical_buffers(draft, unit, claimed, reserved)
       end
     end
-    if first_selection then add_selected_buffers(draft, e.entities, claimed) end
   end
+  if first_selection then add_selected_buffers(draft, e.entities, claimed) end
+  filter_power_tanks(draft, power_members, vacant)
   if not draft.id and (draft.name == "" or draft.name == draft.suggested_name) then
     local primary = suggested_item(members, draft.ports and draft.ports.inputs)
     local key = display_key(primary)
     local proto = key and display_prototype(key)
+    if not proto then
+      local first, generator
+      for unit, entity in pairs(power_members) do
+        if not first or unit < first then first = unit end
+        if Selection.generators[entity.type] and (not generator or unit < generator) then generator = unit end
+      end
+      local representative = power_members[generator or first]
+      proto = representative and representative.prototype
+    end
     draft.suggested_name = proto and proto.name:gsub("-", " "):gsub("^%l", string.upper) or ""
     draft.name = draft.suggested_name
     draft.translation = proto and player.request_translation(proto.localised_name)

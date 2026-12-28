@@ -25,7 +25,8 @@ except ImportError:
 lua = LuaRuntime()
 lua.globals().NO_TEST_OUTPUT = no_output
 lua.globals().TEST_LOCALE = lua.table_from(catalog)
-lua.globals().LOC = lua.execute((TESTS / "locale_test_support.lua").read_text(encoding="utf-8"))(lua.globals().TEST_LOCALE)
+locale_test_support = (TESTS / "locale_test_support.lua").read_text(encoding="utf-8")
+lua.globals().LOC = lua.execute(locale_test_support)(lua.globals().TEST_LOCALE)
 check = lua.eval("function(s,n) local f,e=load(s,n); if not f then error(e) end end")
 paths = sorted(MOD.rglob("*.lua")) + sorted(TESTS.glob("*.lua")) + sorted((TESTS / "development").glob("*.lua"))
 for path in paths:
@@ -41,8 +42,10 @@ if len(sys.argv) == 1:
     # Provider accounting runs in a fresh Lua world so its force/surface fixtures
     # cannot mutate the UI regression world's globals or saved state.
     for name in ["se_rockets_test.lua", "se_rocket_receipts_test.lua", "se_cannons_test.lua", "se_cannon_pairing_test.lua", "se_transfer_data_test.lua", "se_dense_presentation_test.lua", "transfer_endpoints_test.lua", "cannon_prototype_test.lua", "transport_flows_test.lua", "empty_pods_test.lua", "history_data_test.lua", "transfer_exchanges_test.lua", "canvas_visibility_test.lua", "surface_lifecycle_test.lua", "catalyst_stats_test.lua", "swimlane_columns_test.lua", "product_probability_test.lua", "sampler_empty_stats_test.lua", "cell_port_suggestions_test.lua",
-                 "compact_number_test.lua", "cell_train_buffer_arms_test.lua", "cell_train_loaders_test.lua", "cell_rate_machine_test.lua"]:
+                 "compact_number_test.lua", "cell_train_buffer_arms_test.lua", "cell_train_loaders_test.lua", "cell_rate_machine_test.lua",
+                 "electricity_test.lua", "electricity_balance_test.lua", "palette_test.lua"]:
         focused = LuaRuntime()
+        focused.globals().LOC = focused.execute(locale_test_support)(focused.table_from(catalog))
         provider_test = TESTS / name
         focused.execute(provider_test.read_text(encoding="utf-8"), name=str(provider_test))
     focused = LuaRuntime()

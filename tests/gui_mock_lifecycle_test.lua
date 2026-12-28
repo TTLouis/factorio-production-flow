@@ -1,6 +1,17 @@
 -- The native GUI invalidates every descendant when a container is cleared or
 -- destroyed. Retained references must detect that, including nested chart hits.
 return function(make_root)
+  local styles = make_root()
+  local function assert_spacing(element, horizontal, vertical)
+    assert(pcall(function() element.style.horizontal_spacing = 8 end) == horizontal)
+    assert(pcall(function() element.style.vertical_spacing = 8 end) == vertical)
+  end
+  assert_spacing(styles.add { type = "frame", direction = "horizontal" }, false, false)
+  assert_spacing(styles.add { type = "flow" }, true, false)
+  assert_spacing(styles.add { type = "flow", direction = "vertical" }, false, true)
+  assert_spacing(styles.add { type = "table", column_count = 2 }, true, true)
+  styles.destroy()
+
   local inserted=make_root()
   local left=inserted.add{type="flow",name="left"}
   local right=inserted.add{type="flow",name="right"}

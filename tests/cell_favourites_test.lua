@@ -56,7 +56,7 @@ local function check_widths(expected)
   local right = us.canvas_w - expected - side.parent.style.horizontal_spacing
   assert(side.style.width == expected and views.style.width == right, "Keep the chart beside the widened list")
   assert(views.ssk_cell_chart.style.width == right and views.ssk_cell_map.style.width == right
-    and state.map_w == right - 16, "The Cells subviews must share the remaining width")
+    and state.map_w == right - 2 * views.ssk_cell_map.style.padding, "The Cells subviews must share the remaining width")
 end
 
 order(0, 101, 102, 103)

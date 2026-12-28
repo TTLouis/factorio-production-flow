@@ -176,9 +176,10 @@ local player = game.players[1]
 local holder = player.gui.screen.add { type = "flow", name = "ssk_ratio_test_holder" }
 local state = { selected = 1, mode = "capacity", chart = {}, sidx = 1, period = 60 }
 CellsUI.fill(player, holder, state, 1800, 900, true)
-local body = holder.ssk_cell_split.ssk_cell_views.ssk_cell_chart.ssk_cell_body
+local chart = holder.ssk_cell_split.ssk_cell_views.ssk_cell_chart
+local body = chart.ssk_cell_body
 local panel = assert(body.ssk_cell_ratio, "Capacity shows the ratio list")
-local content_width = 1800 - holder.ssk_cell_split.ssk_cell_sidebar.style.width - 8 - 16
+local content_width = chart.style.width - 2 * chart.style.padding
 assert(panel.style.width == math.floor(content_width / 4), "The ratio list takes a quarter")
 assert(body.ssk_cell_plot.style.width == content_width - panel.style.width - 8, "The chart keeps the rest")
 assert(body.children[1] == body.ssk_cell_plot and body.children[2] == panel, "Chart left, ratio right")

@@ -129,6 +129,21 @@ return function(handlers, nth)
   near(cps(ten, "copper-cable"), 0.8, 0.04, "rate across ring roll-up with 120 s idle")
   near(cps(ten, "electronic-circuit"), 1, 0.04, "steady machine across ring roll-up")
 
+  -- An overview spanning several ticks must keep the same window and totals
+  -- even when the coarse bucket receives another fine sample before it ends.
+  local old_bins, old_rings, old_tick = storage.bins, storage.rings, game.tick
+  game.tick = 120
+  local coarse = { id = 0, first = 0, last = 2, coverage = { [1] = { 0, 2 } },
+    cell = { [1] = { ["copper-cable"] = { c = 6, n = 6 } } },
+    cell_shared = { [1] = { ["copper-cable"] = { c = 2, n = 2 } } } }
+  storage.bins, storage.rings = {}, { { secs = 60, bins = { coarse } } }
+  local sources, first, last = Sampler.cell_rate_sources(1, 60, game.tick)
+  coarse.cell[1]["copper-cable"].c, coarse.cell_shared[1]["copper-cable"].c = 100, 50
+  coarse.last, coarse.coverage[1][2], game.tick = 3, 3, 180
+  local frozen, frozen_secs, frozen_period = Sampler.cell_rates(1, 1, 60, 0, true, sources, first, last)
+  assert(cps(frozen, "copper-cable") == 2 and frozen_secs == 2 and frozen_period == 60)
+  storage.bins, storage.rings, game.tick = old_bins, old_rings, old_tick
+
   -- All view: shared machines are excluded and nodes carry utilisation.
   local all = Flow.build(nil, { mode = "measured", period = 60 })
   assert(all.overlap and all.requested == 60, "All view must report the overlap and the requested window")

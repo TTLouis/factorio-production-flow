@@ -27,7 +27,10 @@ for _, mode in ipairs({"flow", "history"}) do
   if mode=="history" then
     local axis=assert(find(player.gui.screen.ssk_main,"axis"))
     local old_panel=assert(find(player.gui.screen.ssk_main,"ssk_transfers"))
-    old_panel.tags.transfers_layout=7;axis.destroy()
+    local tags = old_panel.tags
+    tags.transfers_layout = 7
+    old_panel.tags = tags
+    axis.destroy()
     UI.refresh(player)
     axis=assert(find(player.gui.screen.ssk_main,"axis"))
     assert(old_panel.valid==false,"Saved pre-toggle UI was not migrated")
@@ -186,11 +189,11 @@ assert(not button().visible and not button().enabled, "No platform must hide Jum
 force.platforms, us.tab_id, us.transfers, player.centered_on = saved_platforms, saved_tab, saved_transfers, saved_center
 UI.open(player)
 -- Shared ribbon shades: blue in, orange out, green made; four shades per side,
--- appended after the Sankey colours so their indices stay unchanged.
+-- appended after the Sankey colours and their muted variants.
 local Shades,Palette=TREQ("shared.ribbon_shades"),TREQ("shared.palette")
 assert(Shades.key("in",1)=="ribbon_in_1" and Shades.key("in",5)=="ribbon_in_1" and Shades.key("out",3)=="ribbon_out_3"
   and Shades.key("made",2)=="ribbon_made" and Shades.sprite("out",2)=="ssk-plot-ribbon_out_2","Ribbon shades must cycle per side")
-assert(#Palette.colors==16 and Palette.RIBBON==Palette.DIM+16 and Palette.OVERVIEW_DIM>Palette.RIBBON+10
+assert(Palette.RIBBON==Palette.DIM+Palette.NCAT and Palette.OVERVIEW_DIM>Palette.RIBBON+10
   and Palette.rgb(Palette.RIBBON+1)[3]==math.floor(Shades.color("in",1).b*255+0.5),"Ribbon shades must follow the Sankey palette")
 -- SE item colours are exact muted Sankey colours, so night-vision curves reuse
 -- the Sankey sprites; iron and copper keep their Sankey blue and orange.
