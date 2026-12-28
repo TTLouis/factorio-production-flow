@@ -4,7 +4,7 @@ This file supplies the next Mod Portal description. The screenshots are native F
 
 ## Short description
 
-Trace production and stock with interactive Sankey charts, export charts and data, group machines into production cells, track train cargo, and follow shipments in Space Age and Space Exploration.
+Show off your factory with interactive Sankey charts. Export a shareable PNG with Factorio-style recipe cards showing ingredients, products, and running machines. Running low on green circuits? See which recipes use the most and how long your stock will last. Track train cargo and follow shipments in Space Age and Space Exploration.
 
 ## Mod page description
 
