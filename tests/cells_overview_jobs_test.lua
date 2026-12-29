@@ -210,11 +210,19 @@ return function(handlers)
     local link = assert(graph.links[from .. ">" .. to], from .. " → " .. to)
     assert(math.abs(link.rate - amount) < 1e-9, from .. " → " .. to .. " has rate " .. link.rate)
   end
-  local electricity, heat = material(Power.electricity, "output"), material(Power.heat, "output")
-  local steam_output = material("fluid/steam", "output")
+  local function electricity(id)
+    local output = material(Power.electricity, "output")
+    return id and output .. "-cell:" .. id .. ":prod" or output
+  end
+  local function no_electric_export(graph, id, message)
+    for _, link in pairs(graph.links) do
+      assert(link.from ~= cell(id) or graph.nodes[link.to].group_key ~= Power.electricity, message)
+    end
+  end
+  local heat, steam_output = material(Power.heat, "output"), material("fluid/steam", "output")
   local function check_root(graph, mode)
-    rate(graph, cell(3), electricity, 4)
-    rate(graph, cell(4), electricity, 0.325)
+    rate(graph, cell(3), electricity(3), 4)
+    rate(graph, cell(4), electricity(4), 0.325)
     rate(graph, cell(5), heat, 9.7)
     rate(graph, heat, cell(6), 9.7)
     rate(graph, material(fuel, "input"), cell(5), 1)
@@ -222,8 +230,11 @@ return function(handlers)
     rate(graph, material("fluid/water", "input"), cell(6), 100)
     rate(graph, cell(6), steam_output, 100)
     rate(graph, steam_output, cell(7), mode == "capacity" and 20 or 10)
-    rate(graph, cell(7), electricity, mode == "capacity" and 1.94 or 0.97)
-    assert(graph.nodes[electricity].sprite == "tooltip-category-electricity")
+    rate(graph, cell(7), electricity(7), mode == "capacity" and 1.94 or 0.97)
+    for _, id in ipairs({3, 4, 7}) do
+      local output = graph.nodes[electricity(id)]
+      assert(output.sprite == "tooltip-category-electricity" and output.cons == 0)
+    end
   end
   local capacity_scope = { mode = "capacity", period = 60, surface = 1 }
   local capacity_graph = Flow.build(nil, capacity_scope)
@@ -238,7 +249,7 @@ return function(handlers)
   assert(staged_graph)
   same(staged_graph.links, capacity_graph.links, "Staged capacity power links")
   records[7].ports.outputs[Power.electricity] = nil
-  assert(not Flow.build(nil, capacity_scope).links[cell(7) .. ">" .. electricity], "Overview honors saved power ports")
+  no_electric_export(Flow.build(nil, capacity_scope), 7, "Overview honors saved power ports")
   records[7].ports.outputs[Power.electricity] = true
 
   do
@@ -274,7 +285,7 @@ return function(handlers)
     assert(reads == 1 and generation_reads == 1, "The deferred rate phase must only read equipment still in scope")
     local craft_rate = retained.crafting_speed * 2 / storage.graph.recipes["copper-cable"].energy
     rate(graph, cell(transferred.id), material("item/copper-cable", "output"), craft_rate)
-    rate(graph, cell(transferred.id), electricity, 1)
+    rate(graph, cell(transferred.id), electricity(), 1)
     records[transferred.id] = nil
   end
 
@@ -376,9 +387,9 @@ return function(handlers)
   game.tick_paused = false
   expected = Flow.build(parent.id, { mode = "measured", period = 600, surface = 1 })
   assert(expected.overlap and expected.nodes[cell(46)] and expected.nodes[cell(47)] and expected.nodes[cell(parent.id)])
-  rate(expected, cell(parent.id), electricity, 4)
-  rate(expected, cell(46), electricity, 2)
-  assert(not expected.links[cell(47) .. ">" .. electricity], "Siblings leave shared power equipment to the parent remainder")
+  rate(expected, cell(parent.id), electricity(parent.id), 4)
+  rate(expected, cell(46), electricity(46), 2)
+  no_electric_export(expected, 47, "Siblings leave shared power equipment to the parent remainder")
   power_reads = 0
   select_cell(parent.id)
   assert(data_job() and data_job().build.parent == parent.id and power_reads == 0,
@@ -388,8 +399,8 @@ return function(handlers)
   assert(power_reads == 1 and draw_label.visible and LOC(draw_label.caption):find("60 kW", 1, true))
   mode("right")
   expected = Flow.build(parent.id, { mode = "capacity", period = 600, surface = 1 })
-  rate(expected, cell(parent.id), electricity, 4)
-  rate(expected, cell(46), electricity, 2)
+  rate(expected, cell(parent.id), electricity(parent.id), 4)
+  rate(expected, cell(46), electricity(46), 2)
   assert(until_idle() > 1 and not expected and canvas().valid)
 
   UI.close(p, true)

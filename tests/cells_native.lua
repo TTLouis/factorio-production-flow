@@ -10,6 +10,7 @@ local Flow = require("scripts.cell_flow")
 local Scope = require("scripts.force_scope")
 local MachineRate = require("scripts.cell_rate_machine")
 local Cells = require("scripts.cells")
+local Outlines = require("scripts.cell_outlines")
 local Sampler = require("scripts.sampler")
 local CellsUI = require("scripts.cells_ui")
 local Rail = require("scripts.cell_rail")
@@ -154,6 +155,15 @@ local function cells_tab(player)
   error("Cells tab missing")
 end
 
+local function chart_canvas(chart)
+  return assert(Sankey.scroll_pane(chart).ssk_canvas, "Missing active chart canvas")
+end
+
+local function cells_flow_canvas(player)
+  local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+  return chart_canvas(chart.ssk_cell_body.ssk_cell_plot)
+end
+
 -- The tab lists cells in production order, so look rows up by cell id.
 local function row_of(player, id)
   for i, cell_id in ipairs(storage.ui[player.index].cells.ids) do
@@ -249,13 +259,13 @@ local function check_refinery_overview(player, record)
     local link = graph.links["fluid/" .. material .. "#surface-" .. record.surface_index .. "-input>" .. key]
     assert(math.abs(assert(link).rate - rate) < 1e-7, "Wrong input for " .. material)
   end
-  local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+  local chart = cells_flow_canvas(player)
   local state = {split_raw = false}
   Sankey.defaults(state)
   local layout = View.build(player, state, 1050, 715, graph)
   local bar = layout.nodes[key]
   assert(bar.width == 96 and #bar.fins == 2 and #bar.fouts == 3)
-  local ribbons = storage.sk_render[player.index].ribbons
+  local ribbons = storage.sk_render[player.index .. ":cells"].ribbons
   local function close(a, b) return math.abs(a - b) < 1e-6 end
   local function check_stack(segments, input)
     local y, ratio = bar.y, nil
@@ -324,7 +334,7 @@ local function show_bioflux_fuel(player, UI)
   us.tab_id, us.surface = "cells", surface.name
   us.cells.selected, us.cells.view, us.cells.mode, us.cells.chart = record.id, "flow", "capacity", {}
   UI.open(player)
-  local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+  local chart = cells_flow_canvas(player)
   assert(find(chart, "key", "item/bioflux#cell-output"))
   assert(find(chart, "ssk_cell_fuel", "item/nutrients"), "The capacity chart draws a nutrient return")
   assert(not find(chart, "key", "item/nutrients#cell-output"))
@@ -377,10 +387,12 @@ local function show_recipe_returns(player, UI)
   us.tab_id, us.view, us.live = "sankey", "detail", false
   UI.open(player)
   Model.build = original
-  local main = assert(player.gui.screen.ssk_main)
-  assert(find(main, "ssk_loop_return", "recipe/empty-water-barrel"), "The empty-barrel recipe needs a thin return")
-  assert(find(main, "ssk_loop_return", "item/uranium-235"), "The returned Kovarex catalyst needs a thin return")
+  local tabs = player.gui.screen.ssk_main.ssk_inner.ssk_tabs
+  local canvas = chart_canvas(tabs.content_sankey.ssk_chart)
+  assert(find(canvas, "ssk_loop_return", "recipe/empty-water-barrel"), "The empty-barrel recipe needs a thin return")
+  assert(find(canvas, "ssk_loop_return", "item/uranium-235"), "The returned Kovarex catalyst needs a thin return")
   log("RECIPE RETURNS NATIVE PASS")
+  return canvas
 end
 
 -- Capacity ratio check: one cable machine for three circuit machines feeding
@@ -738,9 +750,10 @@ end
 
 local function balance_review_rows(root, expected)
   local keys = root.tags.visible_keys
-  assert(#keys == #expected, serpent.line(keys))
+  assert(#keys == #expected + 1, serpent.line(keys))
   local actual = {}
   for _, key in ipairs(keys) do actual[key] = true end
+  assert(actual["electricity/power"], "Cell machines draw electricity in this fixture")
   for _, key in ipairs(expected) do assert(actual["item/" .. key], key) end
 end
 
@@ -788,12 +801,13 @@ local function check_balance_review_recorded(root, us, ports_only)
   assert(seconds > 0 and net[circuit] > 0 and net[cable] < 0)
   local rows = balance_review_data(us, ports_only, true)
   assert(math.abs(rows[circuit].prod - net[circuit]) < 1e-7, "Cells default must match recorded production")
-  assert(balance_review_caption(root, circuit, "balance-made-s") == BalanceUI.format_rate(net[circuit]))
+  assert(rows["electricity/power"].cons > 0 and find(root, "ssk_ui", "bal_material", nil, "electricity/power"))
+  assert(balance_review_caption(root, circuit, "elec-bal-cell-made") == BalanceUI.format_rate(net[circuit]))
   if ports_only then
     assert(not rows[cable] and not find(root, "ssk_ui", "bal_material", nil, cable), "Ports must hide the internal cable")
   else
     assert(rows[cable].prod == 0 and math.abs(rows[cable].cons + net[cable]) < 1e-7)
-    assert(tonumber(balance_review_caption(root, cable, "balance-made-s")) == 0, "Idle cable producer must show zero recorded output")
+    assert(tonumber(balance_review_caption(root, cable, "elec-bal-cell-made")) == 0, "Idle cable producer must show zero recorded output")
   end
 end
 
@@ -1034,7 +1048,7 @@ local function tick_balance_review(player, UI, phase)
     local measured = recorded["item/electronic-circuit"]
     local cable = "item/copper-cable"
     assert(maximum[cable].prod > recorded[cable].prod)
-    assert(balance_review_caption(root, cable, "balance-made-s") == BalanceUI.format_rate(maximum[cable].prod))
+    assert(balance_review_caption(root, cable, "elec-bal-cell-made") == BalanceUI.format_rate(maximum[cable].prod))
     balance_review_rows(root, {"iron-plate", "iron-gear-wheel", "copper-plate", "copper-cable", "electronic-circuit"})
     assert(balance_review_caption(root, "item/electronic-circuit", "balance-cell-producer-activity")
       == string.format("%.0f%%", measured.pu * 100))
@@ -2505,8 +2519,21 @@ function T.tick(UI)
     local tiles = {}
     for x = -12, 16 do for y = 0, 16 do tiles[#tiles + 1] = {name = "lab-dark-1", position = {x, y}} end end
     ship.set_tiles(tiles)
-    -- clone_entities returns nothing; the copies are found on the destination.
     local dy = 5
+    local probe = machines[1]
+    local source, unit, position = probe.surface, probe.unit_number, probe.position
+    local ok, teleported = pcall(probe.teleport, {position.x, position.y + dy}, ship)
+    assert(not ok or teleported == false, "A crafting machine teleported across surfaces")
+    assert(probe.valid and probe.unit_number == unit and probe.surface == source
+      and probe.position.x == position.x and probe.position.y == position.y,
+      "The cross-surface teleport attempt changed the registered source machine")
+    log("CELL CRAFTING TELEPORT REJECTED: " .. tostring(teleported))
+    local stop = assert(source.create_entity{name = "train-stop", position = {2, 36}, force = player.force})
+    local buffer = assert(source.create_entity{name = "steel-chest", position = {8, 36}, force = player.force})
+    record.stops = {[stop.unit_number] = {entity = stop, name = stop.backer_name, role = "import",
+      buffers = {[buffer.unit_number] = buffer}}}
+    Cells.reindex()
+    -- clone_entities returns nothing; the copies are found on the destination.
     player.surface.clone_entities{entities = {machines[1], machines[2]},
       destination_offset = {0, dy}, destination_surface = ship}
     local copies = {}
@@ -2516,7 +2543,8 @@ function T.tick(UI)
     end
     assert(copies[1] and copies[2] and copies[1] ~= copies[2], "Engine clone failed")
     assert(storage.production_cells.clones and storage.production_cells.clones[id], "Clone events must be recorded")
-    storage.cell_test_clone = {id = id, surface = ship.index, copies = copies, vacant = vacant, dy = dy}
+    storage.cell_test_clone = {id = id, surface = ship.index, copies = copies, vacant = vacant, dy = dy,
+      stop = stop, buffer = buffer}
     storage.cell_test_clone_tick = game.tick
     machines[1].destroy()
     machines[2].destroy()
@@ -2544,6 +2572,23 @@ function T.tick(UI)
     assert(not storage.production_cells.clones, "Resolved clones must be cleared")
     assert(Flow.build(nil, CAPACITY).nodes["recipe/cell-" .. clone.id].context == "cells-clone-test",
       "The All view must place a moved cell on its new surface")
+    assert(clone.stop.valid and clone.buffer.valid and clone.stop.surface ~= ship
+      and record.stops[-clone.stop.unit_number].detached, "The original station must stay live on the source surface")
+    local function check_outlines(shown)
+      local rectangles = 0
+      for _, object in ipairs(shown.objects) do
+        if object.type == "rectangle" then
+          assert(object.surface == ship, "Cell outlines must stay on the destination surface")
+          rectangles = rectangles + 1
+        end
+      end
+      assert(rectangles == 4 * table_size(record.members), "The detached station or buffer got a cell outline")
+    end
+    check_outlines(Outlines.show(player, storage.production_cells.records, {clone.id}))
+    check_outlines(Outlines.show_draft(player, record, clone.id))
+    Outlines.clear(player.index, "map")
+    Outlines.clear(player.index, "draft")
+    log("CELL CLONE OUTLINES PASS: detached live station omitted from Map and draft")
     log("CELL CLONE PASS: engine clone preserved the translated slot and reattached the correct replacement")
     storage.cell_test_phase = "show-moved"
   elseif stage == "show-moved" then
@@ -2842,6 +2887,14 @@ function T.tick(UI)
     local rows = cells_tab(player).ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
     rows.selected_index = 1
     script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = rows}
+    storage.cell_test_overview_started = game.tick
+    storage.cell_test_phase = "wait-refinery-overview"
+  elseif stage == "wait-refinery-overview" then
+    assert(game.tick - storage.cell_test_overview_started <= 180, "Refinery overview did not finish drawing")
+    local jobs = storage.cell_overviews and storage.cell_overviews.jobs
+    local render = storage.sk_render and storage.sk_render[player.index .. ":cells"]
+    if (jobs and jobs[player.index]) or Sankey.draw_pending(player.index) or not (render and render.ribbons) then return end
+    storage.cell_test_overview_started = nil
     check_refinery_overview(player, storage.production_cells.records[storage.cell_test_refinery])
     storage.cell_test_phase = "capture-refinery-overview"
   elseif stage == "capture-refinery-overview" then
@@ -2897,7 +2950,7 @@ function T.tick(UI)
     script.get_event_handler(defines.events.on_runtime_mod_setting_changed) {
       player_index = player.index, setting = "ssk-return-direction-markers",
     }
-    local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
+    local chart = cells_flow_canvas(player)
     assert(find(chart, "ssk_return_direction", "left"), "The setting refreshes the Bioflux chart with leftward markers")
     assert(not find(chart, "ssk_return_direction", "right"))
     storage.cell_test_phase = "capture-bioflux-markers"
@@ -2924,17 +2977,17 @@ function T.tick(UI)
     storage.cell_test_phase = "recipe-returns"
   elseif stage == "recipe-returns" then
     player.mod_settings["ssk-return-direction-markers"] = { value = false }
-    show_recipe_returns(player, UI)
-    assert(not find(player.gui.screen.ssk_main, "ssk_return_direction", "left"))
+    local canvas = show_recipe_returns(player, UI)
+    assert(not find(canvas, "ssk_return_direction", "left"))
     storage.cell_test_phase = "capture-recipe-returns"
   elseif stage == "capture-recipe-returns" then
     screenshot(player, "recipe-returns")
     storage.cell_test_phase = "enable-recipe-markers"
   elseif stage == "enable-recipe-markers" then
     player.mod_settings["ssk-return-direction-markers"] = { value = true }
-    show_recipe_returns(player, UI)
-    assert(find(player.gui.screen.ssk_main, "ssk_return_direction", "left"), "The barrel return shows the marker")
-    assert(not find(player.gui.screen.ssk_main, "ssk_return_direction", "right"))
+    local canvas = show_recipe_returns(player, UI)
+    assert(find(canvas, "ssk_return_direction", "left"), "The barrel return shows the marker")
+    assert(not find(canvas, "ssk_return_direction", "right"))
     storage.cell_test_phase = "capture-recipe-markers"
   elseif stage == "capture-recipe-markers" then
     screenshot(player, "recipe-returns-markers")
@@ -2944,6 +2997,7 @@ function T.tick(UI)
     -- All keeps the full-width chart (no ratio list) for the synthetic graph.
     ui_state.tab_id, ui_state.cells.view, ui_state.cells.selected = "cells", nil, nil
     UI.open(player)
+    CellsUI.cancel_overview(player.index)
     local chart = cells_tab(player).ssk_cell_views.ssk_cell_chart
     chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_heading.caption = "Synthetic dense Flow"
     local plot = chart.ssk_cell_body.ssk_cell_plot

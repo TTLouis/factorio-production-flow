@@ -4,6 +4,7 @@ local PowerFlow = require("scripts.cell_power_flow")
 local ElectricityBalance = require("scripts.electricity_balance")
 local MachineRate = require("scripts.cell_rate_machine")
 local Capacity = require("scripts.cell_capacity")
+local FluidFuel = require("scripts.fluid_fuel")
 local Electricity = require("scripts.electricity")
 local Ratio = require("scripts.cell_ratio")
 local Sampler = require("scripts.sampler")
@@ -147,18 +148,22 @@ function Flow.boundary_rates(record, mode, period, ports)
     function(_, key, amount) net[key] = (net[key] or 0) + amount end)
   -- Craft counters do not measure fuel burned. Avoid reporting zero demand or
   -- a known surplus for a boundary fuel that a member could have consumed.
-  local burners = storage.cell_burner_prototypes or Capacity.index()
-  local categories = {}
+  local burners = Capacity.fuel_index()
+  local categories, fluid_sources = {}, {}
   for _, member in pairs(members) do
     local burner = burners[member.name]
     for category in pairs(burner and burner.fuel_categories or {}) do categories[category] = true end
+    if burner and burner.fluid then fluid_sources[#fluid_sources + 1] = member.prototype.fluid_energy_source_prototype end
   end
-  if next(categories) then
+  if next(categories) or #fluid_sources > 0 then
     for _, side in ipairs(Cells.SIDES) do
       for key in pairs(ports[side]) do
         local item = key:sub(1, 5) == "item/" and prototypes.item[key:sub(6)]
         for _, category in ipairs(item and item.fuel_categories or {}) do
           if categories[category] then net[key] = false; break end
+        end
+        for _, source in ipairs(fluid_sources) do
+          if FluidFuel.compatible(source, key) then net[key] = false; break end
         end
       end
     end
@@ -260,12 +265,6 @@ end
 local function trace_boundary(graph, ports)
   local pending, keep, upstream = {}, {}, {}
   local materials = {}
-  local function transfer(from, to, amount)
-    if amount <= 1e-6 then return end
-    connect(graph, from.key, to.key, amount).amount = amount
-    if from.power_flow then from.used = from.used + amount end
-    if to.power_flow then to.made = to.made + amount end
-  end
   for _, key in ipairs(sorted_keys(graph.nodes)) do
     local n = graph.nodes[key]
     if n.kind ~= "recipe" and (n.power_flow or not n.group_key) then
@@ -275,10 +274,12 @@ local function trace_boundary(graph, ports)
       aliases[#aliases + 1] = n
       -- Crafting and power stages have separate bars for a shared material.
       -- Match their surplus and shortage before applying external ports.
-      local craft = n.power_flow and graph.nodes[material]
+      local craft = n.power_flow and not n.plasma and graph.nodes[material]
       if craft then
-        transfer(craft, n, math.min(craft.prod - craft.cons, n.used - n.made))
-        transfer(n, craft, math.min(n.made - n.used, craft.cons - craft.prod))
+        local incoming = math.min(craft.prod - craft.cons, n.used - n.made)
+        local outgoing = math.min(n.made - n.used, craft.cons - craft.prod)
+        if incoming > 1e-6 then PowerFlow.bridge(graph, craft, n, incoming) end
+        if outgoing > 1e-6 then PowerFlow.bridge(graph, n, craft, outgoing) end
       end
     end
   end
@@ -325,14 +326,16 @@ local function trace_boundary(graph, ports)
   for id, link in pairs(graph.links) do
     local source = graph.nodes[link.from]
     if source.kind == "recipe" or source.prod > 1e-6 or (source.made or 0) > 0
-      or ports.inputs[source.group_key or source.key] then
+      or source.required_power or ports.inputs[source.group_key or source.key] then
       depends_on(link.to, link.from)
     else
       graph.links[id] = nil
     end
   end
-  for _, fuel in ipairs(graph.fuel_returns or {}) do
-    for _, consumer in ipairs(fuel.consumers) do depends_on(consumer.key, fuel.key) end
+  for _, routes in ipairs({graph.fuel_returns or {}, graph.cell_returns or {}}) do
+    for _, route in ipairs(routes) do
+      for _, consumer in ipairs(route.consumers) do depends_on(consumer.key, route.key) end
+    end
   end
   while #pending > 0 do
     for _, key in ipairs(upstream[table.remove(pending)] or {}) do require_node(key) end
@@ -375,7 +378,8 @@ function Flow.build(selected, opts)
     local rates = capacity
     if measured_mode then
       local seconds, requested
-      local sources, first, last = Sampler.rate_sources(record.surface_index, opts.period)
+      local scope = Sampler.cell_history_scope(record)
+      local sources, first, last = Sampler.rate_sources(scope ~= 0 and scope or nil, opts.period)
       rates, seconds, requested = Flow.measured_rates(record, opts.period, opts.excluded ~= nil, nil, sources, first, last)
       graph.seconds, graph.requested = seconds, requested
       graph.utilisation = utilisation(rates, capacity)
@@ -393,8 +397,8 @@ function Flow.build(selected, opts)
     end
     local power_members = Cells.power_members(record)
     if next(power_members) then
-      local _, internal = ElectricityBalance.cell_connections(record)
-      PowerFlow.add_graph(graph, power_members, record.ports and record.ports.inputs, true, opts.excluded, internal)
+      local _, internal, grids = ElectricityBalance.cell_connections(record, nil, true)
+      PowerFlow.add_graph(graph, power_members, record.ports and record.ports.inputs, true, opts.excluded, internal, grids)
       if graph.power_flow then graph.fit_if_readable = true end
     end
     local ports = record.ports
@@ -419,6 +423,7 @@ function Flow.build(selected, opts)
   end
 
   local job = Flow.start_overview(parent_id, opts, selected_ids and parent_id and selected_ids)
+  job.immediate = true
   return Flow.step_overview(job, math.huge)
 end
 
@@ -449,8 +454,9 @@ local function trim_parent(graph, parent)
     local material = from.is_cell and to or from
     local key = material.group_key
     if key then
-      local bucket = materials[key] or { made = {}, used = {}, production = 0, consumption = 0 }
-      materials[key] = bucket
+      local where = material.flow_scope or key
+      local bucket = materials[where] or { key = key, made = {}, used = {}, production = 0, consumption = 0 }
+      materials[where] = bucket
       if from.is_cell then
         bucket.made[#bucket.made + 1] = link
         bucket.production = bucket.production + link.rate
@@ -462,12 +468,13 @@ local function trim_parent(graph, parent)
   end
   for _, route in ipairs(graph.cell_returns or {}) do
     local material = graph.nodes[route.key]
-    local bucket = materials[material.group_key]
+    local bucket = materials[material.flow_scope or material.group_key]
     bucket.back = route.consumers
     for _, consumer in ipairs(route.consumers) do bucket.consumption = bucket.consumption + consumer.rate end
   end
   local ports = parent.ports
-  for key, bucket in pairs(materials) do
+  for _, bucket in pairs(materials) do
+    local key = bucket.key
     local function trim(links, factor)
       for _, link in ipairs(links) do
         local old = link.rate
@@ -492,7 +499,7 @@ local function trim_parent(graph, parent)
   for key, n in pairs(graph.nodes) do
     if not n.is_cell then
       if n.prod <= 1e-6 and n.cons <= 1e-6 then graph.nodes[key] = nil
-      else overview_power_label(n, materials[n.group_key].consumption) end
+      else overview_power_label(n, materials[n.flow_scope or n.group_key].consumption) end
     end
   end
 end
@@ -514,7 +521,12 @@ end
 local function overview_sources(job, key)
   local source = job.sources[key]
   if not source then
-    local bins, first, last = Sampler.cell_rate_sources(key, job.opts.period, job.tick)
+    local bins, first, last
+    if job.immediate then
+      bins, first, last = Sampler.rate_sources(key ~= 0 and key or nil, job.opts.period, job.tick)
+    else
+      bins, first, last = Sampler.cell_rate_sources(key, job.opts.period, job.tick)
+    end
     source = { bins = bins, first = first, last = last }
     job.sources[key] = source
   end
@@ -522,7 +534,7 @@ local function overview_sources(job, key)
 end
 
 local function measured(job, record, exclusive)
-  local source = overview_sources(job, record.surface_index)
+  local source = overview_sources(job, Sampler.cell_history_scope(record))
   return Flow.measured_rates(record, job.opts.period, exclusive, job.since, source.bins, source.first, source.last)
 end
 
@@ -561,8 +573,8 @@ local function collect_members(job, record, limit, is_parent)
   if done then
     if scan.grid_scan then
       job.grids = job.grids or {}
-      local _, internal = ElectricityBalance.finish_cell_grid_scan(scan.grid_scan, job.grids)
-      scan.internal, scan.grid_scan = internal, nil
+      local _, internal, grids = ElectricityBalance.finish_cell_grid_scan(scan.grid_scan, job.grids, true)
+      scan.internal, scan.grid_by_unit, scan.grid_scan = internal, grids, nil
     end
     job.rows[record.id], job.scan = scan, nil
     if not job.parent or is_parent or next(scan.members) or next(scan.power_members or {}) then
@@ -582,8 +594,10 @@ local function collect_power_rates(job, row, limit, measured_mode, chosen, exclu
           if parent.internal[unit] then row.internal[unit] = true end
         end
       end
+      job.fusion_cache = job.fusion_cache or {}
+      local grid_scope = job.grids[row.surface_index]
       job.power_work = PowerFlow.start_rates(row.power_members, measured_mode, chosen, excluded, row.internal,
-        job.force, row.surface_index)
+        job.force, row.surface_index, row.grid_by_unit, job.fusion_cache, grid_scope and grid_scope.by_subnet)
     end
     limit, job.power_result = PowerFlow.step_rates(job.power_work, limit)
     if job.power_result then job.power_work = nil end
@@ -618,8 +632,24 @@ end
 
 local function overview_net(rates, fuels, power)
   local net = net_flows(rates, fuels)
-  for key, amount in pairs(power.net) do net[key] = (net[key] or 0) + amount end
+  for key, amount in pairs(power.net) do
+    if key ~= PowerFlow.electricity then net[key] = (net[key] or 0) + amount end
+  end
+  for _, id in ipairs(sorted_keys(power.plasma)) do
+    local flow = power.plasma[id]
+    net[flow.material] = (net[flow.material] or 0) - (flow.prod - flow.cons)
+  end
   return net
+end
+
+local function add_overview_boundary(flows, key, amount, ports, scope)
+  local scale = PowerFlow.port(key) and MW or 1
+  local side = amount > 0 and "outputs" or "inputs"
+  local allowed = not ports or ports[side][key]
+    or key == PowerFlow.electricity and side == "inputs" and ports.inputs[key] ~= false
+  if allowed and math.abs(amount) / scale > 1e-6 then
+    flows[#flows + 1] = { key = key, amount = amount, scope = scope }
+  end
 end
 
 local function add_overview_entry(job, record, capacity, fuels, power)
@@ -654,6 +684,15 @@ local function add_overview_entry(job, record, capacity, fuels, power)
         if math.abs(amount) > 1e-6 then has_production = true; break end
       end
     end
+    if not has_production then
+      local out, supply = PowerFlow.electric_boundary(power)
+      has_production = out > 1 or supply > 1
+    end
+    if not has_production then
+      for _, flow in pairs(power.plasma) do
+        if math.abs(flow.prod - flow.cons) > 1e-6 then has_production = true; break end
+      end
+    end
     if not has_production then return end
   end
   local cell = "recipe/cell-" .. id
@@ -668,12 +707,16 @@ local function add_overview_entry(job, record, capacity, fuels, power)
   end
   local ports, flows = id ~= job.parent and (record.ports or next(job.rows[id].power_members or {}) and job.ports[id]), {}
   local net = overview_net(rates, fuels, power)
-  for _, key in ipairs(sorted_keys(net)) do
-    local amount = net[key]
-    local scale = PowerFlow.port(key) and MW or 1
-    if math.abs(amount) / scale > 1e-6 and (not ports or ports[amount > 0 and "outputs" or "inputs"][key]) then
-      flows[#flows + 1] = { key = key, amount = amount }
-    end
+  for _, key in ipairs(sorted_keys(net)) do add_overview_boundary(flows, key, net[key], ports) end
+  for _, group in ipairs(sorted_keys(power.electricity_by_grid)) do
+    local row = power.electricity_by_grid[group]
+    local scope = group:sub(1, 5) == "grid:" and group or ("cell:" .. id .. ":" .. group)
+    add_overview_boundary(flows, PowerFlow.electricity, row.prod - row.cons, ports, scope)
+  end
+  for _, group in ipairs(sorted_keys(power.plasma)) do
+    local row = power.plasma[group]
+    local scope = group:match("@(.+)$")
+    add_overview_boundary(flows, row.material, row.prod - row.cons, ports, scope)
   end
   job.entries[id] = { id = id, cell = cell, surface = surface, stage = job.stage[id], flows = flows }
 end
@@ -703,6 +746,13 @@ local function collect_rates(job, record, limit, whole)
       for key, amount in pairs(overview_net(rates, fuels, power)) do
         if amount < -1e-6 then ports.inputs[key] = true end
         if amount > 1e-6 then ports.outputs[key] = true end
+      end
+      local exported, imported = PowerFlow.electric_boundary(power)
+      if exported > 1 then ports.outputs[PowerFlow.electricity] = true end
+      if imported > 1 then ports.inputs[PowerFlow.electricity] = true end
+      for _, flow in pairs(power.plasma) do
+        if flow.prod - flow.cons > 1e-6 then ports.outputs[flow.material] = true end
+        if flow.cons - flow.prod > 1e-6 then ports.inputs[flow.material] = true end
       end
       job.ports[id] = ports
       if graph.mode == "measured" then
@@ -790,7 +840,7 @@ end
 -- from the material's output node back to the consuming cell.
 function Flow.step_links(graph, work, limit)
   if not work.materials then
-    work.materials, work.order, work.returns = {}, {}, {}
+    work.materials, work.order, work.returns, work.groups = {}, {}, {}, {}
     work.entry, work.flow, work.last = 1, 1, 1
   end
   while not work.output and limit > 0 do
@@ -804,12 +854,14 @@ function Flow.step_links(graph, work, limit)
     local flow = entry.flows[work.flow]
     if flow then
       work.flow = work.flow + 1
-      local where = entry.surface.index .. "|" .. flow.key
+      local base = entry.surface.index .. "|" .. flow.key
+      local where = flow.scope and base .. "|" .. flow.scope or base
       local material = work.materials[where]
       if not material then
         material = { key = flow.key, surface = entry.surface, makers = {}, users = {}, back = {},
-          made_by = 0, first = math.huge }
+          base = base, scope = flow.scope, made_by = 0, first = math.huge }
         work.materials[where], work.order[#work.order + 1] = material, where
+        work.groups[base] = (work.groups[base] or 0) + 1
       end
       local edges = flow.amount > 0 and material.makers or material.users
       local scale = PowerFlow.port(flow.key) and MW or 1
@@ -821,8 +873,10 @@ function Flow.step_links(graph, work, limit)
     end
   end
   local function material_node(material, suffix, tier)
-    local n = node(graph, material.key .. "#surface-" .. material.surface.index .. suffix)
+    local group_suffix = work.groups[material.base] > 1 and ("-" .. (material.scope or "material")) or ""
+    local n = node(graph, material.key .. "#surface-" .. material.surface.index .. suffix .. group_suffix)
     n.group_key, n.tier, n.context = material.key, tier, material.surface.name
+    if material.scope then n.flow_scope = material.base .. "|" .. material.scope end
     local port = PowerFlow.port(material.key)
     if port then n.caption, n.sprite, n.power_flow = port.localised_name, port.sprite, true end
     return n.key

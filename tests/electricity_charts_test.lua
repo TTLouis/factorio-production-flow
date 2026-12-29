@@ -211,8 +211,8 @@ do
   queries = {}
   local wider = Charts.history(quality_grid, 60, game.tick)
   local reads_per_point = 60
-  assert(wider.points[1].used == 123000 and #queries == #wider.points * reads_per_point)
-  assert(#queries <= 1800 + 2 * reads_per_point, "History stride budgets reads for each individual quality")
+  assert(wider.points[1].used == 123000 and wider.period_average.used == 123000)
+  assert(#queries <= 1900 + reads_per_point, "History budgets reads for each individual quality")
 end
 
 local function flow(only_auto)
@@ -317,10 +317,13 @@ end
 local reads = {}
 for _, query in ipairs(calls) do
   assert(type(query.name) == "string")
-  reads[query.sample_index] = (reads[query.sample_index] or 0) + 1
+  local index = query.sample_index or "period"
+  reads[index] = (reads[index] or 0) + 1
 end
-for _, n in pairs(reads) do assert(n == 7, "Each prototype is read once per sampled index") end
-assert(#calls < 450)
+assert(reads.period == 6 and #calls == 1866)
+for index = 1, 300 do
+  assert(reads[index] == ((index - 1) % 5 == 0 and 7 or 6), "No rate samples are skipped and one storage level is read per group")
+end
 for key, reading in pairs(cache.readings) do
   assert(type(key) == "string" and #reading.consumers == 5)
   for i = 1, 5 do assert(type(reading.consumers[i]) == "number") end
@@ -378,7 +381,7 @@ assert(rate_plot.ssk_history_gui_plot == gui_plot and #calls == 0 and has_captio
 assert(LOC(body.ssk_history_stock_note.caption) == "Accumulators: 1.75 MJ / 2 MJ")
 game.tick = game.tick + 120
 history(true)
-assert(not gui_plot.valid and #calls <= 42, "Refresh should reuse the completed sample lattice")
+assert(not gui_plot.valid and #calls <= 109, "Refresh should reuse the completed sample groups")
 calls, swap_consumers = {}, true
 game.tick = game.tick + 180
 history(true)
@@ -390,12 +393,15 @@ local before = rate_plot.ssk_history_gui_plot
 history(true)
 assert(not before.valid and header.ssk_history_from_zero.state and not body.ssk_history_uses.visible)
 assert(has_caption(rate_plot, "0 W"))
+local precision_test_tick = game.tick
 for precision, period in ipairs(periods) do
+  game.tick = math.max(precision_test_tick, 2 * period * 60 / 300)
   us.period, calls = period, {}
   history()
   assert(#calls > 0)
   for _, query in ipairs(calls) do assert(query.precision_index == precision) end
 end
+game.tick = precision_test_tick
 
 us.period, us.renderer = 60, "poly"
 local _, camera_body = history(true)
@@ -420,17 +426,54 @@ local _, without_stock_body = history(true)
 assert(not without_stock_body.ssk_history_stock_plot.visible and has_caption(without_stock_body, "No accumulator storage recorded"))
 stats.storage_counts = storage_counts
 
--- Many prototypes widen the sample stride rather than issuing dense reads.
+-- The History window keeps up with the clock on a dense grid by reading
+-- two-second engine averages and keeping the exact one-minute period totals.
 for i = 1, 170 do stats.input_counts["extra-" .. i] = 1 end
-calls = {}
-Charts.history(grid, 60, 3600)
-assert(#calls <= 1800 + 2 * 177)
+local dense_cache
+for refresh = 0, 49 do
+  calls = {}
+  local now = 3600 + 300 * refresh
+  local dense_history
+  dense_history, dense_cache = Charts.history(grid, 60, now, dense_cache)
+  assert(dense_history.period_average.used == 136200 and dense_history.bucket_seconds == 2)
+  assert(dense_history.points[1].start_tick <= now - 1800, "Dense History continues to sample older periods")
+  assert(#calls <= 1900 + 177)
+  for _, query in ipairs(calls) do assert(query.precision_index == (query.sample_index and 2 or 1)) end
+  if refresh >= 6 then
+    assert(not dense_history.period_average.partial and #dense_history.points == 30)
+    for i, point in ipairs(dense_history.points) do
+      assert(point.start_tick == now - 3600 + (i - 1) * 120 and point.seconds == 2)
+    end
+  end
+end
+local warm = Charts.history(grid, 60, 60)
+assert(warm.bucket_seconds == 0.2 and warm.seconds == 1 and #warm.points > 0,
+  "Dense History retains fine precision when coarser buckets are unavailable during warm-up")
 for i = 1, 170 do stats.input_counts["extra-" .. i] = nil end
+
+-- A pulse retains its total energy and full-period average in every sample phase.
+for _, sample in ipairs({ 1, 4, 6, 298, 300 }) do
+  local pulse = { valid = true, input_counts = { sink_a = 1 }, output_counts = { [names[2]] = 1 }, storage_counts = {} }
+  pulse.get_flow_count = function(query)
+    if not query.sample_index then return 1e6 / 300 end
+    return query.sample_index == sample and 1e6 or 0
+  end
+  local pulse_grid = { id = 44, network = { valid = true, statistics = pulse } }
+  local reading = Charts.history(pulse_grid, 60, 3607)
+  local generated, consumed = 0, 0
+  for _, point in ipairs(reading.points) do
+    generated = generated + point.made * point.seconds
+    consumed = consumed + point.used * point.seconds
+  end
+  assert(generated == 12e6 and consumed == 12e6, "The chart must preserve a 0.2-second, 60 MW pulse")
+  assert(reading.period_average.made == 200000 and reading.period_average.used == 200000)
+  assert(reading.usage_totals["entity/sink_a"] == 12e6 and not reading.period_average.partial)
+end
 
 game.tick, calls, us.period = 1, {}, 60
 history()
 assert(has_caption(panel, "Waiting for a completed"))
-for _, query in ipairs(calls) do assert(query.sample_index == 1) end
+assert(#calls == 0, "Do not query statistics before the first complete sample")
 calls, grid.shared = {}, true
 history(true)
 assert(#calls == 0 and has_caption(panel, "outside the selected force or surface"))

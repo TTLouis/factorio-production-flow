@@ -16,6 +16,8 @@ local function empty_stats()
   return force_data.empty_stat
 end
 
+-- These types cannot teleport across surfaces. Engine clones have a new unit
+-- number and are registered separately by the clone event.
 local TYPES = { "assembling-machine", "furnace", "rocket-silo" }
 local TYPESET = { ["assembling-machine"] = true, furnace = true, ["rocket-silo"] = true }
 local BIN_TICKS = 60
@@ -564,17 +566,21 @@ local function sample_machine(rec, e, tick, bin, recipes, cell_units)
         local all = bin.cell
         if not all then all = {}; bin.cell = all end
         local shared = force_data.cell_shared_units and force_data.cell_shared_units[rec.u]
+        local records = force_data.production_cells and force_data.production_cells.records
         for i = 1, #cell_ids do
           local id = cell_ids[i]
-          local cr = all[id]
-          if not cr then cr = {}; all[id] = cr end
-          add_crafts(cr, r, d, normal)
-          if shared and shared[id] then
-            local sh = bin.cell_shared
-            if not sh then sh = {}; bin.cell_shared = sh end
-            local sr = sh[id]
-            if not sr then sr = {}; sh[id] = sr end
-            add_crafts(sr, r, d, normal)
+          local cell = records and records[id]
+          if not cell or cell.surface_index == rec.s then
+            local cr = all[id]
+            if not cr then cr = {}; all[id] = cr end
+            add_crafts(cr, r, d, normal)
+            if shared and shared[id] then
+              local sh = bin.cell_shared
+              if not sh then sh = {}; bin.cell_shared = sh end
+              local sr = sh[id]
+              if not sr then sr = {}; sh[id] = sr end
+              add_crafts(sr, r, d, normal)
+            end
           end
         end
       end
@@ -921,8 +927,15 @@ end
 
 -- A coarse bucket at the recent edge may still receive crafts while a Cells
 -- overview is in flight. Closed buckets can be held by reference.
-function Sm.cell_rate_sources(sidx, period, tick)
-  local sources, first, last = Sm.rate_sources(sidx, period, tick)
+function Sm.cell_history_scope(record)
+  -- A moved cell's history follows its ID. The sampler observes all ordinary
+  -- surfaces together, so team coverage keeps both halves of a coarse bin.
+  return record.cross_surface_history and 0 or record.surface_index
+end
+
+function Sm.cell_rate_sources(scope, period, tick)
+  if scope == 0 then scope = nil end
+  local sources, first, last = Sm.rate_sources(scope, period, tick)
   for _, source in ipairs(sources) do
     if source.limit and last and source.limit > last then
       local bin = {}
@@ -1017,6 +1030,9 @@ function Sm.cell_rates(cell_id, sidx, period, since_tick, exclusive, pre_sources
     sources, period_start = pre_sources, pre_period_start
     end_tick = pre_end_tick or math.floor(game.tick / BIN_TICKS) * BIN_TICKS
   else
+    local cells = ForceScope.data().production_cells
+    local record = cells and cells.records[cell_id]
+    if record and record.cross_surface_history then sidx = nil end
     sources, period_start, end_tick = rate_sources(sidx, period)
   end
   local since = since_tick and math.floor(since_tick / BIN_TICKS) * BIN_TICKS or period_start
@@ -1067,7 +1083,7 @@ end
 
 Sm.rate_sources = rate_sources
 
-local function flush_unit_membership(unit, old_units, old_shared)
+local function flush_unit_membership(unit, old_units)
   local force_data = ForceScope.data()
   if not (force_data.nbins and force_data.machines) then return end
   local rec = force_data.machines[unit]
@@ -1083,6 +1099,14 @@ local function flush_unit_membership(unit, old_units, old_shared)
   sample_machine(rec, rec.e, game.tick, bin, recipes, old_units)
 end
 
+-- Mining/death events expose the machine before its record becomes unreadable.
+-- Keep the record until the usual sampler visit so multiple events cannot
+-- double-count the same interval and a failed removal can keep sampling.
+function Sm.on_removed(entity)
+  if not (entity and entity.valid and TYPESET[entity.type]) then return end
+  flush_unit_membership(entity.unit_number, ForceScope.data().cell_units)
+end
+
 -- Incremental update for machine slot replacement (avoids full Cells.reindex).
 function Sm.update_cell_units(affected_units, new_units, new_shared)
   local force_data = ForceScope.data()
@@ -1093,7 +1117,7 @@ function Sm.update_cell_units(affected_units, new_units, new_shared)
   table.sort(sorted)
   for _, unit in ipairs(sorted) do
     if not same_membership(old_units[unit] or {}, new_units[unit], old_shared[unit], new_shared[unit]) then
-      flush_unit_membership(unit, old_units, old_shared)
+      flush_unit_membership(unit, old_units)
     end
     old_units[unit] = new_units[unit]
     old_shared[unit] = new_shared[unit]

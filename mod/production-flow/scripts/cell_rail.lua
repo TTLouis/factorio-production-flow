@@ -22,11 +22,16 @@ end
 
 function Rail.live_stop(stop, surface)
   local entity = stop.entity
-  return eligible(entity, surface) and entity.type == "train-stop" and entity or nil
+  return not stop.detached and eligible(entity, surface) and entity.type == "train-stop" and entity or nil
 end
 
 function Rail.name(stop)
-  return stop.entity.valid and stop.entity.force == ForceScope.force() and stop.entity.backer_name or stop.name
+  return not stop.detached and stop.entity.valid and stop.entity.force == ForceScope.force()
+    and stop.entity.backer_name or stop.name
+end
+
+local function detached_stop(stop)
+  return { entity = stop.entity, name = Rail.name(stop), role = stop.role, buffers = {}, detached = true }
 end
 
 function Rail.copy(stops)
@@ -34,7 +39,8 @@ function Rail.copy(stops)
   for unit, stop in pairs(stops or {}) do
     local buffers = {}
     for id, entity in pairs(stop.buffers) do buffers[id] = entity end
-    copy[unit] = { entity = stop.entity, name = Rail.name(stop), role = stop.role, buffers = buffers }
+    copy[unit] = { entity = stop.entity, name = Rail.name(stop), role = stop.role, buffers = buffers,
+      detached = stop.detached }
   end
   return copy
 end
@@ -44,9 +50,25 @@ function Rail.reindex(records)
   local s = force_data.cell_rail
   local stops, buffers = {}, {}
   for id, record in pairs(records) do
+    local detached
     for unit, stop in pairs(record.stops or {}) do
-      stops[unit] = { cell = id, surface = record.surface_index, stop = stop }
-      for buffer in pairs(stop.buffers) do buffers[buffer] = unit end
+      if not stop.detached then
+        if record.surface_index and stop.entity.valid and stop.entity.surface.index ~= record.surface_index then
+          -- Older saves can carry a live stop on the cell's former surface.
+          detached = detached or {}
+          detached[unit] = detached_stop(stop)
+        else
+          stops[unit] = { cell = id, surface = record.surface_index, stop = stop }
+          for buffer, entity in pairs(stop.buffers) do
+            if not record.surface_index or not entity.valid or entity.surface.index == record.surface_index then
+              buffers[buffer] = unit
+            end
+          end
+        end
+      end
+    end
+    if detached then
+      for unit, stop in pairs(detached) do record.stops[unit], record.stops[-unit] = nil, stop end
     end
   end
   if not s and not next(stops) then return end
@@ -79,6 +101,56 @@ function Rail.reindex(records)
     if not same_owner(visit.stop) then s.visits[train] = nil end
   end
   s.stops, s.buffers = stops, buffers
+end
+
+local CLONE_GRACE_TICKS = 600
+
+function Rail.on_cloned(source, destination)
+  local s = ForceScope.data().cell_rail
+  if not (s and source.valid and destination.valid and source.surface ~= destination.surface) then return end
+  local unit = source.unit_number
+  if not (s.stops[unit] or s.buffers[unit]) then return end
+  s.clones = s.clones or {}
+  local copies = s.clones[unit] or {}
+  s.clones[unit] = copies
+  copies[destination.surface.index] = { entity = destination, tick = game.tick }
+end
+
+function Rail.move(record, surface, first, deleting_source)
+  local s = ForceScope.data().cell_rail
+  if not (s and record.stops) then return end
+  local function replacement(unit, original)
+    local copy = s.clones and s.clones[unit] and s.clones[unit][surface]
+    if copy and (not original.valid or deleting_source) and copy.tick >= first - CLONE_GRACE_TICKS
+      and eligible(copy.entity, surface) then
+      return copy.entity
+    end
+  end
+  local moved = {}
+  for unit, stop in pairs(record.stops) do
+    local entity = not stop.detached and replacement(unit, stop.entity)
+    if entity and not s.stops[entity.unit_number] then
+      local buffers = {}
+      for old, buffer in pairs(stop.buffers) do
+        local copy = replacement(old, buffer)
+        if copy and not s.buffers[copy.unit_number] then buffers[copy.unit_number] = copy end
+      end
+      local target = entity.unit_number
+      moved[target] = { entity = entity, name = entity.backer_name, role = stop.role, buffers = buffers }
+      local previous = s.stops[unit]
+      s.stops[target] = { cell = record.id, surface = surface, stop = moved[target], since = previous and previous.since }
+      local history = s.history[unit]
+      if history then
+        for _, row in pairs(history.rows) do row.stop = target end
+        s.history[target], s.history[unit] = history, nil
+      end
+    else
+      -- Keep a visible missing-link entry without claiming or querying the
+      -- original station, which may remain in service in a different cell.
+      moved[-math.abs(unit)] = detached_stop(stop)
+    end
+  end
+  record.stops = moved
 end
 
 function Rail.conflict(cell, stops)
@@ -117,7 +189,7 @@ end
 function Rail.select_buffers(draft, unit, entities)
   local force_data = ForceScope.data()
   local stop = draft.stops and draft.stops[unit]
-  if not stop then return false end
+  if not stop or stop.detached then return false end
   local other, buffers = {}, {}
   for id, candidate in pairs(draft.stops) do
     if id ~= unit then for buffer in pairs(candidate.buffers) do other[buffer] = true end end
@@ -279,6 +351,15 @@ end
 function Rail.on_tick(tick)
   local force_data = ForceScope.data()
   local s = force_data.cell_rail
+  if s and s.clones and tick % CLONE_GRACE_TICKS == 0 then
+    for unit, copies in pairs(s.clones) do
+      for surface, copy in pairs(copies) do
+        if tick - copy.tick > CLONE_GRACE_TICKS or not copy.entity.valid then copies[surface] = nil end
+      end
+      if not next(copies) then s.clones[unit] = nil end
+    end
+    if not next(s.clones) then s.clones = nil end
+  end
   if not s or tick % 10 ~= 0 or not next(s.visits) then return end
   for id, visit in pairs(s.visits) do
     local train, owner = visit.train, s.stops[visit.stop]

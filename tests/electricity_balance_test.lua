@@ -270,27 +270,42 @@ local function check_copper_split(immediate)
     members = { machine(103, force, { main_sub, detached_sub }), machine(104, force, { detached_sub }) } }
   if immediate then
     local grids = Balance.cell_grids(cell, surface, force)
-    assert(scans == start_scans + 2 and #grids == 2 and grids[1].pole == first and grids[2].pole == detached,
-      "Cells must rediscover the split immediately and link each grid only once")
+    assert(scans == start_scans + 1 and #grids == 2 and grids[1].pole == first and grids[2].pole == detached,
+      "Cells recover an eventless split immediately from the cached pole references")
   else
-    game.tick = game.tick + 1799
-    assert(#Balance.networks(surface, force) == 1 and scans == start_scans + 1,
-      "Balance should reuse landmarks before the rediscovery interval")
     game.tick = game.tick + 1
-    assert(scans == start_scans + 1, "Elapsed time alone must not rescan")
+    Balance.on_tick(game.tick)
+    assert(scans == start_scans + 1, "Rolling validation must not search the surface")
   end
   local current, subnetworks, current_anchors = Balance.networks(surface, force)
-  assert(scans == start_scans + 2 and #current == 2 and first.valid and second.valid)
+  assert(scans == start_scans + 1 and #current == 2 and first.valid and second.valid)
   assert(subnetworks[100] == current_anchors["100"] and subnetworks[100] == current_anchors["101"])
   assert(subnetworks[101] == current_anchors["102"] and subnetworks[101].network == detached_grid)
   local grids = Balance.cell_grids(cell, surface, force)
-  assert(scans == start_scans + 2 and #grids == 2 and grids[2].id == 101 and grids[2].anchor == "102",
+  assert(scans == start_scans + 1 and #grids == 2 and grids[2].id == 101 and grids[2].anchor == "102",
     "The detached grid must remain linked through its new anchor without another scan")
   Balance.on_surface_deleted(surface.index)
 end
 
 check_copper_split(false)
 check_copper_split(true)
+
+do
+  poles = {}
+  local start_scans = scans
+  local old_grid, added_grid = grid({ 102 }, 3, 3), grid({ 103 }, 3, 3)
+  pole(100, force, old_grid.sub_networks[1])
+  assert(#Balance.networks(surface, force) == 1)
+  pole(101, force, added_grid.sub_networks[1])
+  for _ = 1, 5 do
+    game.tick = game.tick + 300
+    assert(#Balance.networks(surface, force) == 1 and scans == start_scans + 1)
+  end
+  game.tick = game.tick + 300
+  assert(#Balance.networks(surface, force) == 2 and scans == start_scans + 2,
+    "Periodic discovery still finds a newly built pole with no event")
+  Balance.on_surface_deleted(surface.index)
+end
 
 local function generator(unit, name, kind, x, y, networks)
   return { valid = true, unit_number = unit, name = name, localised_name = name, type = kind,
@@ -361,4 +376,103 @@ end
 local ship_targets = Balance.jump_targets(ship_rows[1], ship, force)
 assert(#ship_targets == 2 and ship_targets[1].kind == "landmark" and ship_targets[2].entity == onboard,
   "The global platform grid includes generators without pole subnetworks")
+
+do
+  local scoped_surface = { valid = true, index = 90 }
+  local actual, surface_queries, pole_reads = {}, 0, 0
+  scoped_surface.count_entities_filtered = function() error("Unexpected surface-wide force count") end
+  scoped_surface.find_entities_filtered = function(filter)
+    if filter.area then return {} end
+    assert(filter.type == "electric-pole" and not filter.force, "Discovery indexes every force in one query")
+    surface_queries = surface_queries + 1
+    return actual
+  end
+  local function scoped_pole(unit, owner, sub)
+    local pole = { valid = true, type = "electric-pole", unit_number = unit,
+      surface = scoped_surface, force = owner, position = { x = 0, y = 0 } }
+    setmetatable(pole, { __index = function(_, key)
+      if key == "electric_network" then pole_reads = pole_reads + 1; return sub end
+    end })
+    actual[#actual + 1] = pole
+    return pole
+  end
+
+  local joined, reads = grid({501, 502}, 10, 10)
+  local left, right = table.unpack(joined.sub_networks)
+  scoped_pole(1, force, left)
+  scoped_pole(2, force, left)
+  local unretained = scoped_pole(3, force, left)
+  scoped_pole(4, force, right)
+  local initial, _, anchors = Balance.networks(scoped_surface, force)
+  assert(#initial == 1 and not anchors["3"] and reads() == 1)
+  unretained.force = other
+  game.tick = game.tick + 1
+  local _, remapped = Balance.networks(scoped_surface, force)
+  assert(remapped[501].shared and remapped[502].shared and reads() == 1 and surface_queries == 1,
+    "An ownership change on an unretained pole withholds the shared grid using cached references")
+
+  unretained.force = force
+  game.tick = game.tick + 1
+  local member = {valid = true, force = force, surface = scoped_surface, electric_networks = {right},
+    position = { x = 0, y = 0 }}
+  local record, cache = { surface_index = scoped_surface.index, members = { [5] = member } }, {}
+  local _, _, connected = Balance.cell_grids(record, scoped_surface, force, cache, true)
+  assert(connected[5] == 501)
+  local split = grid({}, 10, 10)
+  joined.sub_networks, split.sub_networks, right.parent_network = {left}, {right}, split
+  game.tick = game.tick + 1
+  local _, _, disconnected = Balance.cell_grids(record, scoped_surface, force, cache, true)
+  assert(disconnected[5] == 502, "A staged calculation must resolve a known subnet's new parent after a switch opens")
+
+  local other_grid = grid({503}, 10, 10)
+  for unit = 10, 269 do scoped_pole(unit, other, other_grid.sub_networks[1]) end
+  local expected_reads = 0
+  for id = 1000, 2025 do
+    local independent = grid({id}, 10, 10)
+    local flow = independent.flow_last_tick
+    setmetatable(independent, { __index = function(_, key)
+      assert(key == "flow_last_tick")
+      expected_reads = expected_reads + 1
+      return flow
+    end })
+    scoped_pole(id, force, independent.sub_networks[1])
+  end
+  table.remove(actual, 3)
+  actual[#actual + 1] = unretained
+  Balance.refresh(scoped_surface, force)
+  cache = {}
+  for _ = 1, 10 do
+    game.tick = game.tick + 1
+    local checked = pole_reads
+    Balance.on_tick(game.tick)
+    assert(pole_reads - checked <= 64, "One rolling tick must respect the global pole-read cap")
+    local rows, _, current = Balance.cell_grids(record, scoped_surface, force, cache, true)
+    assert(current[5] == 502 and not rows[1].shared)
+  end
+  assert(expected_reads == 1026 and surface_queries == 2,
+    "One staged scope reads every stable grid once across ten advancing ticks")
+  local _, current = Balance.networks(scoped_surface, force)
+  for id = 1000, 2025 do
+    assert(current[id].requested_w and not current[id].shared,
+      "Unrelated foreign poles never turn independent grids into shared grids")
+  end
+
+  unretained.force = other
+  for _ = 1, math.ceil(#actual / 64) do
+    game.tick = game.tick + 1
+    local checked = pole_reads
+    Balance.on_tick(game.tick)
+    assert(pole_reads - checked <= 64)
+  end
+  _, current = Balance.networks(scoped_surface, force)
+  assert(current[501].shared and not current[502].shared and surface_queries == 2,
+    "Rolling validation catches an eventless ownership change beyond the retained landmarks")
+  game.tick = game.tick + 361
+  local checked = pole_reads
+  Balance.on_tick(game.tick)
+  Balance.on_tick(game.tick + 1)
+  assert(pole_reads == checked and not storage.balance_electricity_pole_watch[scoped_surface.index],
+    "No cached entity access continues after the last view's watch expires")
+  Balance.on_surface_deleted(scoped_surface.index)
+end
 print("ELECTRICITY BALANCE OK: periodic and immediate copper-wire split discovery, measured load and scoped grids")

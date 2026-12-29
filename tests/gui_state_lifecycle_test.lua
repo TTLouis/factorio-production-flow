@@ -7,16 +7,21 @@ return function(handlers)
   us.renderer,us.startup_renderer='poly',nil
   SK.focus_state(us).renderer='poly'
   SK.balance_state(us).renderer='poly'
+  local cell_power = SK.electricity_state(us, true)
   UI.open(p)
-  assert(us.renderer=='sprites' and us.fx.renderer=='sprites' and us.bal_fx.renderer=='sprites',
+  assert(us.renderer=='sprites' and us.fx.renderer=='sprites' and us.bal_fx.renderer=='sprites' and cell_power.renderer=='sprites',
     'Default GUI renderer must replace legacy camera preferences')
   for _,mode in ipairs{'camera','gui','camera-original-tint','gui'} do
     startup.value=mode
     UI.open(p)
     local renderer=mode=='gui' and 'sprites' or 'poly'
-    assert(us.renderer==renderer and us.fx.renderer==renderer and us.bal_fx.renderer==renderer,
+    assert(us.renderer==renderer and us.fx.renderer==renderer and us.bal_fx.renderer==renderer and cell_power.renderer==renderer,
       'Startup renderer change did not apply to saved view state')
   end
+  cell_power.renderer, cell_power.settings_open = 'poly', true
+  UI.open(p)
+  assert(cell_power.renderer=='sprites' and not cell_power.settings_open,
+    'Reopening normalizes an already migrated cell power renderer and closes its settings')
   local function find(e,predicate)
     if predicate(e) then return e end
     for _,child in ipairs(e.children) do local hit=find(child,predicate);if hit then return hit end end

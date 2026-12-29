@@ -119,6 +119,8 @@ local function ustate(pi)
     if s.bal_fx then s.bal_fx.renderer = renderer end
     if s.bal_elec_fx then s.bal_elec_fx.renderer = renderer end
   end
+  -- Existing saves may already have applied the startup renderer to the other charts.
+  if s.bal_cell_power_fx then s.bal_cell_power_fx.renderer = renderer end
   -- Replace the unpublished grouped default once. Later explicit grouping
   -- choices survive reopening the window and loading the save.
   if not s.plain_names_default then
@@ -782,7 +784,7 @@ end
 local function close_chart_settings(us)
   local open = us.selection_actions ~= nil
   us.selection_actions = nil
-  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.cells and us.cells.chart }) do
+  for _, s in pairs({ us, us.fx, us.bal_fx, us.bal_elec_fx, us.bal_cell_power_fx, us.cells and us.cells.chart }) do
     if s.settings_open then s.settings_open, open = nil, true end
   end
   return open

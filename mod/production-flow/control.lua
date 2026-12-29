@@ -208,18 +208,23 @@ for _, name in ipairs({ "on_built_entity", "on_robot_built_entity", "script_rais
     end, build_filter)
   end
 end
+local clone_filter = { { filter = "type", type = "train-stop" } }
+for _, filter in ipairs(build_filter) do clone_filter[#clone_filter + 1] = filter end
 script.on_event(defines.events.on_entity_cloned, function(e)
   ElectricityBalance.on_pole_changed(e.destination)
   add_entity(e.destination)
   ForceScope.run(e.destination.force, Cells.on_cloned, e.source, e.destination)
+  ForceScope.run(e.destination.force, CellRail.on_cloned, e.source, e.destination)
   invalidate_drill(e.destination)
-end, build_filter)
+end, clone_filter)
 local removal_filter = { { filter = "type", type = "mining-drill" }, { filter = "type", type = "electric-pole" } }
+for _, t in ipairs(Sampler.TYPES) do removal_filter[#removal_filter + 1] = { filter = "type", type = t } end
 for _, name in ipairs({ "on_player_mined_entity", "on_robot_mined_entity", "on_entity_died",
                         "script_raised_destroy", "on_space_platform_mined_entity" }) do
   local id = defines.events[name]
   if id then
     script.on_event(id, function(e)
+      if e.entity and e.entity.valid then ForceScope.run(e.entity.force, Sampler.on_removed, e.entity) end
       ElectricityBalance.on_pole_changed(e.entity)
       invalidate_drill(e.entity)
     end, removal_filter)
@@ -295,6 +300,7 @@ script.on_event(defines.events.on_tick, function(e)
   ForceScope.each(tick_team, e.tick)
   if se_rockets_active then SERockets.on_tick(e.tick) end
   if se_cannons_active then SECannons.on_tick(e.tick) end
+  ElectricityBalance.on_tick(e.tick)
   UI.step_chart_draws(e.tick)
   Export.on_tick()
 end)

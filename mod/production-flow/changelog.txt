@@ -1,4 +1,16 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.5.24
+Date: 2026-12-29
+  Bugfixes:
+    - Show measured generation for Space Age fusion cells when their grid readings are available. Account for reactor demand in net electricity exchange and keep disconnected grids and plasma circuits separate in Cells and Balance.
+    - Include compatible fluid fuels in full-speed cell estimates. Check live fuel temperature limits and match recipe inputs to compatible fluid temperatures, including exact requirements.
+    - Keep Electricity History representative across the selected period on dense grids and use the grid statistics for period averages.
+    - Keep measured craft history and vacant machine slots when a whole cell moves between surfaces, such as on a Space Exploration spaceship. Follow matching station and buffer clones and flag stations left behind as missing links.
+    - Record a machine's final completed crafts when it is mined or reports its destruction.
+    - Apply the startup chart renderer to existing Balance cell power views and dismiss their chart settings consistently.
+  Optimizations:
+    - Spread fusion and grid ownership checks across ticks, reuse grid readings during staged Cells refreshes, and avoid copying unrelated cell history when opening Balance or a single cell's Flow.
+---------------------------------------------------------------------------------------------------
 Version: 0.5.23
 Date: 2026-12-28
   Features:

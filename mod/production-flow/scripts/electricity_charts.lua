@@ -11,10 +11,14 @@ local PRECISION = {
   [36000] = "ten_hours", [180000] = "fifty_hours", [900000] = "two_hundred_fifty_hours",
   [3600000] = "one_thousand_hours",
 }
+local COARSER_PERIOD = {
+  [60] = 600, [600] = 3600, [3600] = 36000, [36000] = 180000, [180000] = 900000, [900000] = 3600000,
+}
 local SAMPLE_COUNT = 300
 local TICKS_PER_SECOND = 60
-local HISTORY_READ_TARGET = 1800
+local HISTORY_READ_TARGET = 1900
 local HISTORY_REFRESH_TICKS = 180
+local LIVE_REFRESH_TICKS = 300
 local ICON = "tooltip-category-electricity"
 local CATEGORIES = { "output", "input", "storage" }
 
@@ -267,13 +271,13 @@ function Charts.flow_graph(grid, period)
   return source
 end
 
-local function read_point(stats, specs, precision, index)
+local function read_point(stats, specs, precision, index, include_stock)
   local point = { generated = 0, consumed = 0, charged = 0, consumers = {} }
   for slot, category in ipairs(CATEGORIES) do
     for _, entry in ipairs(specs[slot]) do
       if slot == 3 then
         -- Storage is a level in joules. Input and output are energy per tick.
-        point.charged = point.charged + read(stats, category, entry, precision, index)
+        if include_stock then point.charged = point.charged + read(stats, category, entry, precision, index) end
       elseif not entry.storage then
         local watts = read(stats, category, entry, precision, index) * TICKS_PER_SECOND
         if slot == 1 then
@@ -288,6 +292,21 @@ local function read_point(stats, specs, precision, index)
   return point
 end
 
+local function read_group(stats, specs, precision, index, count, newest)
+  local group = { generated = newest.generated, consumed = newest.consumed, charged = newest.charged,
+    consumers = {}, newest = newest }
+  for i, value in ipairs(newest.consumers) do group.consumers[i] = value end
+  for offset = 1, count - 1 do
+    local point = read_point(stats, specs, precision, index + offset)
+    group.generated = group.generated + point.generated
+    group.consumed = group.consumed + point.consumed
+    for i, value in ipairs(point.consumers) do group.consumers[i] = group.consumers[i] + value end
+  end
+  group.generated, group.consumed = group.generated / count, group.consumed / count
+  for i, value in ipairs(group.consumers) do group.consumers[i] = value / count end
+  return group
+end
+
 local function same_reading(a, b)
   if not a.consumers or a.generated ~= b.generated or a.consumed ~= b.consumed or a.charged ~= b.charged then
     return false
@@ -299,16 +318,18 @@ local function same_reading(a, b)
   return true
 end
 
--- Cache numeric snapshots on the completed-sample lattice in GUI tags.
-local function history_points(cached, stats, specs, precision, bucket_ticks, now)
-  local signature_parts, size = {}, 0
+-- Cache complete groups on the sample lattice. Every rate sample contributes
+-- once to its group's average. Storage is a level and uses the newest sample.
+local function history_points(cached, stats, specs, period, now)
+  local signature_parts, rate_size, stock_size = {"groups-v2"}, 0, 0
   for slot, entries in ipairs(specs) do
     signature_parts[#signature_parts + 1] = tostring(slot)
     for _, entry in ipairs(entries) do
       signature_parts[#signature_parts + 1] = entry.name
       signature_parts[#signature_parts + 1] = entry.storage and "1" or "0"
       if slot == 3 or not entry.storage then
-        size = size + #entry.queries
+        if slot == 3 then stock_size = stock_size + #entry.queries
+        else rate_size = rate_size + #entry.queries end
         signature_parts[#signature_parts + 1] = tostring(#entry.queries)
         for _, name in ipairs(entry.queries) do
           signature_parts[#signature_parts + 1] = type(name) == "table" and name.quality or ""
@@ -316,42 +337,81 @@ local function history_points(cached, stats, specs, precision, bucket_ticks, now
       end
     end
   end
+  -- Use complete engine averages at a coarser precision when the live
+  -- window would otherwise advance faster than we can collect its samples.
+  local chart_period = period
+  local bucket_ticks = period * TICKS_PER_SECOND / SAMPLE_COUNT
+  local coarser = COARSER_PERIOD[chart_period]
+  while coarser do
+    local new_buckets = math.ceil(LIVE_REFRESH_TICKS / bucket_ticks) + 1
+    if new_buckets * rate_size + 2 * stock_size <= HISTORY_READ_TARGET / 2
+      or coarser / SAMPLE_COUNT > math.min(period, now / TICKS_PER_SECOND) / 4
+      or not defines.flow_precision_index[PRECISION[coarser]] then break end
+    chart_period = coarser
+    coarser = COARSER_PERIOD[chart_period]
+    bucket_ticks = chart_period * TICKS_PER_SECOND / SAMPLE_COUNT
+  end
+  local precision = defines.flow_precision_index[PRECISION[chart_period]]
+  signature_parts[#signature_parts + 1] = tostring(chart_period)
   local signature = table.concat(signature_parts, "\0")
   local bucket = math.floor(now / bucket_ticks)
+  local visible_buckets = math.ceil(period * TICKS_PER_SECOND / bucket_ticks)
   if not cached or cached.signature ~= signature or bucket < cached.bucket then
     cached = { signature = signature, readings = {} }
   end
-  local stride = math.max(5, math.ceil(SAMPLE_COUNT * size / HISTORY_READ_TARGET))
-  local points, readings = {}, {}
-  local available = math.min(bucket, SAMPLE_COUNT - 1)
-  local function add(age, point)
-    points[#points + 1] = { tick = now - age * bucket_ticks, point = point }
-  end
-  -- Recheck the newest overlapping lattice point, including its consumer mix.
-  local first = available - ((available - bucket) % stride)
-  local last = bucket % stride
-  if last == 0 then last = stride end
-  if first >= last and cached.bucket then
-    local key = math.floor((cached.bucket - 1) / stride) * stride
-    local age = bucket - key
-    key = tostring(key)
-    local previous = cached.readings[key]
-    if age >= last and age <= first and previous then
-      local current = read_point(stats, specs, precision, age + 1)
-      if not same_reading(previous, current) then cached.readings = {} end
-      cached.readings[key] = current
+  local stride = chart_period == period
+    and math.max(1, math.min(5, math.floor(HISTORY_READ_TARGET / math.max(1, rate_size)))) or 1
+  local points, readings, checked = {}, {}, {}
+  local oldest = math.max(1, bucket - visible_buckets + 1)
+  local newest_group = math.ceil(bucket / stride) * stride
+  local offset = now - bucket * bucket_ticks
+  local budget = math.max(HISTORY_READ_TARGET, rate_size * (stride + 1) + 2 * stock_size)
+  -- Recheck one overlapping group to detect replaced history, including a changed consumer mix.
+  for group = newest_group, oldest, -stride do
+    local previous = cached.readings[tostring(group)]
+    if previous and group <= bucket and group - stride + 1 >= oldest then
+      local current = read_point(stats, specs, precision, bucket - group + 1, true)
+      budget = budget - rate_size - stock_size
+      if not same_reading(previous.newest, current) then cached.readings = {} end
+      checked[group] = current
+      break
     end
   end
-  for age = first, 1, -stride do
-    local key = tostring(bucket - age)
-    local point = cached.readings[key] or read_point(stats, specs, precision, age + 1)
-    readings[key] = point
-    add(age, point)
+  local groups, missing = {}, {}
+  for group = newest_group, oldest, -stride do
+    local first, last = math.max(oldest, group - stride + 1), math.min(bucket, group)
+    local key = tostring(group)
+    local full = last == group and first == group - stride + 1
+    local point = full and cached.readings[key]
+    local request = {first = first, last = last, key = key, full = full, point = point, newest = checked[group]}
+    groups[#groups + 1] = request
+    if not point then missing[#missing + 1] = request end
   end
-  if available > 0 and (last ~= 1 or #points == 0) then add(1, read_point(stats, specs, precision, 2)) end
-  add(0, read_point(stats, specs, precision, 1))
+  local function fill(request)
+    local count, index = request.last - request.first + 1, bucket - request.last + 1
+    local cost = count * rate_size + stock_size - (request.newest and rate_size + stock_size or 0)
+    if not request.point and budget >= cost then
+      local newest = request.newest or read_point(stats, specs, precision, index, true)
+      request.point = read_group(stats, specs, precision, index, count, newest)
+      budget = budget - cost
+    end
+  end
+  -- Read across the visible period even when new samples arrive faster than a
+  -- dense grid can be charted. Leave gaps for groups that have not been read.
+  local groups_per_refresh = math.max(1, math.floor(budget / math.max(1, stride * rate_size + stock_size)))
+  local spacing = math.max(1, math.ceil(#missing / groups_per_refresh))
+  for i = 1, #missing, spacing do fill(missing[i]) end
+  if spacing > 1 then for _, request in ipairs(missing) do fill(request) end end
+  for _, request in ipairs(groups) do
+    local point = request.point
+    if point then
+      if request.full then readings[request.key] = point end
+      points[#points + 1] = { start_tick = (request.first - 1) * bucket_ticks + offset,
+        end_tick = request.last * bucket_ticks + offset, point = point }
+    end
+  end
   cached.readings, cached.bucket = readings, bucket
-  return points, cached
+  return points, cached, bucket_ticks
 end
 
 local function summarize_usage(h, inputs)
@@ -399,16 +459,25 @@ local function build_history(grid, period, now, cached, stats, precision, empty)
   local specs = specifications(stats, 3)
   h.stock_supported = #specs[3] > 0
   local readings
-  readings, cached = history_points(cached, stats, specs, precision, bucket_ticks, now)
-  if #readings < 2 then
+  readings, cached, bucket_ticks = history_points(cached, stats, specs, period, now)
+  h.bucket_seconds = bucket_ticks / TICKS_PER_SECOND
+  local observed_ticks = math.min(math.floor(now / bucket_ticks) * bucket_ticks, period * TICKS_PER_SECOND)
+  if observed_ticks < 2 * bucket_ticks then
     h.empty_rate = Loc("elec-chart-short")
     if h.stock_supported then h.stock_empty = h.empty_rate end
     return h, cached
   end
 
-  local start_tick = math.max(0, h.start_tick, readings[1].tick - bucket_ticks)
-  for _, sample in ipairs(readings) do
-    local raw, end_tick = sample.point, sample.tick
+  local period_reading = read_point(stats, specs, precision)
+  local elapsed = math.min(now / TICKS_PER_SECOND, period)
+  local scale = period / elapsed
+  h.seconds = observed_ticks / TICKS_PER_SECOND
+  h.period_average = { made = period_reading.generated * scale, used = period_reading.consumed * scale }
+  local recorded, previous_end = 0
+  for i = #readings, 1, -1 do
+    local sample = readings[i]
+    local raw, end_tick = sample.point, sample.end_tick
+    local start_tick = math.max(h.start_tick, sample.start_tick)
     local seconds = (end_tick - start_tick) / TICKS_PER_SECOND
     if seconds > 0 then
       local point = { start_tick = start_tick, end_tick = end_tick, seconds = seconds,
@@ -421,18 +490,26 @@ local function build_history(grid, period, now, cached, stats, precision, empty)
           if watts and watts > 0 then
             local key = "entity/" .. entry.name
             point.usage_detail[key] = watts
-            h.usage_totals[key] = (h.usage_totals[key] or 0) + watts * seconds
           end
         end
       end
-      h.seconds = h.seconds + seconds
+      recorded = recorded + seconds
       h.points[#h.points + 1] = point
       if h.stock_supported then
         h.stock[#h.stock + 1] = { tick = end_tick, start_tick = start_tick, count = raw.charged,
-          measured = true, joined = true }
+          measured = true, joined = not previous_end or previous_end == start_tick }
       end
+      previous_end = end_tick
     end
-    start_tick = end_tick
+  end
+  h.period_average.partial = recorded + 1e-6 < h.seconds
+  local consumer = 0
+  for _, entry in ipairs(specs[2]) do
+    if not entry.storage then
+      consumer = consumer + 1
+      local watts = period_reading.consumers[consumer]
+      if watts > 0 then h.usage_totals["entity/" .. entry.name] = watts * scale * h.seconds end
+    end
   end
   summarize_usage(h, specs[2])
   return h, cached

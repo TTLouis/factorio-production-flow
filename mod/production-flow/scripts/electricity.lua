@@ -1,5 +1,6 @@
 local ForceScope = require("scripts.force_scope")
 local ElectricityBalance = require("scripts.electricity_balance")
+local Fusion = require("scripts.fusion_power")
 local Selection = require("shared.cell_selection")
 local Loc = require("scripts.locale")
 local Layout = require("scripts.transfer_history_layout")
@@ -53,7 +54,7 @@ local function rated_generation(entity)
   if finite(production) then return production * TICKS_PER_SECOND end
 end
 
-local function add_generator(metrics, entity, kind)
+local function add_generator(metrics, entity, kind, measured_w)
   metrics.generator_count = metrics.generator_count + 1
   local watts = rated_generation(entity)
   if not watts then metrics.partial, watts = true, 0 end
@@ -62,6 +63,8 @@ local function add_generator(metrics, entity, kind)
   local generated = kind == "generator" and entity.energy_generated_last_tick
   if finite(generated) then
     metrics.generated_w = (metrics.generated_w or 0) + generated * TICKS_PER_SECOND
+  elseif measured_w ~= nil then
+    metrics.generated_w = (metrics.generated_w or 0) + measured_w
   else
     metrics.unmeasured_generators = metrics.unmeasured_generators + 1
     metrics.partial = true
@@ -197,6 +200,12 @@ local function summarize(record, include_reserves, breakdown, internal_only)
   local steam = fluids and fluids.steam
   if steam and not (finite(steam.heat_capacity) and finite(steam.default_temperature)) then steam = nil end
   local heat_prototypes = include_reserves and {}
+  local fusion = {}
+  for unit, entity in pairs(power_members) do
+    if eligible(entity, surface_index, force) and entity.type == "fusion-generator"
+      and not (internal_only and internal_only[unit]) then fusion[unit] = entity end
+  end
+  local measured_fusion = next(fusion) and Fusion.measure(fusion) or fusion
 
   for _, unit in ipairs(sorted_units(members, power_members)) do
     local machine, power = members[unit], power_members[unit]
@@ -211,7 +220,7 @@ local function summarize(record, include_reserves, breakdown, internal_only)
           metrics.internal_generator_count = metrics.internal_generator_count + 1
           metrics.internal_capacity_w = metrics.internal_capacity_w + (rated_generation(power) or 0)
         else
-          local watts = add_generator(metrics, power, kind)
+          local watts = add_generator(metrics, power, kind, measured_fusion[unit])
           if breakdown then count_member(breakdown.generators, power, watts) end
         end
       elseif kind == "fusion-reactor" then

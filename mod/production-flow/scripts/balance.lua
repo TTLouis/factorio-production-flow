@@ -292,11 +292,12 @@ end
 
 local function cell_activity(record, id, members, shared, period, sources)
   local surface = record.surface_index
-  if not sources[surface] then
-    local bins, start_tick = Sampler.rate_sources(surface, period)
-    sources[surface] = {bins = bins, start_tick = start_tick}
+  local scope = Sampler.cell_history_scope(record)
+  if not sources[scope] then
+    local bins, start_tick = Sampler.rate_sources(scope ~= 0 and scope or nil, period)
+    sources[scope] = {bins = bins, start_tick = start_tick}
   end
-  local source = sources[surface]
+  local source = sources[scope]
   local measured, seconds = Sampler.cell_rates(id, surface, period, record.since, true, source.bins, source.start_tick)
   local ambiguous = {}
   if shared and next(shared) then
@@ -351,15 +352,17 @@ local function recorded_totals(activity, capacity)
   return totals
 end
 
-local function equipment_rates(members, measured, ports, internal)
+local function equipment_rates(members, measured, ports, internal, grid_by_unit, fusion_cache)
   local _, power, stages = PowerFlow.step_rates(
-    PowerFlow.start_rates(members, measured, ports and ports.inputs, nil, internal), math.huge)
+    PowerFlow.start_rates(members, measured, ports and ports.inputs, nil, internal, nil, nil, grid_by_unit, fusion_cache), math.huge)
   return power, stages
 end
 
 local function merge_equipment(totals, power, draw)
   for key, amount in pairs(power.produced) do add_capacity(totals, key, "prod", amount, true) end
-  for key, amount in pairs(power.consumed) do add_capacity(totals, key, "cons", amount, true) end
+  for key, amount in pairs(power.consumed) do
+    if key ~= ELECTRICITY then add_capacity(totals, key, "cons", amount, true) end
+  end
   if draw > 0 then add_capacity(totals, ELECTRICITY, "cons", draw) end
   return totals
 end
@@ -385,23 +388,45 @@ local function add_electric_port(ports, unit, side, actual, rated)
   ports.totals[key] = total
 end
 
-local function net_electric_ports(totals, measured, output, input)
+local function net_boundary(net, idle, rated, output, input)
+  local direction = idle and rated or net
+  if output and direction > Ratio.EPSILON then return math.max(0, net), 0, idle, false end
+  if input and direction < -Ratio.EPSILON then return 0, math.max(0, -net), false, idle end
+  return 0, 0, false, false
+end
+
+local function net_electric_ports(totals, measured, output, input, scopes)
   local produced, consumed, idle_prod, idle_cons = 0, 0, false, false
   for _, key in ipairs(sorted_keys(totals)) do
     local total = totals[key]
-    local net = total.prod - total.cons
     local idle = measured and total.prod == 0 and total.cons == 0
-    local direction = idle and total.rated_net or net
-    if output and direction > Ratio.EPSILON then
-      produced, idle_prod = produced + math.max(0, net), idle_prod or idle
-    elseif input and direction < -Ratio.EPSILON then
-      consumed, idle_cons = consumed + math.max(0, -net), idle_cons or idle
-    end
+    local prod, cons, ip, ic = net_boundary(total.prod - total.cons, idle, total.rated_net, output, input)
+    produced, consumed = produced + prod, consumed + cons
+    idle_prod, idle_cons = idle_prod or ip, idle_cons or ic
+    if scopes and (prod > 0 or cons > 0) then scopes[key] = {prod = prod, cons = cons} end
   end
   return produced, consumed, idle_prod, idle_cons
 end
 
-local function electrical_draw(members, power_members, activity, rates, power, internal, ports)
+local function net_plasma_ports(key, power, rated, produced, consumed, craft_rated_net, measured, output, input)
+  local prod, cons, idle_prod, idle_cons = 0, 0, false, false
+  for _, group in ipairs(sorted_keys(rated.plasma)) do
+    local possible = rated.plasma[group]
+    if possible.material == key then
+      local actual = power.plasma[group]
+      local made, used = actual and actual.prod or 0, actual and actual.cons or 0
+      produced, consumed = produced - made, consumed - used
+      local p, c, ip, ic = net_boundary(made - used, measured and made == 0 and used == 0,
+        possible.prod - possible.cons, output, input)
+      prod, cons, idle_prod, idle_cons = prod + p, cons + c, idle_prod or ip, idle_cons or ic
+    end
+  end
+  local idle = measured and math.abs(produced) <= Ratio.EPSILON and math.abs(consumed) <= Ratio.EPSILON
+  local p, c, ip, ic = net_boundary(produced - consumed, idle, craft_rated_net, output, input)
+  return prod + p, cons + c, idle_prod or ip, idle_cons or ic
+end
+
+local function electrical_draw(members, activity, rates, stages, internal, ports)
   local metrics = { consumer_count = 0, draw_w = 0 }
   local full, used = 0, 0
   local function add(unit, entity, factor)
@@ -420,9 +445,11 @@ local function electrical_draw(members, power_members, activity, rates, power, i
       add(unit, machine, factor)
     end
   end
-  for _, unit in ipairs(sorted_keys(power_members)) do
-    local entity = power_members[unit]
-    if entity.type == "fusion-reactor" and not internal[unit] then add(unit, entity, power.factors[unit] or 1) end
+  for _, stage in ipairs(stages) do
+    if stage.rated_draw and not internal[stage.unit] then
+      full, used = full + stage.rated_draw, used + stage.draw
+      if ports then add_electric_port(ports, stage.unit, "cons", stage.draw, stage.rated_draw) end
+    end
   end
   return full, used
 end
@@ -440,7 +467,7 @@ local function accumulator_stock(power_members)
 end
 
 local function cell_totals(records, ports_only, period, measured, focus)
-  local ids, totals, sources, grids = sorted_keys(records), {}, {}, {}
+  local ids, totals, sources, grids, fusion_cache = sorted_keys(records), {}, {}, {}, {}
   local members_by_cell, shared, power_by_cell = cell_memberships(records, ids)
   local electricity = { rated = 0, generated = 0, unmeasured = 0, full_draw = 0, used = 0, stock = 0, max = 0 }
   local flows = focus and {}
@@ -454,22 +481,27 @@ local function cell_totals(records, ports_only, period, measured, focus)
     local has_craft_data = not measured or activity.covered
     local visible = measured and (has_craft_data and recorded_totals(activity, capacity) or {}) or capacity
     local internal, grid_by_unit = {}, {}
-    if next(equipment) then
-      local _
-      _, internal, grid_by_unit = ElectricityBalance.cell_connections(record, grids, ports_only)
+    local has_equipment = next(equipment) ~= nil
+    if has_equipment or (focus == ELECTRICITY and next(members)) then
+      local _, internal_units, member_grids =
+        ElectricityBalance.cell_connections(record, grids, ports_only or focus == ELECTRICITY)
+      -- An ordinary crafting cell still imports power from a compact grid.
+      if has_equipment then internal = internal_units end
+      grid_by_unit = member_grids
     end
-    local power, stages = equipment_rates(equipment, measured, ports, internal)
-    local electric_ports = ports_only and {grids = grid_by_unit, totals = {}}
+    local power, stages = equipment_rates(equipment, measured, ports, internal, grid_by_unit, fusion_cache)
+    local electric_ports = (ports_only or focus == ELECTRICITY) and {grids = grid_by_unit, totals = {}}
     if electric_ports then
       for _, stage in ipairs(stages) do
         local flow = stage.outputs[ELECTRICITY]
         if flow then add_electric_port(electric_ports, stage.unit, "prod", flow.amount * stage.factor, flow.amount) end
       end
     end
-    local full_draw, used = electrical_draw(members, equipment, measured and activity, rates, power,
+    local full_draw, used = electrical_draw(members, measured and activity, rates, stages,
       ports_only and internal or {}, electric_ports)
     if full_draw > 0 then add_capacity(visible, ELECTRICITY, "cons", 0, true) end
     merge_equipment(visible, power, used)
+    -- Keep the measured and rated plasma in the same topology even while idle.
     local rated_power = measured and ports_only and equipment_rates(equipment, false, ports, internal) or power
     local stock, max = accumulator_stock(equipment)
     electricity.stock, electricity.max = electricity.stock + stock, electricity.max + max
@@ -489,12 +521,17 @@ local function cell_totals(records, ports_only, period, measured, focus)
       local known_activity = has_craft_data and not power_material and activity or nil
       local idle_prod = measured and possible and possible.prod > 0
       local idle_cons = measured and possible and possible.cons > 0
+      local scopes = focus == key and key == ELECTRICITY and {} or nil
       if ports_only then
         local output = not ports or ports.outputs[key]
         -- Electrical supply is implicit for ordinary cells and older saves.
         local input = not ports or ports.inputs[key] or (key == ELECTRICITY and ports.inputs[key] ~= false)
         if key == ELECTRICITY then
-          produced, consumed, idle_prod, idle_cons = net_electric_ports(electric_ports.totals, measured, output, input)
+          produced, consumed, idle_prod, idle_cons = net_electric_ports(electric_ports.totals, measured, output, input, scopes)
+        elseif power.plasma_materials[key] or rated_power.plasma_materials[key] then
+          local craft_net = possible and possible.prod - possible.cons or 0
+          produced, consumed, idle_prod, idle_cons = net_plasma_ports(key, power, rated_power, produced, consumed,
+            craft_net, measured, output, input)
         else
           local net = produced - consumed
           local idle = measured and produced == 0 and consumed == 0
@@ -516,8 +553,18 @@ local function cell_totals(records, ports_only, period, measured, focus)
         if power_material and (consumed > 0 or idle_cons) then combined.power_cons = true end
       end
       if focus == key and (produced > 0 or consumed > 0) then
-        flows[#flows + 1] = { id = id, name = record.name, prod = produced, cons = consumed,
-          estimated = power.estimated[key] or (key == ELECTRICITY and activity and not activity.covered and consumed > 0) }
+        local estimated = power.estimated[key] or (key == ELECTRICITY and activity and not activity.covered and consumed > 0)
+        if scopes then
+          for _, group in ipairs(sorted_keys(ports_only and scopes or electric_ports.totals)) do
+            local total = ports_only and scopes[group] or electric_ports.totals[group]
+            local scope = group:sub(1, 5) == "grid:" and (record.surface_index .. ":" .. group)
+              or ("cell:" .. id .. ":" .. group)
+            flows[#flows + 1] = {id = id, name = record.name, prod = total.prod, cons = total.cons,
+              estimated = estimated, scope = scope}
+          end
+        else
+          flows[#flows + 1] = {id = id, name = record.name, prod = produced, cons = consumed, estimated = estimated}
+        end
       end
     end
   end
@@ -774,7 +821,7 @@ function B.cell_entries(sidx, period, measured)
   local records, stock_records, all = scoped_cells(sidx, true)
   local ids, rows, sources, roots, buffers, seen = sorted_keys(records), {}, {}, {}, {}, {}
   local members, shared, equipment = cell_memberships(records, ids)
-  local grids = {}
+  local grids, fusion_cache = {}, {}
   for id, record in pairs(stock_records) do
     local root = cell_root(id, all, roots)
     buffers[root] = buffers[root] or {}
@@ -788,13 +835,13 @@ function B.cell_entries(sidx, period, measured)
       local capacity = material_totals(rates, fuels, true)
       local activity = cell_activity(record, id, members[id], shared, period, sources)
       local recorded = activity.covered and recorded_totals(activity, capacity) or nil
-      local internal = {}
+      local internal, grid_by_unit = {}, {}
       if next(equipment[id]) then
         local _
-        _, internal = ElectricityBalance.cell_connections(record, grids)
+        _, internal, grid_by_unit = ElectricityBalance.cell_connections(record, grids, true)
       end
-      local rated_power = equipment_rates(equipment[id], false, ports, internal)
-      local live_power = equipment_rates(equipment[id], true, ports, internal)
+      local rated_power, rated_stages = equipment_rates(equipment[id], false, ports, internal, grid_by_unit)
+      local live_power, live_stages = equipment_rates(equipment[id], true, ports, internal, grid_by_unit, fusion_cache)
       local stored, stored_max = accumulator_stock(equipment[id])
       local power = measured and live_power or rated_power
 
@@ -825,7 +872,14 @@ function B.cell_entries(sidx, period, measured)
         local output_known = not measured or recorded ~= nil or power.outputs[key] or PowerFlow.port(key)
         if rated_power.outputs[key] then pu = nil end
         if key == ELECTRICITY then
-          amount = power.produced[key] or 0
+          local electric_ports = { grids = grid_by_unit, totals = {} }
+          local stages = measured and live_stages or rated_stages
+          for _, stage in ipairs(stages) do
+            local flow = stage.outputs[ELECTRICITY]
+            if flow then add_electric_port(electric_ports, stage.unit, "prod", flow.amount * stage.factor, flow.amount) end
+          end
+          electrical_draw(members[id], measured and activity, rates, stages, internal, electric_ports)
+          amount = net_electric_ports(electric_ports.totals, measured, true, false)
           if live_power.rated_w > 0 and live_power.unmeasured == 0 then pu = live_power.generated_w / live_power.rated_w end
           if stored_max > 0 then stock_amount, max_amount = stored, stored_max end
         end

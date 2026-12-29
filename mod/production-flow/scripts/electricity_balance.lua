@@ -6,6 +6,7 @@ local Balance = {}
 local CELL_PADDING = 6
 local MAX_INTERNAL_GRID_SPAN, MAX_INTERNAL_GRID_ENTITIES = 160, 256
 local MAX_INTERNAL_GRID_SUBNETWORKS = 256
+local POLE_CHECKS_PER_TICK, POLE_WATCH_TICKS = 64, 360
 local JUMP_RADIUS, MAX_JUMP_CLUSTERS = 64, 24
 local GENERATOR_TYPES = {}
 for kind in pairs(Selection.generators) do GENERATOR_TYPES[#GENERATOR_TYPES + 1] = kind end
@@ -52,14 +53,18 @@ end
 -- Keep landmarks from every force so a circuit shared through a power switch
 -- can be recognized. A second pole keeps the landmark after a single removal.
 -- Stable topology reuses these landmarks across live refreshes.
-local function discover(surface, previous)
-  local groups = {}
-  for _, pole in ipairs(surface.find_entities_filtered { type = "electric-pole" }) do
-    local sub = subnetwork(pole)
+local function discover(surface, previous, poles_found)
+  local groups, observations = {}, {}
+  for _, pole in ipairs(poles_found) do
+    local here = pole.valid and pole.surface == surface
+    local sub = here and subnetwork(pole)
+    local force_id = here and pole.force.index
+    if force_id and pole.unit_number then
+      observations[#observations + 1] = { pole = pole, force = force_id, subnet = sub and sub.id }
+    end
     if sub and pole.unit_number then
       local by_force = groups[sub.id] or {}
       groups[sub.id] = by_force
-      local force_id = pole.force.index
       local pair = by_force[force_id] or {}
       by_force[force_id] = pair
       pair.sub = sub
@@ -98,7 +103,7 @@ local function discover(surface, previous)
     end
   end
   table.sort(poles, function(a, b) return a.unit_number < b.unit_number end)
-  return { surface = surface, poles = poles, bounds = groups, subnets = subnets }
+  return { surface = surface, poles = poles, bounds = groups, subnets = subnets, observations = observations }
 end
 
 local function platform_subnetwork(surface)
@@ -123,12 +128,63 @@ end
 
 function Balance.on_surface_deleted(index)
   if storage.balance_electricity_poles then storage.balance_electricity_poles[index] = nil end
+  if storage.balance_electricity_pole_watch then storage.balance_electricity_pole_watch[index] = nil end
 end
 
 function Balance.on_force_changed()
   for index, entry in pairs(storage.balance_electricity_poles or {}) do
     if entry.surface.valid then entry.dirty = true else Balance.on_surface_deleted(index) end
   end
+end
+
+-- Watch all known poles, including ones omitted from the landmark pairs.
+-- Scripted force changes and copper rewiring can occur without an event.
+local function check_observations(entry, tick)
+  local observations = entry.observations
+  if entry.dirty or entry.changed or not observations then return end
+  local first = entry.next_observation or 1
+  local last = math.min(first + POLE_CHECKS_PER_TICK - 1, #observations)
+  for i = first, last do
+    local observed = observations[i]
+    local pole = observed.pole
+    local sub = subnetwork(pole)
+    if not pole.valid or pole.force.index ~= observed.force or (sub and sub.id) ~= observed.subnet
+      or pole.surface ~= entry.surface then
+      entry.changed = true
+      break
+    end
+  end
+  entry.next_observation = last < #observations and last + 1 or 1
+  entry.checked_tick = tick
+end
+
+local function watch_poles(entry, tick)
+  storage.balance_electricity_pole_watch = storage.balance_electricity_pole_watch or {}
+  storage.balance_electricity_pole_watch[entry.surface.index] = tick + POLE_WATCH_TICKS
+  entry.used_tick = tick
+end
+
+function Balance.on_tick(tick)
+  local watch = storage.balance_electricity_pole_watch
+  if not watch then return end
+  local cursor = storage.balance_electricity_pole_cursor
+  local index = next(watch, watch[cursor] and cursor or nil) or next(watch)
+  if not index then return end
+  local entry = storage.balance_electricity_poles[index]
+  if tick > watch[index] or not (entry and entry.surface.valid) then
+    watch[index] = nil
+    return
+  end
+  storage.balance_electricity_pole_cursor = index
+  check_observations(entry, tick)
+end
+
+local function index_poles(cache, surface, previous, poles_found)
+  local entry = discover(surface, previous and previous.surface == surface and previous, poles_found)
+  entry.discovered_tick = game and game.tick or 0
+  entry.checked_tick = entry.discovered_tick
+  cache[surface.index] = entry
+  return entry
 end
 
 function Balance.refresh(surface, force)
@@ -142,25 +198,32 @@ function Balance.refresh(surface, force)
   for index, entry in pairs(cache) do
     if not entry.surface.valid then cache[index] = nil end
   end
-  local previous = cache[surface.index]
-  local entry = discover(surface, previous and previous.surface == surface and previous)
-  entry.discovered_tick = game and game.tick or 0
-  cache[surface.index] = entry
-  return entry
+  return index_poles(cache, surface, cache[surface.index],
+    surface.find_entities_filtered { type = "electric-pole" })
 end
 
 local function network_poles(surface, force)
   local entry = storage.balance_electricity_poles and storage.balance_electricity_poles[surface.index]
+  local tick = game and game.tick or 0
   if entry and not entry.dirty then
+    if entry.observations and #entry.observations <= POLE_CHECKS_PER_TICK then check_observations(entry, tick) end
     for _, pole in ipairs(entry.poles) do
       if not pole.valid then entry.dirty = true; break end
     end
   end
-  local tick = game and game.tick
-  if not entry or entry.surface ~= surface or entry.dirty or not entry.bounds
-    or (tick and tick - (entry.discovered_tick or 0) >= POLE_REDISCOVERY_TICKS) then
+  if not entry or entry.surface ~= surface or entry.dirty or not entry.observations
+    or tick - (entry.discovered_tick or 0) >= POLE_REDISCOVERY_TICKS
+    or (entry.used_tick and tick - entry.used_tick > POLE_WATCH_TICKS) then
     entry = Balance.refresh(surface, force)
+  elseif entry.changed then
+    -- Reindex eventless changes using the cached entity references. Keep the
+    -- last census time so newly created poles with no event still get found.
+    local previous, poles_found = entry, {}
+    for i, observed in ipairs(previous.observations) do poles_found[i] = observed.pole end
+    entry = index_poles(storage.balance_electricity_poles, surface, previous, poles_found)
+    entry.discovered_tick = previous.discovered_tick
   end
+  if entry then watch_poles(entry, tick) end
   local owned, foreign, anchors, moved = {}, {}, {}, {}
   for _, pole in ipairs(entry and entry.poles or {}) do
     local sub = subnetwork(pole)
@@ -172,6 +235,13 @@ local function network_poles(surface, force)
         anchors[pole.unit_number] = sub.id
       else
         foreign[sub.id] = true
+      end
+    end
+  end
+  if entry then
+    for id, by_force in pairs(entry.bounds) do
+      for force_id in pairs(by_force) do
+        if force_id ~= force.index then foreign[id] = true; break end
       end
     end
   end
@@ -239,11 +309,16 @@ local function platform_grid(surface, platform, force)
   local network = sub.parent_network
   if network and network.valid then
     local owned, foreign
+    row.scope_subnets = {}
+    row.scope_size = #network.sub_networks
     -- Poles on the platform contribute local subnetworks to its global grid.
     -- Discover their landmarks only when there is a member to verify.
     for _, member in ipairs(network.sub_networks) do
+      if member.valid then row.scope_subnets[member.id] = true end
       if member.valid and member.id ~= sub.id then
-        if not owned then owned, foreign = network_poles(surface, force) end
+        if not owned then
+          owned, foreign = network_poles(surface, force)
+        end
         if owned[member.id] then by_subnet[member.id] = row end
         if not owned[member.id] or foreign[member.id] or foreign[sub.id] then row.shared = true end
       end
@@ -259,16 +334,21 @@ function Balance.networks(surface, force)
   if platform and surface.has_global_electric_network then return platform_grid(surface, platform, force) end
   local owned, foreign, anchors, moved = network_poles(surface, force)
   local rows, by_subnet, visited = {}, {}, {}
-  for id, landmark in pairs(owned) do
+  local ids = {}
+  for id in pairs(owned) do ids[#ids + 1] = id end
+  table.sort(ids)
+  for _, id in ipairs(ids) do
+    local landmark = owned[id]
     local network = landmark.sub.parent_network
     if not visited[id] and network and network.valid then
-      local row = { id = id, pole = landmark.pole }
+      local row = { id = id, pole = landmark.pole, scope_subnets = {}, scope_size = #network.sub_networks }
       local ids = {}
       -- The engine's parent changes when a switch opens or closes. Re-resolve
       -- it from the cached poles and map each local subnetwork to its current row.
       for _, sub in ipairs(network.sub_networks) do
         if sub.valid then
           local sub_id = sub.id
+          row.scope_subnets[sub_id] = true
           visited[sub_id] = true
           if moved[sub_id] then row.bounds_uncertain = true end
           if owned[sub_id] then
@@ -448,7 +528,7 @@ function Balance.start_cell_grid_scan(record, surface, force)
   if not surface or not surface.valid or surface.index ~= record.surface_index or not force
     or not surface.find_entities_filtered then return end
   return { surface = surface, force = force, cell_box = {}, connections = {}, subnet_ids = {},
-    crafting = false }
+    subnetworks = {}, crafting = false }
 end
 
 function Balance.collect_cell_grid_member(scan, unit, entity, is_crafting)
@@ -457,7 +537,7 @@ function Balance.collect_cell_grid_member(scan, unit, entity, is_crafting)
   entity_bounds(entity, scan.cell_box)
   for _, sub in ipairs(entity.electric_networks or {}) do
     if sub.valid then
-      scan.subnet_ids[sub.id] = true
+      scan.subnet_ids[sub.id], scan.subnetworks[sub.id] = true, sub
       local ids = scan.connections[unit] or {}
       scan.connections[unit], ids[sub.id] = ids, true
     end
@@ -466,6 +546,30 @@ end
 
 local function pole_cache(surface)
   return storage.balance_electricity_poles and storage.balance_electricity_poles[surface.index]
+end
+
+-- Switches can change a parent's members without changing its Lua object.
+-- Inspect just the parents reached by this cell when reusing a staged scope.
+local function scope_changed(scan, scope)
+  local checked = {}
+  for id, sub in pairs(scan.subnetworks) do
+    local row = scope.by_subnet[id]
+    if row and not checked[row] then
+      local network = sub.valid and sub.parent_network
+      local anchor = row.pole
+      if anchor and not (anchor.valid and anchor.force == scan.force and anchor.surface == scan.surface) then
+        return true
+      end
+      if not (network and network.valid) or (row.network and row.network ~= network) then return true end
+      local members = network.sub_networks
+      if #members ~= row.scope_size then return true end
+      for _, member in ipairs(members) do
+        if member.valid and not row.scope_subnets[member.id] then return true end
+      end
+      checked[row] = true
+    end
+  end
+  return false
 end
 
 -- A batch cache belongs to one force and one calculation. Grid rows are
@@ -484,20 +588,29 @@ function Balance.finish_cell_grid_scan(scan, cache, resolve_units)
 
   local scope = cache and cache[surface.index]
   local entry = pole_cache(surface)
-  if not scope or scope.entry ~= entry or (entry and entry.dirty) then
+  local expired = entry and entry.used_tick and game.tick - entry.used_tick > POLE_WATCH_TICKS
+  if entry and not expired then
+    watch_poles(entry, game.tick)
+    if entry.checked_tick ~= game.tick and entry.observations and #entry.observations <= POLE_CHECKS_PER_TICK then
+      check_observations(entry, game.tick)
+    end
+  end
+  if not scope or expired or scope.force ~= force or scope.entry ~= entry or (entry and (entry.dirty or entry.changed))
+    or scope_changed(scan, scope) then
     local _, by_subnet = Balance.networks(surface, force)
-    scope = { by_subnet = by_subnet, entry = pole_cache(surface) }
+    scope = { by_subnet = by_subnet, entry = pole_cache(surface), force = force, retried = {} }
     if cache then cache[surface.index] = scope end
   end
-  if not scope.retried then
-    for id in pairs(subnet_ids) do
-      if not scope.by_subnet[id] then
-        -- A wire split can leave a member without a cached landmark.
-        Balance.refresh(surface, force)
-        local _, by_subnet = Balance.networks(surface, force)
-        scope.by_subnet, scope.entry, scope.retried = by_subnet, pole_cache(surface), true
-        break
+  for id in pairs(subnet_ids) do
+    if not scope.by_subnet[id] and not scope.retried[id] then
+      -- A copper split can leave a member without a cached landmark.
+      Balance.refresh(surface, force)
+      local _, by_subnet = Balance.networks(surface, force)
+      scope.by_subnet, scope.entry = by_subnet, pole_cache(surface)
+      for subnet_id in pairs(subnet_ids) do
+        if not by_subnet[subnet_id] then scope.retried[subnet_id] = true end
       end
+      break
     end
   end
   local result, connected, internal_subnets, external = {}, {}, {}, false

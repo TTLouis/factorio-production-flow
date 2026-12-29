@@ -103,7 +103,7 @@ data:extend {loader}
                                     "--disable-migration-window", "--force-graphics-preset", "low"],
                                     stdout=stream, stderr=subprocess.STDOUT, env=env, startupinfo=startup)
             try:
-                deadline = time.monotonic() + 150
+                deadline = time.monotonic() + 240
                 names = [
                     "suggestions.png", "draft.png", "saved.png", "missing.png", "overview.png",
                     "inside.png", "inside-capacity.png", "flow-settings.png", "map.png", "help-cells.png", "delete.png",

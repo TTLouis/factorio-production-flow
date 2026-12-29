@@ -211,6 +211,9 @@ local function build(panel, width, chart_width, toolbar_height, scroll_height)
 end
 
 local function averages(h)
+  if h.period_average then
+    return h.period_average.made, h.period_average.used, h.usage_totals, h.period_average.partial
+  end
   local made, used, by_product = 0, 0, {}
   local partial = false
   for _, p in ipairs(h.points) do

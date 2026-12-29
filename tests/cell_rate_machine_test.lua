@@ -2,6 +2,7 @@ local Cells = require("scripts.cells")
 local Flow = require("scripts.cell_flow")
 local Linear = require("scripts.cell_rate_linear")
 local MachineRate = require("scripts.cell_rate_machine")
+local Capacity = require("scripts.cell_capacity")
 
 local ore, plate, gear, scrap = "item/ore", "item/plate", "item/gear", "item/scrap"
 local fuel, missing = "item/fuel", "item/missing"
@@ -162,6 +163,90 @@ result = MachineRate.calculate(record)
 assert(result.net[gear] == false and result.unresolved_materials[gear])
 
 local heavy, light, gas = "fluid/heavy-oil", "fluid/light-oil", "fluid/petroleum-gas"
+do
+  local water, steam, decompressed = "fluid/water", "fluid/steam", "fluid/se-decompressing-steam"
+  recipe("se-electric-boiling-steam-165", {[water] = 100}, {[steam] = 100})
+  recipe("se-big-turbine-internal", {[steam] = 100}, {[steam] = 21, [decompressed] = 98})
+  prototypes.fluid = { steam = {default_temperature = 15}, ["se-decompressing-steam"] = {default_temperature = 15} }
+  prototypes.recipe = {
+    ["se-electric-boiling-steam-165"] = {ingredients = {{type = "fluid", name = "water", amount = 100}},
+      products = {{type = "fluid", name = "steam", amount = 100, temperature = 165}}},
+    ["se-big-turbine-internal"] = {ingredients = {{type = "fluid", name = "steam", amount = 100, minimum_temperature = 4999}},
+      products = {{type = "fluid", name = "steam", amount = 21, temperature = 500},
+        {type = "fluid", name = "se-decompressing-steam", amount = 98, temperature = 5000}}},
+  }
+  local boiler, turbine = machine(10, "se-electric-boiling-steam-165", 1), machine(11, "se-big-turbine-internal", 1)
+  local plan = { id = 1, surface_index = 1, members = {boiler, turbine},
+    ports = {inputs = {[water] = true}, outputs = {[steam] = true, [decompressed] = true}} }
+  near(MachineRate.calculate(plan).net[decompressed], 0)
+  prototypes.recipe["se-electric-boiling-steam-165"].products[1].temperature = 5000
+  assert(MachineRate.calculate(plan).net[decompressed] > 0)
+  local demand = prototypes.recipe["se-big-turbine-internal"].ingredients[1]
+  local supply = prototypes.recipe["se-electric-boiling-steam-165"].products[1]
+  for _, exact in ipairs({true, false}) do
+    demand.temperature = exact and 5000 or nil
+    demand.minimum_temperature = not exact and 5000 or nil
+    demand.maximum_temperature = not exact and 5000 or nil
+    supply.temperature = 165
+    near(MachineRate.calculate(plan).net[decompressed], 0)
+    supply.temperature = 5001
+    near(MachineRate.calculate(plan).net[decompressed], 0)
+    supply.temperature = 5000
+    assert(MachineRate.calculate(plan).net[decompressed] > 0)
+  end
+  supply.temperature = 165
+  plan.ports.inputs[steam] = true
+  assert(MachineRate.calculate(plan).net[decompressed] > 0)
+  prototypes.recipe = nil
+end
+
+do
+  local previous_index, previous_version = storage.cell_burner_prototypes, storage.cell_fuel_index_version
+  prototypes.fluid = {
+    water = { name = "water", fuel_value = 0 },
+    ["light-oil"] = { name = "light-oil", fuel_value = 120 },
+    ["petroleum-gas"] = { name = "petroleum-gas", fuel_value = 60 },
+  }
+  local fuel_box, recipe_box = {}, {}
+  local source = {fluid_box = fuel_box, burns_fluid = true, effectivity = 0.5,
+    minimum_input_temperature = 100, maximum_input_temperature = 200}
+  local furnace = machine(2, "smelt", 2)
+  furnace.name, furnace.type, furnace.fluids_count = "bob-fluid-furnace", "furnace", 2
+  furnace.prototype = {fluid_energy_source_prototype = source, get_max_energy_usage = function() return 2 end}
+  furnace.get_fluid_box_prototype = function(i) return i == 1 and recipe_box or { fuel_box, {} } end
+  local live = {name = "light-oil", temperature = 100}
+  furnace.get_fluid = function(i) return i == 1 and {name = "petroleum-gas"} or live end
+  prototypes.get_entity_filtered = function() return {[furnace.name] = furnace.prototype} end
+  assert(Capacity.fuel_index()[furnace.name].fluid, "A saved item-only fuel index must be refreshed")
+  local plan = { id = 2, surface_index = 1, members = {furnace},
+    ports = {inputs = {[ore] = true, [light] = true}, outputs = {[plate] = true}} }
+  near(MachineRate.calculate(plan).net[light], -2)
+  local _, fuels = Capacity.rates(plan.members, nil, plan.ports.inputs, true)
+  near(fuels[light].smelt, 2)
+  live.temperature = 200
+  near(MachineRate.calculate(plan).net[light], -2)
+  for _, temperature in ipairs({99, 201}) do
+    live.temperature = temperature
+    local rejected = MachineRate.calculate(plan)
+    assert(rejected.net[plate] == false and rejected.unresolved_burners[1].reason == "invalid_fuel",
+      "A live fuel outside the allowed temperatures must leave machine rates unresolved")
+    _, fuels = Capacity.rates(plan.members, nil, plan.ports.inputs, true)
+    assert(not next(fuels), "Capacity must omit estimates for an unusable live fuel")
+  end
+  live.temperature = 150
+  plan.ports.inputs[light] = nil
+  near(MachineRate.calculate(plan).net[plate], 0)
+  live = nil
+  local unknown = MachineRate.calculate(plan)
+  assert(unknown.net[plate] == false and unknown.unresolved_burners[1].reason == "no_fuel")
+  plan.ports.inputs[light], plan.ports.inputs[gas] = true, true
+  assert(MachineRate.calculate(plan).unresolved_burners[1].reason == "ambiguous")
+  fuel_box.filter = prototypes.fluid["light-oil"]
+  near(MachineRate.calculate(plan).net[light], -2)
+  prototypes.get_entity_filtered = nil
+  storage.cell_burner_prototypes, storage.cell_fuel_index_version = previous_index, previous_version
+end
+
 recipe("refine", {[ore] = 1}, {[heavy] = 1, [light] = 1, [gas] = 1})
 recipe("crack", {[heavy] = 1}, {[light] = 1})
 record.members = {[1] = machine(1, "refine", 1)}

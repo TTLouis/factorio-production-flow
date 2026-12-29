@@ -1,7 +1,9 @@
 local Sampler = require("scripts.sampler")
 local Selection = require("shared.cell_selection")
+local FluidFuel = require("scripts.fluid_fuel")
 
 local Capacity = {}
+local FUEL_INDEX_VERSION = 1
 
 function Capacity.index()
   local filters, burners = {}, {}
@@ -10,12 +12,24 @@ function Capacity.index()
   end
   for name, entity in pairs(prototypes.get_entity_filtered(filters)) do
     local burner = entity.burner_prototype
+    local fluid = entity.fluid_energy_source_prototype
     if burner then
       burners[name] = { fuel_categories = burner.fuel_categories, effectivity = burner.effectivity }
+    elseif fluid and fluid.burns_fluid then
+      burners[name] = { fluid = true }
     end
   end
   storage.cell_burner_prototypes = burners
+  storage.cell_fuel_index_version = FUEL_INDEX_VERSION
   return burners
+end
+
+function Capacity.fuel_index()
+  local index = storage.cell_burner_prototypes
+  if index and (storage.cell_fuel_index_version == FUEL_INDEX_VERSION or not prototypes.get_entity_filtered) then
+    return index
+  end
+  return Capacity.index()
 end
 
 local function sorted_keys(map)
@@ -53,7 +67,7 @@ function Capacity.start_rates(members, shared, inputs, estimate_fuel, force, sur
   return { members = members, shared = shared, inputs = inputs, rates = {}, fuels = {}, burners = {},
     force = force, surface_index = surface_index,
     units = recipes and sorted_keys(members) or {}, at = 1,
-    index = recipes and estimate_fuel and (storage.cell_burner_prototypes or Capacity.index()) }
+    index = recipes and estimate_fuel and Capacity.fuel_index() }
 end
 
 local function readable(machine, work)
@@ -105,13 +119,22 @@ function Capacity.step_rates(work, limit)
     local entry = burners[work.burner_at]
     work.burner_at, limit = work.burner_at + 1, limit - 1
     local machine, burner = entry.machine, entry.burner
-    local fuel = readable(machine, work) and fuel_for(machine, burner, work.candidates)
-    if fuel and fuel.fuel_value > 0 and burner.effectivity > 0 then
+    local key, joules
+    if readable(machine, work) then
+      if burner.fluid then
+        key, joules = FluidFuel.resolve(machine, machine.prototype.fluid_energy_source_prototype, work.candidates)
+      else
+        local fuel = fuel_for(machine, burner, work.candidates)
+        if fuel and fuel.fuel_value > 0 and burner.effectivity > 0 then
+          key, joules = "item/" .. fuel.name, fuel.fuel_value * burner.effectivity
+        end
+      end
+    end
+    if key then
       local energy = machine.prototype.get_max_energy_usage(machine.quality) * 60
       local usage = energy * math.max(0.2, 1 + (machine.consumption_bonus or 0))
-      local key = "item/" .. fuel.name
       local users = fuels[key] or {}
-      users[entry.recipe] = (users[entry.recipe] or 0) + usage / (fuel.fuel_value * burner.effectivity)
+      users[entry.recipe] = (users[entry.recipe] or 0) + usage / joules
       fuels[key] = users
     end
   end

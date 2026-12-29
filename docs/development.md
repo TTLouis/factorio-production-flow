@@ -213,15 +213,18 @@ for the selected inputs. In-cell production can be supplemented by a chosen
 input when the cell consumes more than it makes. Legacy cells without saved
 boundaries keep the full recipe graph until a boundary is saved.
 
-Capacity includes burner fuel at full speed, adjusted for the machine's
-consumption effects and the burner's efficiency. The burner prototype index
-is built during setup and rebuilt on configuration changes. The estimate uses
-the burning item or a unique compatible fuel among the cell's products and
-selected inputs. Fuel the cell can supply from its own production returns to
-the consuming recipes on a separate line. A shortfall appears as external
+Capacity includes combustible item and fluid fuels at full speed, adjusted for
+the machine's consumption effects and the energy source's efficiency. The
+estimate uses the current fuel, the fluid fuel box's filter or a unique
+compatible fuel among the cell's products and selected inputs. Fuel the cell
+can supply from its own production returns to the consuming recipes on a
+separate line. A shortfall appears as external
 running fuel when that fuel is a selected input. The estimate excludes
 cold-start fuel. Measured displays recorded crafts and does not estimate the
 historical fuel burn.
+The balanced capacity calculation keeps separate temperature streams where a
+fluid recipe specifies temperature limits. It allocates compatible streams to
+those recipes and assumes the streams remain separate.
 
 Sankey charts use the same thin arrows for recipe cycles, reversing recipes
 such as unbarreling and recycling, and circulating catalysts. A return appears
@@ -287,9 +290,11 @@ A cell follows machines that are cloned to another surface (Space Exploration
 spaceship launches and landings) only when every live member has an eligible
 copy on the same new surface and the originals are gone. Copies that leave the
 originals in place, partial moves and splits across surfaces keep the cell where
-it was. The native fixture clones a cell's machines to a new surface;
-`cells_clone_test.lua` covers the wait, copy grace period, partial and split
-moves and a source surface deleted in the same tick.
+it was. Measured craft history follows the cell on a completed move. Confirmed
+stop and buffer clones can follow. A stop left behind appears as a missing link
+and becomes available to other cells. The native fixture clones a cell's
+machines to a new surface. `cells_clone_test.lua` covers the wait, copy grace
+period, partial and split moves and a source surface deleted in the same tick.
 
 ### Cell train stops
 

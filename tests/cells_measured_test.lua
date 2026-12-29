@@ -10,10 +10,10 @@ return function(handlers, nth)
   local saved_cells, saved_units, saved_shared = storage.production_cells, storage.cell_units, storage.cell_shared_units
 
   local mine, next_unit = {}, 990000
-  local function machine(x, recipe)
+  local function machine(x, recipe, surface)
     next_unit = next_unit + 1
     local e = { valid = true, type = "assembling-machine", name = "assembling-machine-1", unit_number = next_unit,
-      surface = nauvis, force = FORCE, position = { x = x, y = 40.5 }, crafting_speed = 1, productivity_bonus = 0,
+      surface = surface or nauvis, force = FORCE, position = { x = x, y = 40.5 }, crafting_speed = 1, productivity_bonus = 0,
       products_finished = 0, crafting_progress = 0, bonus_progress = 0, _r = recipe, _acc = 0, running = true }
     e.get_recipe = function() return { name = e._r } end
     mine[#mine + 1] = e
@@ -144,6 +144,27 @@ return function(handlers, nth)
   assert(cps(frozen, "copper-cable") == 2 and frozen_secs == 2 and frozen_period == 60)
   storage.bins, storage.rings, game.tick = old_bins, old_rings, old_tick
 
+  -- A rolled-up bucket spanning a move retains the time from each surface.
+  local moved = cell(7, "Moved", {})
+  moved.surface_index, moved.since, moved.cross_surface_history = 2, 0, true
+  storage.production_cells.records[7] = moved
+  storage.bins, game.tick = {}, 39600
+  storage.rings = { { secs = 60, bins = { {
+    id = 0, first = 0, last = 60, secs = 60, rec = {}, stat = {},
+    coverage = {[1] = {0, 59}, [2] = {59, 60}, [0] = {0, 60}},
+    cell = {[7] = { ["copper-cable"] = {c = 60, n = 60} }},
+  } } } }
+  local relocated, combined_secs = Sampler.cell_rates(7, 2, 3600, 0)
+  assert(cps(relocated, "copper-cable") == 1 and combined_secs == 60)
+  local scope = Sampler.cell_history_scope(moved)
+  local cached, left, right = Sampler.cell_rate_sources(scope, 3600)
+  local reused, reused_secs = Sampler.cell_rates(7, 2, 3600, 0, false, cached, left, right)
+  assert(cps(reused, "copper-cable") == 1 and reused_secs == 60)
+  local _, stationary_secs = Sampler.cell_rates(8, 2, 3600, 0)
+  assert(stationary_secs == 1, "Stationary cells use only their own surface coverage")
+  storage.bins, storage.rings, game.tick = old_bins, old_rings, old_tick
+  storage.production_cells.records[7] = nil
+
   -- All view: shared machines are excluded and nodes carry utilisation.
   local all = Flow.build(nil, { mode = "measured", period = 60 })
   assert(all.overlap and all.requested == 60, "All view must report the overlap and the requested window")
@@ -192,6 +213,43 @@ return function(handlers, nth)
   Cells.reindex()
   run(65)
   near(cps(Sampler.cell_rates(10, 1, 60, phase, true), "copper-cable"), 1, 0.05, "parent inclusion is not overlap")
+
+  -- Removal events can flush the still-valid machine before its slot is empty.
+  local last = machine(18.5, "iron-gear-wheel")
+  storage.production_cells.records[13] = cell(13, "Mined", {last})
+  Cells.reindex()
+  sample(last)
+  local bin_now = storage.bins[math.floor(game.tick / 60) % storage.nbins + 1]
+  local function surface_crafts(surface, name)
+    local entry = bin_now.rec[surface] and bin_now.rec[surface][name]
+    return entry and entry.c or 0
+  end
+  local old_gears = surface_crafts(1, "iron-gear-wheel")
+  last.products_finished = last.products_finished + 1
+  handlers.on_player_mined_entity({entity = last, tick = game.tick})
+  handlers.on_robot_mined_entity({entity = last, tick = game.tick})
+  last.valid = false
+  assert(surface_crafts(1, "iron-gear-wheel") == old_gears + 1
+    and bin_now.cell[13]["iron-gear-wheel"].c == 1, "The final craft must be flushed exactly once")
+
+  local original = machine(22.5, "electronic-circuit")
+  local stayed = machine(26.5, "iron-gear-wheel")
+  storage.production_cells.records[14] = cell(14, "Stayed on Nauvis", {original, stayed})
+  Cells.reindex()
+  local old_circuits = surface_crafts(1, "electronic-circuit")
+  local copy = machine(22.5, "electronic-circuit", {index = 77})
+  Cells.on_cloned(original, copy)
+  original.valid = false
+  copy.products_finished = copy.products_finished + 1
+  sample(copy)
+  assert(surface_crafts(1, "electronic-circuit") == old_circuits and surface_crafts(77, "electronic-circuit") == 1
+    and not bin_now.cell[14], "A clone on another surface must be sampled separately from the original cell")
+  local left_behind = storage.production_cells.records[14]
+  assert(Cells.missing(left_behind) == 1)
+  local rebuilt = machine(22.5, "electronic-circuit")
+  Cells.on_built(rebuilt)
+  assert(Cells.missing(left_behind) == 0 and left_behind.members[rebuilt.unit_number] == rebuilt,
+    "A machine built in the vacated slot should join the old cell")
   near(cps(Sampler.cell_rates(11, 1, 60, phase, true), "copper-cable"), 1, 0.05, "child inclusion is not overlap")
   local sibling = cell(12, "Sibling", { a }); sibling.parent_id, sibling.since = 10, game.tick
   storage.production_cells.records[12] = sibling

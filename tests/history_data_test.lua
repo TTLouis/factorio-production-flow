@@ -634,6 +634,19 @@ assert(#same_output.usage_keys == 0 and storage.bins[6].cell[2].smelt.c == 6
 local warmup = H.cell_history(5, material, {id = 4, surface_index = 1, since = game.tick})
 assert(warmup.seconds == 0 and warmup.points[#warmup.points].made == nil)
 
+-- A cell's material chart uses its whole lifetime across a completed move.
+reset(120 * 60)
+storage.graph = cell_graph
+storage.rings = {{secs = 60, bins = {
+  {id = 1, first = 60, last = 120, secs = 60, stat = {}, rec = {},
+    coverage = {[1] = {60, 119}, [2] = {119, 120}, [0] = {60, 120}},
+    cell = {[4] = {smelt = {c = 60, n = 60}}}},
+}}}
+local moved_history = H.cell_history(60, material, {id = 4, surface_index = 2, since = 0, cross_surface_history = true})
+near(moved_history.seconds, 60)
+near(totals(moved_history), 180)
+near(moved_history.points[1].made, 3)
+
 -- A split coarse bucket uses all covered post-creation runs as its denominator,
 -- even when the requested window only shows some of those runs.
 reset(7500 * 60)

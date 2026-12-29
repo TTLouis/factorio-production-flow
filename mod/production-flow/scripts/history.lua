@@ -603,8 +603,10 @@ end
 
 local function cell_history_sources(cell, first, last, outputs, inputs, recipes)
   local result, bins = {}, {}
-  local surface, since = cell.surface_index, cell.since or 0
-  if not surface or math.max(first, since) >= last then return result end
+  local scope, since = Sampler.cell_history_scope(cell), cell.since or 0
+  if not scope or math.max(first, since) >= last then return result end
+  local surface = scope
+  if scope == 0 then surface = nil end
   for _, source in ipairs(Sampler.history_sources(surface, math.max(first, since), last, false)) do
     local left = math.max(source.first, since)
     if source.known and source.last > left then
@@ -613,7 +615,7 @@ local function cell_history_sources(cell, first, last, outputs, inputs, recipes)
       if not sample then
         -- A coarse bin records only crafts after the cell was created. Weight
         -- its counts over that coverage, including runs outside the view.
-        sample = {duration = cell_source_duration(source, surface, since)}
+        sample = {duration = cell_source_duration(source, scope, since)}
         cell_material_totals(sample, bin, cell.id, outputs, inputs, recipes, true)
         bins[bin] = sample
       end

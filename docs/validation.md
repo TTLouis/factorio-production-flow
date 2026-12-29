@@ -5,6 +5,21 @@ Current release history is maintained in the
 [root changelog](../CHANGELOG.md). This document preserves historical engineering
 detail and measurements; its version-specific results are not current benchmarks.
 
+## 0.5.24 Fusion power
+
+Fusion draw and export are estimated from each grid's statistics by equipment
+prototype and quality. The calculation splits each qualifying total among the
+selected reactors or generators in proportion to their rated wattage.
+
+The staged calculation reuses its equipment census to avoid repeated surface
+scans. If another contributor joins the grid between the census and the
+statistics reading, the selection may temporarily be credited with that
+contributor's share. A fresh calculation takes a new census.
+
+Native checks on Factorio 2.1.28 used a manual coolant fixture and compared
+aggregate electrical draw and export for one reactor with two generators and
+two reactors with eight generators. Validation used a single client.
+
 ## 0.4.19 Full Sankey refresh
 
 The native checks used Factorio 2.1.25 with the K2SE November factory,

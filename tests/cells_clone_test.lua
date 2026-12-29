@@ -1,11 +1,13 @@
 -- Cells follow machines moved to another surface by cloning (Space Exploration
 -- spaceships), but not copies, partial moves or splits across surfaces.
 local Cells = TREQ("scripts.cells")
+local Rail = TREQ("scripts.cell_rail")
 
 local FORCE = game.forces.player
 local nauvis = game.surfaces[1]
 local ship, other = { index = 71, name = "ship" }, { index = 72, name = "other" }
 local saved_cells, saved_units, saved_tick = storage.production_cells, storage.cell_units, game.tick
+local saved_rail = storage.cell_rail
 
 local next_unit = 980000
 local function machine(surface, x)
@@ -37,13 +39,35 @@ cell(3, m[4], m[5]) -- partial: only one member cloned
 cell(4, m[6], m[7]) -- split across two surfaces
 cell(6, m[1], m[8]); records[6].parent_id = 1
 cell(7, m[4]); records[7].parent_id = 3
+local function rail_entity(unit, kind, surface, name)
+  return {unit_number = unit, type = kind, surface = surface, force = FORCE, valid = true, backer_name = name}
+end
+local from_stop = rail_entity(980100, "train-stop", nauvis, "Moved cargo")
+local from_buffer = rail_entity(980101, "container", nauvis)
+local left_stop = rail_entity(980102, "train-stop", nauvis, "Left in service")
+local left_buffer = rail_entity(980103, "container", nauvis)
+records[1].stops = {
+  [from_stop.unit_number] = {entity = from_stop, name = from_stop.backer_name, role = "import",
+    buffers = {[from_buffer.unit_number] = from_buffer}},
+  [left_stop.unit_number] = {entity = left_stop, name = left_stop.backer_name, role = "export",
+    buffers = {[left_buffer.unit_number] = left_buffer}},
+}
 storage.production_cells = { next_id = 6, records = records, drafts = {}, deletions = {} }
+storage.cell_rail = nil
 Cells.reindex()
 local cells = storage.production_cells
 
 local start = game.tick
 m[8].valid = false
 local dx, dy = 100, -30
+local to_stop = rail_entity(980104, "train-stop", ship, "Moved cargo")
+local to_buffer = rail_entity(980105, "container", ship)
+Rail.on_cloned(from_stop, to_stop)
+Rail.on_cloned(from_buffer, to_buffer)
+storage.cell_rail.history[from_stop.unit_number] = {next = 2, rows = {
+  {id = 41, stop = from_stop.unit_number, tick = start, loaded = {}, unloaded = {}}
+}}
+from_stop.valid, from_buffer.valid = false, false
 made[1], made[2] = clone(m[1], ship, dx, dy), clone(m[2], ship, dx, dy)
 made[3] = clone(m[3], ship)
 made[4] = clone(m[4], ship)
@@ -52,6 +76,8 @@ for _, i in ipairs({ 1, 2, 4, 5, 6, 7 }) do m[i].valid = false end
 
 Cells.resolve_clones()
 assert(cells.records[1].surface_index == 1 and cells.clones[1], "Cloning must not be resolved in the tick it started")
+Cells.on_surface_deleted(73)
+assert(cells.clones[1] and cells.clones[2], "Deleting an unrelated surface must not finalize pending moves")
 
 game.tick = start + 1
 Cells.resolve_clones()
@@ -60,6 +86,20 @@ assert(moved.surface_index == ship.index and moved.members[made[1].unit_number] 
   and moved.members[made[2].unit_number] == made[2] and not moved.members[m[1].unit_number],
   "A cell whose live members all moved to one surface must follow them")
 assert(moved.positions[made[1].unit_number] and Cells.missing(moved) == 1, "Moved members need positions")
+assert(moved.cross_surface_history, "A moved cell keeps the observation time of its original surface")
+local moved_stop = moved.stops[to_stop.unit_number]
+assert(moved_stop and moved_stop.entity == to_stop and moved_stop.buffers[to_buffer.unit_number] == to_buffer)
+local visits = Rail.read_history(moved.stops, 0)
+assert(#visits == 1 and visits[1].stop == to_stop.unit_number, "Confirmed station clones keep completed history")
+local detached = moved.stops[-left_stop.unit_number]
+assert(detached and not Rail.live_stop(detached, ship.index) and not storage.cell_rail.buffers[left_buffer.unit_number])
+assert(not Rail.conflict(2, {[left_stop.unit_number] = {entity = left_stop, buffers = {[left_buffer.unit_number] = left_buffer}}}),
+  "A station left on the old surface must be available to another cell")
+local stranded = rail_entity(980106, "train-stop", nauvis, "Legacy link")
+moved.stops[stranded.unit_number] = {entity = stranded, name = stranded.backer_name, role = "import", buffers = {}}
+Rail.reindex(records)
+assert(moved.stops[-stranded.unit_number].detached and not storage.cell_rail.stops[stranded.unit_number],
+  "Indexing older saves must release a live link on a previous surface")
 assert(cells.records[6].surface_index == ship.index and cells.records[6].members[made[1].unit_number],
   "A child must follow the qualifying root move")
 local slot = moved.positions[m[8].unit_number]
@@ -102,4 +142,5 @@ assert(not cells.records[2] and not cells.records[3] and not cells.records[4],
 assert(cells.records[5].members[m9copy.unit_number] == m9copy)
 
 storage.production_cells, storage.cell_units, game.tick = saved_cells, saved_units, saved_tick
+storage.cell_rail = saved_rail
 print("CELL CLONE PASS: move, wait a tick, copy grace, partial, split, deleted source surface")

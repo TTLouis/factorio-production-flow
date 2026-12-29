@@ -190,9 +190,9 @@ do
   local player = { index = 1 }
   local machine = { valid = true, position = { x = 2, y = 2 }, tile_width = 3, tile_height = 3,
     selection_box = { left_top = { x = 0.5, y = 0.5 }, right_bottom = { x = 3.5, y = 3.5 } } }
-  local stop_ent = { valid = true, position = { x = 10, y = 2 },
+  local stop_ent = { valid = true, surface = game.surfaces[1], position = { x = 10, y = 2 },
     selection_box = { left_top = { x = 9, y = 1 }, right_bottom = { x = 11, y = 3 } } }
-  local buf_ent = { valid = true, position = { x = 12, y = 2 },
+  local buf_ent = { valid = true, surface = game.surfaces[1], position = { x = 12, y = 2 },
     selection_box = { left_top = { x = 11.5, y = 1.5 }, right_bottom = { x = 12.5, y = 2.5 } } }
   local draft = {
     name = "Circuits", surface_index = 1,

@@ -39,6 +39,10 @@ local function owned(entity, force)
   return entity and entity.valid and entity.force == force
 end
 
+local function on_surface(entity, force, surface_index)
+  return owned(entity, force) and entity.surface.index == surface_index
+end
+
 local function member(record, unit)
   return record.members[unit] or (record.power_members and record.power_members[unit])
 end
@@ -54,11 +58,13 @@ local function signature(entries, force)
     end
     for _, unit in ipairs(sorted_keys(record.stops)) do
       local stop = record.stops[unit]
-      local live = stop and owned(stop.entity, force)
-      parts[#parts + 1] = "stop:" .. unit .. (live and "+" or "-")
-      for _, buf_unit in ipairs(sorted_keys(stop and stop.buffers)) do
-        local buf = stop.buffers[buf_unit]
-        parts[#parts + 1] = "buf:" .. buf_unit .. (owned(buf, force) and "+" or "-")
+      if not stop.detached then
+        local live = on_surface(stop.entity, force, record.surface_index)
+        parts[#parts + 1] = "stop:" .. unit .. (live and "+" or "-")
+        for _, buf_unit in ipairs(sorted_keys(stop.buffers)) do
+          local buf = stop.buffers[buf_unit]
+          parts[#parts + 1] = "buf:" .. buf_unit .. (on_surface(buf, force, record.surface_index) and "+" or "-")
+        end
       end
     end
   end
@@ -88,7 +94,7 @@ local function draw_box(surface, player, lt, rb, color, fill, chart_fill, width,
     color = border, width = 2, filled = false, players = { player }, render_mode = "chart" }
 end
 
-local function draw(player, entry, objects)
+local function draw(player, force, entry, objects)
   local record = entry.record
   local surface = game.surfaces[record.surface_index]
   if not surface then return end
@@ -98,7 +104,7 @@ local function draw(player, entry, objects)
   local top, left, right
   for _, unit in ipairs(sorted_keys(record.positions)) do
     local entity = member(record, unit)
-    local live = owned(entity, ForceScope.view(player))
+    local live = owned(entity, force)
     local lt, rb = box_of(live and entity, record.positions[unit])
     if lt and rb then
       draw_box(surface, player, lt, rb, color, fill, chart_fill, 4, live, objects)
@@ -108,19 +114,20 @@ local function draw(player, entry, objects)
   end
   for _, unit in ipairs(sorted_keys(record.stops)) do
     local stop = record.stops[unit]
-    local entity = stop and stop.entity
-    if owned(entity, ForceScope.view(player)) then
-      local lt, rb = box_of(entity)
-      if lt and rb then
-        draw_box(surface, player, lt, rb, color, fill, chart_fill, 4, true, objects)
-      end
-    end
-    for _, buf_unit in ipairs(sorted_keys(stop and stop.buffers)) do
-      local buf = stop.buffers[buf_unit]
-      if owned(buf, ForceScope.view(player)) then
-        local lt, rb = box_of(buf)
+    if not stop.detached then
+      if on_surface(stop.entity, force, record.surface_index) then
+        local lt, rb = box_of(stop.entity)
         if lt and rb then
-          draw_box(surface, player, lt, rb, color, fill, chart_fill, 2.5, true, objects)
+          draw_box(surface, player, lt, rb, color, fill, chart_fill, 4, true, objects)
+        end
+      end
+      for _, buf_unit in ipairs(sorted_keys(stop.buffers)) do
+        local buf = stop.buffers[buf_unit]
+        if on_surface(buf, force, record.surface_index) then
+          local lt, rb = box_of(buf)
+          if lt and rb then
+            draw_box(surface, player, lt, rb, color, fill, chart_fill, 2.5, true, objects)
+          end
         end
       end
     end
@@ -158,12 +165,13 @@ end
 
 -- entries: { { id = cell id (colour), record = { surface_index, name, members, positions, stops } } }
 local function show(player, slot, entries)
-  local sig = signature(entries, ForceScope.view(player))
+  local force = ForceScope.view(player)
+  local sig = signature(entries, force)
   local shown = O.current(player.index, slot)
   if shown and shown.sig == sig then return shown end
   O.clear(player.index, slot)
   shown = { sig = sig, objects = {} }
-  for _, entry in ipairs(entries) do draw(player, entry, shown.objects) end
+  for _, entry in ipairs(entries) do draw(player, force, entry, shown.objects) end
   slots(player.index, true)[slot] = shown
   return shown
 end

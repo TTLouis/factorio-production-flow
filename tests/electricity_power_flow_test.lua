@@ -92,7 +92,7 @@ turbine.energy_generated_last_tick = 2.91e6 / 60
 turbine.get_fluid = function() return {name = "steam", temperature = 500} end
 items["test-turbine-item"] = {name = "test-turbine-item", localised_name = "Turbine item"}
 local boiler = entity("boiler", "test-boiler", {get_max_energy_usage = per_tick(1.8e6), target_temperature = 165,
-  burner_prototype = {effectivity = 1, fuel_categories = {["test-chemical"] = true}},
+  burner_prototype = {effectivity = 0.5, fuel_categories = {["test-chemical"] = true}},
   fluidbox_prototypes = {fluidbox("input", water), fluidbox("output", steam)}})
 boiler.burner = {inventory = {{valid_for_read = false}, {valid_for_read = true, prototype = coal}}}
 local condenser = entity("generator", "test-condenser", {get_max_energy_production = per_tick(5.82e6),
@@ -107,15 +107,33 @@ gas_generator.get_fluid = function() return {name = gas.name, temperature = 25} 
 gas_generator.energy_generated_last_tick = 1e6 / 60
 local fusion_reactor = entity("fusion-reactor", "test-fusion-reactor", {get_max_energy_usage = per_tick(10e6),
   get_fluid_usage_per_tick = per_tick(4), burner_prototype = {effectivity = 1, fuel_categories = {["test-fusion"] = true}},
+  electric_energy_source_prototype = { drain = 0 },
   fluidbox_prototypes = {fluidbox("input", cold), fluidbox("output", plasma)}})
 local fusion_generator = entity("fusion-generator", "test-fusion-generator", {
   get_max_energy_production = per_tick(50e6), get_fluid_usage_per_tick = per_tick(2),
   fluidbox_prototypes = {fluidbox("input", plasma), fluidbox("output", hot)}})
+fusion_generator.get_fluid_box_pipe_connections = function(index)
+  assert(index == 1)
+  return {{target = fusion_reactor, target_fluidbox_index = 2, flow_direction = "input"}}
+end
 local solar = entity("solar-panel", "test-solar", {get_max_energy_production = per_tick(60000)})
 local burner_generator = entity("burner-generator", "test-burner", {get_max_energy_production = per_tick(4e6),
   burner_prototype = {effectivity = 1, fuel_categories = {["test-chemical"] = true}}})
 burner_generator.burner = {currently_burning = {name = coal, quality = {name = "normal"}},
   inventory = {{valid_for_read = true, prototype = wood}}}
+
+do
+  local fluid_reactor = entity("reactor", "fluid-reactor", {
+    get_max_energy_usage = per_tick(1e6),
+    fluid_energy_source_prototype = { burns_fluid = true, effectivity = 0.8, fluid_box = { filter = gas } },
+  })
+  local chart = graph("capacity", members(fluid_reactor))
+  link(chart, "fluid/test-fuel-gas#power-flow", "recipe/fluid-reactor#power-stage", 0.625, 1)
+  link(chart, "recipe/fluid-reactor#power-stage", "electricity/heat#power-output", 1e6, 1)
+  fluid_reactor.prototype.fluid_energy_source_prototype.fluid_box.filter = nil
+  chart = graph("capacity", members(fluid_reactor))
+  assert(LOC(chart.nodes["recipe/fluid-reactor#power-stage"].tooltip):find("Fuel could not be determined", 1, true))
+end
 
 local heat, steam_flow, power = "electricity/heat#power-flow", "fluid/steam#power-flow", "electricity/power#power-output"
 local rx, hx, tu = "recipe/test-reactor#power-stage", "recipe/test-exchanger#power-stage", "recipe/test-turbine#power-stage"
@@ -123,7 +141,7 @@ local fuel_in, spent = "item/uranium-fuel-cell#power-flow", "item/depleted-urani
 local equipment = members(reactor, exchanger, turbine)
 local capacity = graph("capacity", equipment)
 link(capacity, fuel_in, rx, 0.004, 40)
-local heat_link = link(capacity, rx, heat, 100e6, 100)
+local heat_link = link(capacity, rx, heat, 80e6, 80)
 local spent_link = link(capacity, rx, spent, 0.004, 4.8)
 assert(spent_link.rate < heat_link.rate, "The spent cells must have a lighter ribbon than Heat")
 link(capacity, heat, hx, 9.7e6, 9.7)
@@ -131,13 +149,13 @@ link(capacity, "fluid/water#power-flow", hx, 100, 9.7)
 link(capacity, hx, steam_flow, 100, 9.7)
 link(capacity, steam_flow, tu, 60, 5.82)
 link(capacity, tu, power, 5.82e6, 5.82)
-assert(LOC(capacity.nodes[heat].rate_line) == "100 MW")
+assert(LOC(capacity.nodes[heat].rate_line) == "80 MW")
 assert(LOC(capacity.nodes[steam_flow].rate_line) == "100/s")
 assert(LOC(capacity.nodes[steam_flow].tooltip):find("Produced 100/s · Consumed 60/s", 1, true))
 
 local measured = graph("measured", equipment)
 link(measured, rx, heat, 2.91e6, 2.91)
-link(measured, fuel_in, rx, 0.0001164, 1.164)
+link(measured, fuel_in, rx, 0.0001455, 1.455)
 link(measured, hx, steam_flow, 30, 2.91)
 link(measured, steam_flow, tu, 30, 2.91)
 local live = link(measured, tu, power, 2.91e6, 2.91)
@@ -157,7 +175,7 @@ for _, mode in ipairs({"capacity", "measured"}) do
   local fg, fr = "recipe/test-fusion-generator#power-stage", "recipe/test-fusion-reactor#power-stage"
   local plasma_flow = "fluid/fusion-plasma#power-flow"
   link(other, "item/coal#power-flow", bg, 1, 4)
-  link(other, "item/coal#power-flow", bl, full and 0.45 or 0.225, full and 1.8 or 0.9)
+  link(other, "item/coal#power-flow", bl, full and 0.9 or 0.45, full and 1.8 or 0.9)
   link(other, co, "fluid/water#power-output", full and 45 or 22.5, full and 5.82 or 2.91)
   link(other, "fluid/test-fuel-gas#power-flow", "recipe/test-gas-generator#power-stage", full and 4 or 1, full and 8 or 2)
   link(other, "item/fusion-power-cell#power-flow", fr, full and 0.0025 or 0.00125, full and 100 or 50)
@@ -168,6 +186,185 @@ for _, mode in ipairs({"capacity", "measured"}) do
   link(other, fg, power, 50e6, 50)
   local sunlight = link(other, "recipe/test-solar#power-stage", power, 60000, 0.06)
   if not full then assert(LOC(sunlight.tooltip):find("Estimated using rated", 1, true)) end
+end
+
+do
+  local neighbor_prototype = {}
+  for key, value in pairs(fusion_reactor.prototype) do neighbor_prototype[key] = value end
+  local neighbor = entity("fusion-reactor", "second-fusion-reactor", neighbor_prototype)
+  fusion_reactor.prototype.neighbour_bonus = 1
+  fusion_reactor.neighbour_connectable_connections = {
+    {first = true, target_real = true, target = neighbor},
+    {first = false, target_real = true, target = neighbor},
+    {first = true, target_real = false, target = neighbor},
+  }
+  local reactor, generator = "recipe/test-fusion-reactor#power-stage", "recipe/test-fusion-generator#power-stage"
+  local plasma_flow = "fluid/fusion-plasma#power-flow"
+  local chart = graph("capacity", members(fusion_reactor, fusion_generator))
+  link(chart, plasma_flow, generator, 1, 50)
+  link(chart, reactor, plasma_flow, 4, 200)
+  link(chart, "electricity/power#power-flow", reactor, 10e6, 10)
+  local measured = graph("measured", members(fusion_reactor, fusion_generator))
+  link(measured, reactor, plasma_flow, 1, 50)
+  link(measured, plasma_flow, generator, 1, 50)
+  link(measured, "electricity/power#power-flow", reactor, 2.5e6, 2.5)
+
+  chart = graph("capacity", members(neighbor, fusion_generator))
+  local input = plasma_flow .. "-" .. fusion_reactor.unit_number
+  local output = "fluid/fusion-plasma#power-output-" .. neighbor.unit_number
+  assert(chart.nodes[input] and chart.nodes[output], "Disconnected fusion plasma must not be shown as a shared flow")
+  assert(not chart.links[input .. ">" .. "recipe/second-fusion-reactor#power-stage-" .. neighbor.unit_number])
+
+  local original_connections = fusion_generator.get_fluid_box_pipe_connections
+  fusion_generator.get_fluid_box_pipe_connections = function()
+    return {
+      {target = fusion_reactor, target_fluidbox_index = 2, flow_direction = "input"},
+      {target = neighbor, target_fluidbox_index = 2, flow_direction = "input"},
+    }
+  end
+  chart = graph("measured", members(fusion_reactor, neighbor, fusion_generator))
+  local confluence = generator .. "-" .. fusion_reactor.unit_number .. "+" .. neighbor.unit_number
+  local second_input = plasma_flow .. "-" .. neighbor.unit_number
+  link(chart, reactor .. "-" .. fusion_reactor.unit_number, input, 2 / 3, 100 / 3)
+  link(chart, input, confluence, 2 / 3, 100 / 3)
+  link(chart, second_input, confluence, 2 / 3, 50 / 3)
+  fusion_generator.get_fluid_box_pipe_connections = original_connections
+  fusion_reactor.neighbour_connectable_connections = nil
+end
+
+do
+  local sample_calls, census_calls = 0, 0
+  local stats = { valid = true, get_flow_count = function(query)
+    sample_calls = sample_calls + 1
+    assert(query.sample_index == 1 and query.name.quality == "normal")
+    return (query.category == "output" and 30e6 or 5e6) / 60
+  end }
+  local sub = { id = 150, valid = true }
+  sub.parent_network = { valid = true, sub_networks = {sub}, statistics = stats }
+  local sample_surface = { valid = true, index = 950 }
+  local sample_force = {index = 1}
+  local pole = { valid = true, force = sample_force, surface = sample_surface, electric_network = sub, unit_number = 940 }
+  local reactor_prototype, generator_prototype = {}, {}
+  for key, value in pairs(fusion_reactor.prototype) do reactor_prototype[key] = value end
+  for key, value in pairs(fusion_generator.prototype) do generator_prototype[key] = value end
+  local reactor = entity("fusion-reactor", "sample-fusion-reactor", reactor_prototype)
+  local first = entity("fusion-generator", "sample-fusion-generator", generator_prototype)
+  local second = entity("fusion-generator", "sample-fusion-generator", generator_prototype)
+  local census = {reactor, first, second}
+  for _, equipment in ipairs(census) do
+    equipment.surface, equipment.force, equipment.electric_networks = sample_surface, sample_force, {sub}
+    equipment.get_fluid_box_pipe_connections = function()
+      return {{target = reactor, target_fluidbox_index = 2, flow_direction = "input"}}
+    end
+  end
+  sample_surface.find_entities_filtered = function(filter)
+    if filter.type == "electric-pole" then return {pole} end
+    census_calls = census_calls + 1
+    return census
+  end
+  local original_precision = defines.flow_precision_index
+  defines.flow_precision_index = {one_minute = 1}
+  local cache = {}
+  local grids = {[reactor.unit_number] = 150, [first.unit_number] = 150, [second.unit_number] = 150}
+  local function measured(equipment)
+    local _, rates, stages = Power.step_rates(
+      Power.start_rates(equipment, true, nil, nil, nil, nil, nil, grids, cache), math.huge)
+    return rates, stages
+  end
+  local rates = measured(members(reactor, first, second))
+  close_to(rates.generated_w, 30e6)
+  close_to(rates.consumed[Power.electricity], 5e6)
+  close_to(Power.electric_boundary(rates), 25e6)
+  assert(rates.unmeasured == 0 and sample_calls == 2 and census_calls == 1)
+  rates = measured(members(first))
+  assert(rates.unmeasured == 1 and rates.generated_w == 0 and sample_calls == 2 and census_calls == 1,
+    "A partial selection must not receive a network's group measurement")
+  local foreign = entity("fusion-generator", "sample-fusion-generator", generator_prototype)
+  foreign.force, foreign.surface, foreign.electric_networks = {index = 2}, sample_surface, {sub}
+  census[#census + 1], cache = foreign, {}
+  rates = measured(members(first, second))
+  assert(rates.unmeasured == 2 and rates.generated_w == 0 and sample_calls == 2,
+    "Foreign equipment on the same grid must block aggregate attribution")
+  defines.flow_precision_index = original_precision
+  TREQ("scripts.electricity_balance").on_surface_deleted(sample_surface.index)
+end
+
+do
+  local empty = entity("generator", "empty-gas-generator", gas_generator.prototype)
+  local selected = {["fluid/test-fuel-gas"] = true, ["fluid/water"] = true}
+  local chart = {mode = "capacity", nodes = {}, links = {}}
+  Power.add_graph(chart, members(empty), selected)
+  link(chart, "fluid/test-fuel-gas#power-flow", "recipe/empty-gas-generator#power-stage", 4, 8)
+
+  local other = fluid("other-fuel-gas", 1, 25, 1e6)
+  selected["fluid/" .. other.name] = true
+  local rates = Power.ports(members(empty), selected)
+  assert(rates.fuel_unresolved and not rates.inputs["fluid/test-fuel-gas"])
+end
+
+do
+  local prototype = {}
+  for key, value in pairs(fusion_reactor.prototype) do prototype[key] = value end
+  local returning = entity("fusion-reactor", "returning", prototype)
+  local vanishing = entity("fusion-reactor", "vanishing", prototype)
+  returning.force = {index = 2}
+  local work = Power.start_rates(members(fusion_reactor, returning, vanishing), false, nil, nil, nil,
+    player.force, surface.index)
+  Power.step_rates(work, 1)
+  Power.step_rates(work, 1)
+  Power.step_rates(work, 1)
+  returning.force = player.force
+  vanishing.valid = false
+  local _, rates = Power.step_rates(work, math.huge)
+  close_to(rates.produced["fluid/fusion-plasma"], 8)
+  assert(rates.factors[returning.unit_number] and not rates.factors[vanishing.unit_number])
+end
+
+do
+  local chain, reads, upstream = {}, 0, fusion_reactor
+  for i = 1, 256 do
+    local generator = entity("fusion-generator", "staged-fusion", fusion_generator.prototype)
+    local previous = upstream
+    generator.get_fluid_box_pipe_connections = function()
+      reads = reads + 1
+      return {{target = previous, target_fluidbox_index = previous == fusion_reactor and 2 or 1,
+        flow_direction = "input"}}
+    end
+    chain[generator.unit_number], upstream = generator, generator
+  end
+  local function reload(value, memo)
+    if type(value) ~= "table" or value.valid ~= nil or value == player.force or value == surface then return value end
+    if memo[value] then return memo[value] end
+    local copy = {}
+    memo[value] = copy
+    for key, item in pairs(value) do copy[reload(key, memo)] = reload(item, memo) end
+    return copy
+  end
+  local work, rates = Power.start_rates(chain, false)
+  for step = 1, 4000 do
+    local before = reads
+    local _
+    _, rates = Power.step_rates(work, 1)
+    assert(reads - before <= 1, "One budget unit must not read several fusion boxes")
+    if step == 500 then work = reload(work, {}) end
+    if rates then break end
+  end
+  assert(rates and reads == 256, "The staged chain must reuse every upstream query")
+  close_to(rates.plasma["fluid/fusion-plasma@" .. fusion_reactor.unit_number].cons, 512)
+end
+
+do
+  local grids = {[fusion_reactor.unit_number] = 1, [fusion_generator.unit_number] = 1}
+  local chart = {mode = "capacity", nodes = {}, links = {}}
+  local rates = Power.add_graph(chart, members(fusion_reactor, fusion_generator), nil, false, nil, nil, grids)
+  local exported, imported = Power.electric_boundary(rates)
+  close_to(exported, 40e6)
+  close_to(imported, 0)
+  close_to(chart.nodes[power].used, 10e6)
+  assert(not chart.nodes["electricity/power#power-flow"])
+  local route = assert(chart.cell_returns[1])
+  assert(route.key == power and route.consumers[1].key == "recipe/test-fusion-reactor#power-stage")
+  close_to(route.consumers[1].rate, 10)
 end
 
 local function record(power_members, crafting)
@@ -294,6 +491,7 @@ assert(chart.links["recipe/copper-cable>item/copper-cable"]
   and chart.links["item/copper-cable>item/copper-cable#power-flow"]
   and chart.links["item/copper-cable#power-flow>recipe/test-burner#power-stage"],
   "A hybrid cell retains crafting that supplies its selected electricity output")
+link(chart, "item/copper-cable", "item/copper-cable#power-flow", 1, 4)
 items["copper-cable"] = copper_cable
 storage.production_cells.records[1] = hybrid
 local measured_rates = Flow.measured_rates
@@ -495,6 +693,39 @@ local function balance_row(rows, key, id)
   for _, row in ipairs(rows) do if row.key == key and (not id or row.cell_id == id) then return row end end
   error("Missing Balance row " .. key)
 end
+do
+  local previous = storage.production_cells.records
+  local prototype = {}
+  for key, value in pairs(fusion_reactor.prototype) do prototype[key] = value end
+  local unlinked = entity("fusion-reactor", "disconnected-reactor", prototype)
+  prototype.get_fluid_usage_per_tick = per_tick(2)
+  unlinked.position, unlinked.electric_networks = {x = 0, y = 0}, {main_sub}
+  local disconnected = record(members(unlinked, fusion_generator))
+  local previous_network, previous_position = fusion_generator.electric_networks, fusion_generator.position
+  fusion_generator.electric_networks, fusion_generator.position = {other_sub}, {x = 2, y = 0}
+  storage.production_cells.records = {[1] = disconnected}
+  disconnected.ports = Cells.boundary(disconnected)
+  local key = "fluid/fusion-plasma"
+  assert(disconnected.ports.outputs[key] and disconnected.ports.inputs[key])
+  local rows = Balance.cell_rows(surface.index, true, 60, false)
+  local plasma_row = balance_row(rows, key)
+  close_to(plasma_row.prod, 2)
+  close_to(plasma_row.cons, 2)
+  local overview = Flow.build(nil, {mode = "capacity", surface = surface.index})
+  assert(not overview.cell_returns)
+  local inputs, outputs = {}, {}
+  for _, edge in pairs(overview.links) do
+    local from, to = overview.nodes[edge.from], overview.nodes[edge.to]
+    if not from.is_cell then inputs[from.group_key] = from.key end
+    if not to.is_cell then outputs[to.group_key] = to.key end
+  end
+  assert(inputs[key] and outputs[key] and inputs[key] ~= outputs[key])
+  assert(inputs[Power.electricity] and outputs[Power.electricity]
+    and inputs[Power.electricity] ~= outputs[Power.electricity])
+  fusion_generator.electric_networks, fusion_generator.position = previous_network, previous_position
+  storage.production_cells.records = previous
+end
+
 for _, measured_mode in ipairs({false, true}) do
   for _, ports_only in ipairs({false, true}) do
     local rows = Balance.cell_rows(surface.index, ports_only, 60, measured_mode)
@@ -506,10 +737,10 @@ for _, measured_mode in ipairs({false, true}) do
     close_to(row.stock_max, 5e6)
     if not ports_only then
       close_to(balance_row(rows, steam_key).cons, measured_mode and 30 or 60)
-      close_to(balance_row(rows, Power.heat).prod, measured_mode and 2.91e6 or 100e6)
+      close_to(balance_row(rows, Power.heat).prod, measured_mode and 2.91e6 or 80e6)
     end
-    close_to(balance_row(rows, fuel_key).cons, measured_mode and 0.0001164 or 0.004)
-    close_to(balance_row(rows, spent_key).prod, measured_mode and 0.0001164 or 0.004)
+    close_to(balance_row(rows, fuel_key).cons, measured_mode and 0.0001455 or 0.004)
+    close_to(balance_row(rows, spent_key).prod, measured_mode and 0.0001455 or 0.004)
   end
   local entries = Balance.cell_entries(surface.index, 60, measured_mode)
   local entry = balance_row(entries, Power.electricity, plant.id)
@@ -536,6 +767,29 @@ for _, measured_mode in ipairs({false, true}) do
 end
 assert(ask_rates > 0 and pole_scans == 1, "The balance and overview must reuse pole discovery")
 
+do
+  local generator, consumer = "recipe/cell-1#production", "recipe/cell-2#consumption"
+  for _, networks in ipairs({{main_sub}, {other_sub}, {internal_sub}, {}, {main_sub, other_sub}}) do
+    machine.electric_networks = networks
+    local connected = #networks == 1 and networks[1] == main_sub
+    for _, measured_mode in ipairs({false, true}) do
+      for _, ports_only in ipairs({false, true}) do
+        local graph = Balance.cell_power_graph(surface.index, ports_only, 60, measured_mode, Power.electricity)
+        local output_grid, input_grid
+        for _, edge in pairs(graph.links) do
+          if edge.from == generator then output_grid = edge.to end
+          if edge.to == consumer then input_grid = edge.from end
+        end
+        assert(output_grid and input_grid, "Both the producer and the crafting-only consumer must appear")
+        assert((output_grid == input_grid) == connected,
+          "The crafting-only consumer and the producer must share a chart node only on the same resolved grid")
+        link(graph, input_grid, consumer, measured_mode and 70e3 or 130e3, measured_mode and 0.07 or 0.13)
+      end
+    end
+  end
+  machine.electric_networks = {main_sub}
+end
+
 local shared_output = record(members(turbine, accumulator))
 shared_output.id, shared_output.ports = 4, plant.ports
 storage.production_cells.records[4] = shared_output
@@ -550,6 +804,7 @@ storage.production_cells.records[production.id] = nil
 local netted = balance_row(Balance.cell_rows(surface.index, true, 60, false), Power.electricity)
 close_to(netted.prod, 5.82e6 - 130e3)
 close_to(netted.cons, 0)
+close_to(balance_row(Balance.cell_entries(surface.index, 60, false), Power.electricity, plant.id).prod, netted.prod)
 do
   for _, networks in ipairs({{other_sub}, {grid(98)}, {}, {main_sub, other_sub}}) do
     machine.electric_networks = networks
@@ -600,6 +855,8 @@ end
 Cells.cancel(player)
 UI.close(player, true)
 storage.ui = {}
+local pre_inspector_tick = game.tick
+game.tick = 36000
 Balance.rows = function() return {}, 0, {}, false, {} end
 UI.open(player, {width = 1320, height = 820})
 local state = storage.ui[player.index]
@@ -810,6 +1067,7 @@ local cells_tab = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells
 local power_title = cells_tab.ssk_cell_split.ssk_cell_views.ssk_cell_power.ssk_cell_power_bar.ssk_cell_power_title
 assert(LOC(power_title.ssk_cell_power_type.caption) == "Production")
 UI.close(player, true)
+game.tick = pre_inspector_tick
 surface.find_entities_filtered, surface.valid, player.force.index = old_find, old_surface_valid, old_force_index
 storage.balance_electricity_poles, Sampler.cell_rates, defines.flow_precision_index = old_poles, old_rates, old_precision
 Balance.rows = old_balance_rows

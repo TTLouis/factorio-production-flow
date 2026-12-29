@@ -116,15 +116,16 @@ local function draft_vacancies(draft)
   local vacant, original = {}, draft.original
   if not original or original.surface_index ~= draft.surface_index then return vacant end
   local positions = original.positions or {}
+  local force = ForceScope.force()
   for unit in pairs(draft.vacant or {}) do
     local entity = member_at(original, unit)
-    if entity and not entity.valid then vacant[unit] = positions[unit] end
+    if entity and not Selection.in_scope(entity, force, draft.surface_index) then vacant[unit] = positions[unit] end
   end
   for unit, entity in pairs(draft.members or {}) do
-    if not entity.valid then vacant[unit] = positions[unit] end
+    if not Selection.in_scope(entity, force, draft.surface_index) then vacant[unit] = positions[unit] end
   end
   for unit, entity in pairs(draft.power_members or {}) do
-    if not entity.valid then vacant[unit] = positions[unit] end
+    if not Selection.in_scope(entity, force, draft.surface_index) then vacant[unit] = positions[unit] end
   end
   return vacant
 end
@@ -301,13 +302,14 @@ end
 
 function Cells.missing(record, crafting_only)
   local positions = record.positions or {}
+  local force = ForceScope.force()
   local count = 0
   for unit, entity in pairs(record.members) do
-    if not entity.valid and positions[unit] then count = count + 1 end
+    if positions[unit] and not Selection.in_scope(entity, force, record.surface_index) then count = count + 1 end
   end
   if not crafting_only then
     for unit, entity in pairs(record.power_members or {}) do
-      if not entity.valid and positions[unit] then count = count + 1 end
+      if positions[unit] and not Selection.in_scope(entity, force, record.surface_index) then count = count + 1 end
     end
   end
   return count
@@ -336,7 +338,8 @@ function Cells.on_built(entity)
       or (Selection.generators[old_kind] and Selection.generators[entity.type])) or not power and not old_kind
     local group = record and (power and record.power_members or not power and record.members)
     local previous = group and group[old]
-    if matches and previous and not previous.valid and old ~= unit and not group[unit] then
+    if matches and previous and not eligible(previous, surface_index, power and power_types or supported)
+      and old ~= unit and not group[unit] then
       local replacement = spot(entity, power)
       group[old], record.positions[old] = nil, nil
       group[unit], record.positions[unit] = entity, replacement
@@ -425,7 +428,7 @@ local function translated_slot(position, dx, dy)
     power_kind = position.power_kind, electric = position.electric }
 end
 
-local function move_members(record, move, surface, uniform, dx, dy)
+local function move_members(record, move, surface, uniform, dx, dy, deleting_source)
   local members, power_members, positions = {}, {}, {}
   local function move_group(original, group, power)
     for unit, entity in pairs(original or {}) do
@@ -439,12 +442,16 @@ local function move_members(record, move, surface, uniform, dx, dy)
   end
   move_group(record.members, members)
   move_group(record.power_members, power_members, true)
+  if record.surface_index ~= surface then
+    Rail.move(record, surface, move.first, deleting_source)
+    record.cross_surface_history = true
+  end
   record.members, record.power_members = members, next(power_members) and power_members or nil
   record.positions, record.surface_index = positions, surface
 end
 
----@param final boolean? Decide now (the source surface is being deleted).
-function Cells.resolve_clones(final)
+---@param deleting_surface integer? Decide now only for cells on this surface.
+function Cells.resolve_clones(deleting_surface)
   local force_data = ForceScope.data()
   local cells = force_data.production_cells
   local pending = cells and cells.clones
@@ -452,12 +459,12 @@ function Cells.resolve_clones(final)
   local changed = false
   for id, move in pairs(pending) do
     local record = cells.records[id]
-    local waiting = false
-    if record and not record.parent_id then
+    local waiting = deleting_surface and record and record.surface_index ~= deleting_surface
+    if record and not record.parent_id and not waiting then
       local remaining, surface, complete = false, nil, true
       for unit in pairs(move.live) do
         local original = member_at(record, unit)
-        if original and original.valid then remaining = true end
+        if original and original.valid and not deleting_surface then remaining = true end
         local copy = move.map[unit]
         if not (copy and copy.valid) then
           complete = false
@@ -468,8 +475,8 @@ function Cells.resolve_clones(final)
         end
       end
       if remaining then
-        waiting = not final and game.tick < move.first + CLONE_GRACE_TICKS
-      elseif not final and game.tick <= move.first then
+        waiting = game.tick < move.first + CLONE_GRACE_TICKS
+      elseif not deleting_surface and game.tick <= move.first then
         waiting = true
       elseif complete and surface then
         local dx, dy, uniform = nil, nil, true
@@ -487,13 +494,13 @@ function Cells.resolve_clones(final)
         end
         -- Vacant slots have no clone. A common offset locates them on the new
         -- surface. With inconsistent offsets there is no safe replacement slot.
-        move_members(record, move, surface, uniform, dx, dy)
+        move_members(record, move, surface, uniform, dx, dy, deleting_surface)
         -- The root's complete move decides the whole tree. Descendants use the
         -- same mapping, never move independently on a partial child clone.
         local function move_children(parent_id)
           for _, child_id in ipairs((cells.children and cells.children[parent_id]) or {}) do
             local child = cells.records[child_id]
-            move_members(child, move, surface, uniform, dx, dy)
+            move_members(child, move, surface, uniform, dx, dy, deleting_surface)
             move_children(child_id)
           end
         end
@@ -662,17 +669,34 @@ end
 -- Default boundary from the recipes and the belts, pipes and chests crossing
 -- the drag area. Burner fuel made inside the cell is not an output.
 local function add_power_ports(ports, power, produced, consumed, net, fuels)
+  local electricity, plasma_keys = PowerFlow.electricity, {}
+  if power.electricity_by_grid then
+    local exported, imported = PowerFlow.electric_boundary(power)
+    if power.inputs[electricity] or power.outputs[electricity] then
+      ports.inputs[electricity], ports.outputs[electricity] = imported > 1 or nil, exported > 1 or nil
+    end
+  end
+  for _, flow in pairs(power.plasma or {}) do
+    if not plasma_keys[flow.material] then
+      ports.inputs[flow.material], ports.outputs[flow.material] = nil, nil
+      plasma_keys[flow.material] = true
+    end
+    if flow.cons > 0 and flow.prod == 0 then ports.inputs[flow.material] = true end
+    if flow.prod > 0 and flow.cons == 0 then ports.outputs[flow.material] = true end
+  end
   -- Use production topology for power intermediates even if rated stages are
   -- mismatched or the drag crosses part of the heat/steam network.
   for key in pairs(power.inputs) do
-    if power.outputs[key] then
-      ports.inputs[key], ports.outputs[key] = nil, nil
-    elseif not produced[key] or (net[key] or 0) + power.net[key] < 0 then
-      ports.inputs[key], ports.outputs[key] = true, nil
+    if key ~= electricity and not plasma_keys[key] then
+      if power.outputs[key] then
+        ports.inputs[key], ports.outputs[key] = nil, nil
+      elseif not produced[key] or (net[key] or 0) + power.net[key] < 0 then
+        ports.inputs[key], ports.outputs[key] = true, nil
+      end
     end
   end
   for key in pairs(power.outputs) do
-    if not (power.inputs[key] or fuels[key]) and not consumed[key] then
+    if key ~= electricity and not plasma_keys[key] and not (power.inputs[key] or fuels[key]) and not consumed[key] then
       ports.inputs[key], ports.outputs[key] = nil, true
     end
   end
@@ -689,10 +713,10 @@ end
 -- Proposed subdivisions get their ports when first opened or applied, so an
 -- Shift-drag does not scan the boundary of every proposal at once.
 local function power_ports(record, members, power_members)
-  local _, internal_only = ElectricityBalance.cell_connections {
+  local _, internal_only, grids = ElectricityBalance.cell_connections({
     surface_index = record.surface_index, members = members, power_members = power_members,
-  }
-  return PowerFlow.ports(power_members, record.ports and record.ports.inputs, internal_only)
+  }, nil, true)
+  return PowerFlow.ports(power_members, record.ports and record.ports.inputs, internal_only, grids)
 end
 
 local function ensure_ports(draft, members, power_members)
@@ -834,7 +858,7 @@ function Cells.step_members(record, scan, limit, visit)
           end
           if visit then visit(live_unit, entity, is_power) end
         end
-      elseif not is_power and not entity.valid and positions[unit] then
+      elseif not is_power and positions[unit] then
         scan.missing = scan.missing + 1
       end
     elseif is_power or not record.power_members then
@@ -1341,7 +1365,9 @@ end
 -- until all names, memberships, surfaces and stop ownership pass validation.
 function Cells.apply_composite(player, root)
   local cells = state()
-  if root.id and cells.records[root.id] ~= root.original then player.print(Loc("cells-changed")); return false end
+  if root.id and (cells.records[root.id] ~= root.original or root.surface_index ~= root.original.surface_index) then
+    player.print(Loc("cells-changed")); return false
+  end
   if root.parent_id and cells.records[root.parent_id] ~= root.parent_original then
     player.print(Loc("cells-parent-changed")); return false
   end
@@ -1396,6 +1422,7 @@ function Cells.apply_composite(player, root)
     local id = index == 1 and root.id or cells.next_id + index - (root.id and 2 or 1)
     records[index] = { id = id, parent_id = parent and parent.id or (index == 1 and root.parent_id or nil), name = name,
       surface_index = draft.surface_index, members = members, positions = positions, since = index == 1 and root.original and root.original.since or game.tick,
+      cross_surface_history = index == 1 and root.original and root.original.cross_surface_history or nil,
       power_members = next(power_members) and power_members or nil, type_override = draft.type_override,
       display_item = display or false, display_auto = next(power_members) and not draft.display_chosen or nil,
       ports = locked, stops = draft.stops }
@@ -1588,7 +1615,7 @@ function Cells.on_click(player, element)
       Cells.apply_composite(player, draft.session.root)
       return true
     end
-    if draft.id and cells.records[draft.id] ~= draft.original then
+    if draft.id and (cells.records[draft.id] ~= draft.original or draft.surface_index ~= draft.original.surface_index) then
       player.print(Loc("cells-changed"))
       cells.drafts[player.index] = nil
       Cells.open(player)
@@ -1626,6 +1653,7 @@ function Cells.on_click(player, element)
     if not draft.id then cells.next_id = id + 1 end
     cells.records[id] = { id = id, name = name, parent_id = draft.parent_id, surface_index = draft.surface_index, members = members,
       positions = positions, since = draft.original and draft.original.since or game.tick,
+      cross_surface_history = draft.original and draft.original.cross_surface_history,
       power_members = next(power_members) and power_members or nil, type_override = draft.type_override,
       display_item = display_item or false, display_auto = next(power_members) and not draft.display_chosen or nil,
       ports = locked, stops = draft.stops }
@@ -2168,7 +2196,7 @@ function Cells.on_surface_deleted(index)
   local force_data = ForceScope.data()
   if not force_data.production_cells then return end
   -- A spaceship's old surface is deleted after the move; let its cells follow first.
-  Cells.resolve_clones(true)
+  Cells.resolve_clones(index)
   local cells = state()
   for id, record in pairs(cells.records) do
     if record.surface_index == index then
