@@ -11,10 +11,11 @@ Fusion draw and export are estimated from each grid's statistics by equipment
 prototype and quality. The calculation splits each qualifying total among the
 selected reactors or generators in proportion to their rated wattage.
 
-The staged calculation reuses its equipment census to avoid repeated surface
-scans. If another contributor joins the grid between the census and the
-statistics reading, the selection may temporarily be credited with that
-contributor's share. A fresh calculation takes a new census.
+Each staged calculation captures connected equipment and one statistic per
+qualifying grid, prototype and quality in the same tick. The Cells overview
+reuses that snapshot across its cells. The capture checks up to 1,023 fusion
+entities per surface. An incomplete census leaves the grid estimates
+unavailable. A later calculation takes a fresh snapshot.
 
 Native checks on Factorio 2.1.28 used a manual coolant fixture and compared
 aggregate electrical draw and export for one reactor with two generators and

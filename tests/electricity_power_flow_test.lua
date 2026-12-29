@@ -233,11 +233,13 @@ do
 end
 
 do
+  local Fusion = TREQ("scripts.fusion_power")
   local sample_calls, census_calls = 0, 0
+  local output_w = 30e6
   local stats = { valid = true, get_flow_count = function(query)
     sample_calls = sample_calls + 1
     assert(query.sample_index == 1 and query.name.quality == "normal")
-    return (query.category == "output" and 30e6 or 5e6) / 60
+    return (query.category == "output" and output_w or 5e6) / 60
   end }
   local sub = { id = 150, valid = true }
   sub.parent_network = { valid = true, sub_networks = {sub}, statistics = stats }
@@ -260,7 +262,7 @@ do
   sample_surface.find_entities_filtered = function(filter)
     if filter.type == "electric-pole" then return {pole} end
     census_calls = census_calls + 1
-    return census
+    return {table.unpack(census)}
   end
   local original_precision = defines.flow_precision_index
   defines.flow_precision_index = {one_minute = 1}
@@ -283,8 +285,54 @@ do
   foreign.force, foreign.surface, foreign.electric_networks = {index = 2}, sample_surface, {sub}
   census[#census + 1], cache = foreign, {}
   rates = measured(members(first, second))
-  assert(rates.unmeasured == 2 and rates.generated_w == 0 and sample_calls == 2,
+  assert(rates.unmeasured == 2 and rates.generated_w == 0 and sample_calls == 3,
     "Foreign equipment on the same grid must block aggregate attribution")
+
+  local network = sub.parent_network
+  local switched_sub = {id = 151, valid = true, parent_network = network}
+  network.sub_networks[2] = switched_sub
+  local row = {network = network}
+  local by_subnet = {[sub.id] = row, [switched_sub.id] = row}
+  local joined = entity("fusion-generator", "sample-fusion-generator", generator_prototype)
+  joined.surface, joined.force, joined.electric_networks = sample_surface, sample_force, {}
+  local tick = game.tick
+  game.surfaces[sample_surface.index] = sample_surface
+  local function staged_rates()
+    local _, result = Power.step_rates(Power.start_rates(members(first, second), true, nil, nil, nil,
+      sample_force, sample_surface.index, grids, cache, by_subnet), math.huge)
+    return result
+  end
+
+  census, cache, output_w = {first, second}, {}, 30e6
+  local work = Fusion.start_census(sample_surface, sample_force, cache, true, by_subnet)
+  local remaining, done = Fusion.step_census(work, 2)
+  assert(remaining == 0 and not done, "The census must still have staged work after capture")
+  census[3], joined.electric_networks, output_w = joined, {switched_sub}, 40e6
+  game.tick = tick + 12
+  local captured_calls = census_calls
+  close_to(staged_rates().generated_w, 30e6)
+  assert(census_calls == captured_calls, "Resuming a snapshot must not rescan the surface")
+
+  census, cache, joined.electric_networks, output_w = {first, second, joined}, {}, {}, 30e6
+  close_to(staged_rates().generated_w, 30e6)
+  captured_calls = census_calls
+  joined.electric_networks, output_w, game.tick = {switched_sub}, 40e6, tick + 24
+  close_to(staged_rates().generated_w, 30e6)
+  assert(census_calls == captured_calls, "Another staged job must reuse the same census and sample")
+  cache = {}
+  local fresh = staged_rates()
+  assert(fresh.unmeasured == 2 and fresh.generated_w == 0,
+    "A fresh snapshot must reject the now shared aggregate")
+
+  cache = {}
+  work = Fusion.start_census(sample_surface, sample_force, cache, true, by_subnet)
+  remaining, done = Fusion.step_census(work, 2)
+  assert(remaining == 0 and not done)
+  joined.valid, joined.electric_networks, game.tick = false, {}, tick + 36
+  local after_removal = staged_rates()
+  assert(after_removal.unmeasured == 2 and after_removal.generated_w == 0,
+    "A destroyed contributor's share must not be assigned to surviving generators")
+  game.tick, game.surfaces[sample_surface.index] = tick, nil
   defines.flow_precision_index = original_precision
   TREQ("scripts.electricity_balance").on_surface_deleted(sample_surface.index)
 end

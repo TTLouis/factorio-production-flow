@@ -113,35 +113,74 @@ function Fusion.start_census(surface, force, cache, staged, by_subnet)
   if not (precision and surface and surface.valid and surface.find_entities_filtered and force) then return end
   local previous = cache and cache[surface.index]
   if previous and previous.force == force and (staged or previous.tick == game.tick) then return previous end
-  local work = { by_unit = {}, at = 1, groups = {}, surface = surface, force = force,
+  local work = { by_unit = {}, at = 1, surface = surface, force = force,
     tick = game.tick, precision = precision, by_subnet = by_subnet }
   if cache then cache[surface.index] = work end
   return work
 end
 
-local function count_member(work, entity)
+local function scoped_grid(work, scopes, row)
+  local scoped = scopes[row]
+  if scoped ~= nil then return scoped end
+  scoped = not row.shared and row.network and row.network.valid
+  if scoped then
+    for _, sub in ipairs(row.network.sub_networks) do
+      if not sub.valid or work.by_subnet[sub.id] ~= row then scoped = false; break end
+    end
+  end
+  scopes[row] = scoped
+  return scoped
+end
+
+local function capture_member(work, scopes, buckets, groups, entity)
   if not (entity.valid and entity.unit_number and Fusion.is_equipment(entity)) then return end
   local rows, unresolved = {}, false
   for _, sub in ipairs(entity.electric_networks or {}) do
     local row = sub.valid and work.by_subnet[sub.id]
-    if row then rows[row] = true else unresolved = true end
+    if row and row.network == sub.parent_network and scoped_grid(work, scopes, row) then
+      rows[row] = true
+    else
+      unresolved = true
+    end
   end
   local unique = not unresolved and next(rows)
   unique = unique and not next(rows, unique)
   for row in pairs(rows) do
-    if not row.shared and row.network and row.network.valid then
-      local buckets = work.groups[row] or {}
-      work.groups[row] = buckets
-      local key = group_id(entity)
-      local group = buckets[key] or { count = 0, rated_w = 0, network = row.network }
-      buckets[key] = group
-      if not (unique and entity.force == work.force and entity.surface == work.surface) then
-        group.blocked = true
-      else
-        local wattage = rated(entity)
-        group.count, group.rated_w = group.count + 1, group.rated_w + wattage
-        work.by_unit[entity.unit_number] = {group = group, rated_w = wattage}
-      end
+    local by_prototype = buckets[row] or {}
+    buckets[row] = by_prototype
+    local key = group_id(entity)
+    local group = by_prototype[key]
+    if not group then
+      group = { count = 0, rated_w = 0, network = row.network, name = entity.name,
+        quality = quality_name(entity), category = entity.type == GENERATOR and "output" or "input" }
+      by_prototype[key], groups[#groups + 1] = group, group
+    end
+    if not (unique and entity.force == work.force and entity.surface == work.surface) then
+      group.blocked = true
+    else
+      local observations = work.observations
+      observations[#observations + 1] = {unit = entity.unit_number, group = group, rated_w = rated(entity)}
+    end
+  end
+end
+
+local function capture(work)
+  local entities = work.surface.find_entities_filtered { type = { REACTOR, GENERATOR }, limit = CENSUS_LIMIT }
+  work.observations = {}
+  -- An incomplete census cannot rule out other contributors. Freeze the
+  -- connections of at most CENSUS_LIMIT - 1 entities and one sample per
+  -- qualifying group in this callback. A later tick can change either one.
+  if #entities >= CENSUS_LIMIT then return end
+  local scopes, buckets, groups = {}, {}, {}
+  for _, entity in ipairs(entities) do capture_member(work, scopes, buckets, groups, entity) end
+  for _, group in ipairs(groups) do
+    if not group.blocked then
+      local stats = group.network.statistics
+      local value = stats and stats.valid and stats.get_flow_count {
+        category = group.category, name = { name = group.name, quality = group.quality },
+        precision_index = work.precision, sample_index = 1,
+      }
+      group.watts = type(value) == "number" and value >= 0 and value * 60 or false
     end
   end
 end
@@ -149,7 +188,7 @@ end
 function Fusion.step_census(work, limit)
   if not work or work.done then return limit, true end
   if not work.surface.valid then work.done = true; return limit, true end
-  if not work.entities and limit > 0 then
+  if not work.observations and limit > 0 then
     if not work.by_subnet then
       local _
       _, work.by_subnet = ElectricityBalance.networks(work.surface, work.force)
@@ -157,17 +196,20 @@ function Fusion.step_census(work, limit)
       if limit == 0 then return limit, false end
     end
     if not next(work.by_subnet) then work.done = true; return limit, true end
-    work.entities = work.surface.find_entities_filtered { type = { REACTOR, GENERATOR }, limit = CENSUS_LIMIT }
+    capture(work)
+    work.by_subnet = nil
     limit = limit - 1
-    -- An incomplete census cannot rule out other contributors.
-    if #work.entities >= CENSUS_LIMIT then work.at = #work.entities + 1 end
   end
-  while work.entities and work.entities[work.at] and limit > 0 do
-    count_member(work, work.entities[work.at])
+  local observations = work.observations
+  while observations and observations[work.at] and limit > 0 do
+    local observed = observations[work.at]
+    local group = observed.group
+    group.count, group.rated_w = group.count + 1, group.rated_w + observed.rated_w
+    work.by_unit[observed.unit] = observed
     work.at, limit = work.at + 1, limit - 1
   end
-  if work.entities and not work.entities[work.at] then
-    work.done, work.entities, work.groups, work.by_subnet = true, nil, nil, nil
+  if observations and not observations[work.at] then
+    work.done, work.observations = true, nil
   end
   return limit, work.done
 end
@@ -176,7 +218,8 @@ end
 --- contribute to the prototype and quality is in the selected group.
 function Fusion.select(work, selected, entity)
   local known = work and work.by_unit[entity.unit_number]
-  if known and entity.surface == work.surface and entity.force == work.force then
+  if known and entity.surface == work.surface and entity.force == work.force
+    and entity.name == known.group.name and quality_name(entity) == known.group.quality then
     local group = known.group
     selected[group] = (selected[group] or 0) + 1
   end
@@ -185,26 +228,17 @@ end
 function Fusion.reading(work, selected, entity)
   local known = work and work.by_unit[entity.unit_number]
   local group = known and known.group
-  if not (group and not group.blocked and group.count == selected[group] and group.rated_w > 0
-    and entity.surface == work.surface and entity.force == work.force and group.network.valid) then return end
+  if not (group and group.watts and group.count == selected[group] and group.rated_w > 0
+    and group.watts <= group.rated_w * 1.001 and group.network.valid
+    and entity.surface == work.surface and entity.force == work.force
+    and entity.name == group.name and quality_name(entity) == group.quality) then return end
   -- The entity may have switched between networks while the calculation yielded.
   local connected = false
   for _, subnet in ipairs(entity.electric_networks or {}) do
     if not subnet.valid or subnet.parent_network ~= group.network then return end
     connected = true
   end
-  if not connected then return end
-  if group.watts == nil then
-    local stats = group.network.statistics
-    local value = stats and stats.valid and stats.get_flow_count {
-      category = entity.type == GENERATOR and "output" or "input",
-      name = { name = entity.name, quality = quality_name(entity) },
-      precision_index = work.precision, sample_index = 1,
-    }
-    group.watts = type(value) == "number" and value >= 0 and value * 60 <= group.rated_w * 1.001
-      and value * 60 or false
-  end
-  if group.watts then return group.watts * known.rated_w / group.rated_w end
+  if connected then return group.watts * known.rated_w / group.rated_w end
 end
 
 function Fusion.measure(members, cache)
