@@ -89,8 +89,11 @@ electricity, heat and power equipment’s material flows. The inspector uses **F
 and **History** in both modes. Electricity history for a cell follows a connected grid.
 Per-cell material history covers crafting machines only.
 
-![Balance History shows production rates, net rate and chest stock](docs/screenshots/31-balance-history.png)
-![Transfers shows cargo loaded and unloaded by a space platform](docs/screenshots/32-transfers-export.png)
+![Balance Flow traces electronic circuit production and the recipes using the circuits on Nauvis](docs/screenshots/47-balance-circuits.png)
+
+![Grid 22 distributes 1.77 GW from turbines, solar panels and other generators to drills, assemblers and other consumers](docs/screenshots/48-grid-flow.png)
+
+![Measured flow through the Oil Processing cell shows crude oil refining and cracking into heavy oil, light oil and petroleum gas](docs/screenshots/49-oil-processing.png)
 
 ## Install
 
