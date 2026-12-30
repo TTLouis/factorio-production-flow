@@ -449,6 +449,12 @@ For screenshots after a release ships, update the image references in
 enabled. This mode verifies the existing release on both sites and requires
 the live description text and image captions to match before replacing URLs.
 
+For an approved page rewrite, select **Update the summary, description and screenshots**
+on `main` with the existing release tag. Leave **Refresh screenshots** unchecked.
+This mode uses the summary, description and up to 24 unique screenshots from
+`main`. It requires matching published archives on both sites and leaves the
+release, other Portal settings and standalone manual images intact.
+
 Local publishing checks: `python -m unittest discover -s tests -p publish_test.py -v`.
 The tests use synthetic files and mocked APIs, never live credentials. API
 contracts: [initial publication](https://wiki.factorio.com/Mod_publish_API),

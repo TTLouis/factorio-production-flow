@@ -140,11 +140,12 @@ def page(source):
         require((source / "docs/screenshots" / name).is_file(), "Description screenshot is missing")
         if name not in images:
             images.append(name)
-    require(0 < len(images) <= 12, "Expected between one and twelve gallery images")
+    require(0 < len(images) <= 24, "Expected between one and 24 unique gallery images")
     return short, description, images
 
 
-def prepare(source, tag, output, gallery_source=None):
+def prepare(source, tag, output, gallery_source=None, *, page_only=False):
+    require(not page_only or gallery_source is not None, "Page refresh requires a gallery source")
     info = json.loads((source / "mod" / MOD / "info.json").read_text())
     require(tag == "v" + info["version"], "Release tag and source version differ")
     changelog_check = source / "tools/changelog.py"
@@ -168,7 +169,7 @@ def prepare(source, tag, output, gallery_source=None):
         if checksum:
             require(checksum == "sha256:" + digest(archive), "GitHub asset checksum differs")
     else:
-        require(gallery_source is None, "Gallery refresh requires an existing GitHub ZIP")
+        require(gallery_source is None, "Page or gallery refresh requires an existing GitHub ZIP")
         subprocess.run([sys.executable, str(source / "tools/build.py")], check=True)
         shutil.copyfile(source / "dist" / archive.name, archive)
     info = validate_archive(archive, source, tag)
@@ -189,7 +190,7 @@ def prepare(source, tag, output, gallery_source=None):
     if release_notes is not None:
         plan["release_notes"] = release_notes
     if gallery_source is not None:
-        plan["gallery_only"] = True
+        plan["page_only" if page_only else "gallery_only"] = True
     (output / "plan.json").write_text(json.dumps(plan, indent=2), encoding="utf-8")
     print(f"Verified {archive.name}: SHA256 {plan['sha256']}; {len(images)} screenshots; category: {config['category']}; tags: {', '.join(config['tags']) or 'none'}")
 
@@ -278,6 +279,9 @@ def gallery_description(previous, proposed, *, gallery_only=False):
 def deploy(bundle):
     plan = verify_bundle(bundle)
     gallery_only = plan.get("gallery_only") is True
+    page_only = plan.get("page_only") is True
+    require(not (gallery_only and page_only), "Page-only and gallery-only modes are mutually exclusive")
+    refresh_only = gallery_only or page_only
     require(os.getenv("FACTORIO_API_KEY"), "Add the FACTORIO_API_KEY repository secret before publishing")
     remote = release(plan["tag"])
     require(remote["id"] == plan["release_id"], "GitHub release changed after validation")
@@ -291,11 +295,11 @@ def deploy(bundle):
             raw = request(f"https://github.com/{REPOSITORY}/releases/download/{plan['tag']}/{plan['archive']}", binary=True)
             require(hashlib.sha256(raw).hexdigest() == plan["sha256"], "Release asset changed after validation")
     else:
-        require(not gallery_only, "Gallery refresh requires an existing GitHub ZIP")
+        require(not refresh_only, "Page or gallery refresh requires an existing GitHub ZIP")
         path = f"/uploads/repos/{REPOSITORY}/releases/{plan['release_id']}/assets?" + urlencode({"name": plan["archive"]})
         uploaded = github(path, data=(bundle / plan["archive"]).read_bytes(), method="POST", content_type="application/zip")
         require(uploaded.get("state") == "uploaded", "GitHub release asset did not finish uploading")
-    if not gallery_only and "release_notes" in plan:
+    if not refresh_only and "release_notes" in plan:
         notes = plan["release_notes"]
         require(isinstance(notes, str) and notes.strip(), "Generated release notes are empty or invalid")
         if (remote.get("body") or "").replace("\r\n", "\n").strip() != notes:
@@ -306,7 +310,7 @@ def deploy(bundle):
                     "GitHub release notes differ from the canonical changelog")
     state = portal_state()
     if not existing_release(state, plan):
-        require(not gallery_only, "Gallery refresh requires an existing Mod Portal release")
+        require(not refresh_only, "Page or gallery refresh requires an existing Mod Portal release")
         if state and state.get("releases"):
             version = lambda v: tuple(map(int, v.split(".")))
             require(max(version(x["version"]) for x in state["releases"]) < version(plan["version"]), "Refusing to publish an older version")
@@ -326,10 +330,14 @@ def deploy(bundle):
                        and (image["url"] in previous_description
                             or urljoin(PORTAL, image["url"]) in previous_description)}
     desired = []
-    description = gallery_description(previous_description, plan["metadata"]["description"], gallery_only=gallery_only)
+    description = plan["metadata"]["description"]
+    if not page_only:
+        description = gallery_description(previous_description, description, gallery_only=gallery_only)
     unchanged_details = {key: state.get(key) for key in (
         "title", "summary", "category", "tags", "license", "homepage", "source_url", "faq", "deprecated"
-    )} if gallery_only else {}
+    )} if refresh_only else {}
+    if page_only:
+        del unchanged_details["summary"]
     for entry in plan["gallery"]:
         image = current.get(entry["sha1"])
         if not image:
@@ -345,7 +353,9 @@ def deploy(bundle):
     edited = portal_post("/api/v2/mods/images/edit", {"mod": MOD, "images": ",".join(desired)})
     require(edited.get("success") is True, "Portal did not confirm gallery ordering")
     fields = {"mod": MOD, "description": description}
-    if not gallery_only:
+    if page_only:
+        fields["summary"] = plan["metadata"]["summary"]
+    elif not gallery_only:
         fields = dict(plan["metadata"], **fields)
     edited = portal_post("/api/v2/mods/edit_details", fields)
     require(edited.get("success") is True, "Portal did not confirm the page update")
@@ -354,13 +364,19 @@ def deploy(bundle):
                 and final.get("description", "").replace("\r\n", "\n").strip() == description.replace("\r\n", "\n").strip()
                 and set(desired).issubset({x["id"] for x in final.get("images", [])})):
             return False
-        if gallery_only:
+        if page_only and (final.get("summary") != fields["summary"]
+                          or [x["id"] for x in final.get("images", [])] != desired):
+            return False
+        if refresh_only:
             return all(final.get(key) == value for key, value in unchanged_details.items())
         return (set(plan["metadata"]["tags"]) == set(final.get("tags", []))
                 and final.get("category") == plan["metadata"]["category"]
                 and final.get("summary") == plan["metadata"]["summary"])
     wait_for_portal(complete, "Portal release, description, category, tags or gallery did not finish updating")
     url = f"{PORTAL}/mod/{MOD}"
+    if page_only:
+        print(f"Refreshed and verified the page summary, description and gallery at {url}")
+        return
     if gallery_only:
         print(f"Refreshed and verified the screenshot gallery at {url}")
         return
@@ -380,6 +396,7 @@ def main():
     stage.add_argument("--source", type=Path, required=True)
     stage.add_argument("--output", type=Path, required=True)
     stage.add_argument("--gallery-source", type=Path, help="Use screenshots and matching description from this checkout")
+    stage.add_argument("--page-only", action="store_true", help="Allow page copy changes from the gallery source")
     publish = commands.add_parser("deploy")
     publish.add_argument("--bundle", type=Path, required=True)
     args = parser.parse_args()
@@ -387,7 +404,7 @@ def main():
     if args.command == "resolve":
         resolve(args.tag)
     elif args.command == "prepare":
-        prepare(args.source.resolve(), args.tag, args.output.resolve(), args.gallery_source)
+        prepare(args.source.resolve(), args.tag, args.output.resolve(), args.gallery_source, page_only=args.page_only)
     else:
         deploy(args.bundle.resolve())
 

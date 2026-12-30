@@ -44,16 +44,36 @@ class ReleaseTests(unittest.TestCase):
         self.remote = {"id": 123, "tag_name": "v0.1.1", "draft": False,
                        "assets": [{"name": self.archive.name, "state": "uploaded", "digest": "sha256:" + P.digest(self.archive)}]}
 
-    def bundle(self, gallery_source=None):
+    def bundle(self, gallery_source=None, *, page_only=False):
         output = self.root / "bundle"
         with patch.object(P, "release", return_value=self.remote), patch.object(P, "request", return_value=self.archive.read_bytes()):
-            P.prepare(self.root, "v0.1.1", output, gallery_source)
+            P.prepare(self.root, "v0.1.1", output, gallery_source, page_only=page_only)
         return output
 
     def test_valid_archive_and_page(self):
         self.assertEqual(P.validate_archive(self.archive, self.root, "v0.1.1")["version"], "0.1.1")
         summary, text, images = P.page(self.root)
         self.assertEqual((summary, text, images), ("Short summary", self.description, ["test.png"]))
+
+    def test_gallery_limit_counts_unique_images(self):
+        page = self.root / "docs/mod-portal.md"
+        screenshots = self.root / "docs/screenshots"
+        original = page.read_text(encoding="utf-8")
+        png = (screenshots / "test.png").read_bytes()
+        names = [f"gallery-{index}.png" for index in range(1, 25)]
+        prefix = f"https://raw.githubusercontent.com/{P.REPOSITORY}/main/docs/screenshots/"
+        for name in names:
+            (screenshots / name).write_bytes(png)
+        references = [f"![Gallery image]({prefix}{name})\n" for name in names]
+        duplicate = f"![Repeated image]({prefix}test.png)\n"
+        full_gallery = original + "\n" + duplicate + "".join(references[:-1])
+        page.write_text(full_gallery, encoding="utf-8")
+
+        self.assertEqual(P.page(self.root)[2], ["test.png", *names[:-1]])
+
+        page.write_text(full_gallery + references[-1], encoding="utf-8")
+        with self.assertRaisesRegex(P.PublishError, "24 unique gallery images"):
+            P.page(self.root)
 
     def test_reject_tag_mismatch(self):
         with self.assertRaisesRegex(P.PublishError, "version differ"):
@@ -305,6 +325,41 @@ class ReleaseTests(unittest.TestCase):
             self.deploy(bundle, fake)
         self.assertEqual(fake.calls, [])
 
+    def test_page_only_updates_approved_copy_and_ordered_gallery(self):
+        bundle = self.bundle(self.root, page_only=True)
+        plan = P.verify_bundle(bundle)
+        self.assertTrue(plan["page_only"])
+        self.assertNotIn("gallery_only", plan)
+        fake = FakePortal(plan)
+        releases = [{"version": plan["version"], "sha1": plan["sha1"]}]
+        fake.state = {"releases": copy.deepcopy(releases), "description": "Old wording.\n\n![Old caption](/old.png)",
+                      "summary": "Old summary", "tags": ["manual"], "title": "Live title",
+                      "images": [{"id": "old", "url": "/old.png"}, {"id": "manual", "url": "/manual.png"}]}
+        with patch.object(P, "github") as github:
+            self.deploy(bundle, fake)
+        github.assert_not_called()
+        self.assertEqual(fake.uploads, 0)
+        self.assertEqual(fake.state["releases"], releases)
+        self.assertEqual(fake.order, [plan["gallery"][0]["sha1"], "manual"])
+        self.assertEqual(fake.details_fields, {
+            "mod": P.MOD, "summary": "Short summary",
+            "description": "Approved description.\n\n![Test](https://cdn.example/test.png)",
+        })
+        self.assertEqual(fake.state["title"], "Live title")
+        self.assertEqual(fake.state["tags"], ["manual"])
+
+    def test_page_only_requires_existing_release_and_exclusive_mode(self):
+        bundle = self.bundle(self.root, page_only=True)
+        plan = P.verify_bundle(bundle)
+        fake = FakePortal(plan)
+        with self.assertRaisesRegex(P.PublishError, "existing Mod Portal release"):
+            self.deploy(bundle, fake)
+        plan["gallery_only"] = True
+        (bundle / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        with self.assertRaisesRegex(P.PublishError, "mutually exclusive"):
+            self.deploy(bundle, fake)
+        self.assertEqual(fake.calls, [])
+
 
 class FakePortal:
     def __init__(self, plan):
@@ -340,6 +395,7 @@ class FakePortal:
         if path.endswith("edit_details"):
             if self.fail_details:
                 raise P.PublishError("Simulated interrupted page update")
+            self.details_fields = fields
             self.state.update(fields)
             return {"success": True}
         raise AssertionError(f"Unexpected portal operation: {path}")

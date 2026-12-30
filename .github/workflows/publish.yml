@@ -17,6 +17,10 @@ on:
         description: Refresh screenshots for an existing release using the description on main
         type: boolean
         default: false
+      page_only:
+        description: Update the summary, description and screenshots from main for an existing release
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,9 +76,15 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ steps.release.outputs.tag }}
           GALLERY_ONLY: ${{ inputs.gallery_only }}
+          PAGE_ONLY: ${{ inputs.page_only }}
         run: |
           set --
-          if [ "$GALLERY_ONLY" = true ]; then
+          if [ "$PAGE_ONLY" = true ] && [ "$GALLERY_ONLY" = true ]; then
+            printf '%s\n' 'Page-only and gallery-only modes are mutually exclusive' >&2
+            exit 1
+          elif [ "$PAGE_ONLY" = true ]; then
+            set -- --gallery-source automation --page-only
+          elif [ "$GALLERY_ONLY" = true ]; then
             set -- --gallery-source automation
           fi
           python automation/tools/publish.py prepare --tag "$RELEASE_TAG" --source release-source --output verified-release "$@"
@@ -109,7 +119,7 @@ jobs:
         with:
           name: verified-release
           path: verified-release
-      - name: Publish exact GitHub archive, description, tags and gallery
+      - name: Deploy validated Mod Portal changes
         env:
           GITHUB_TOKEN: ${{ github.token }}
           FACTORIO_API_KEY: ${{ secrets.FACTORIO_API_KEY }}
