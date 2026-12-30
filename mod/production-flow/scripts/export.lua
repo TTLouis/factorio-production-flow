@@ -1,3 +1,4 @@
+local Themes = require("shared.export_themes")
 -- Exports of the open view: the whole chart as a PNG or a SankeyMATIC diagram,
 -- and its data as CSV or JSON.
 --
@@ -9,7 +10,7 @@
 -- below the live charts and visible only to the exporting player. The engine
 -- draws them without generating or charting any chunks there, so exporting never
 -- grows the save. A job in storage carries the work across ticks:
---   layout -> translate -> paint -> hold (until the screenshot is taken)
+--   layout -> collect -> translate -> finish -> paint -> capture -> hold
 local ForceScope = require("scripts.force_scope")
 local Loc = require("scripts.locale")
 local SK = require("scripts.sankey_ui")
@@ -17,6 +18,7 @@ local View = require("scripts.view")
 local CellsUI = require("scripts.cells_ui")
 local Canvas = require("scripts.canvas")
 local Geometry = require("scripts.ribbon_geometry")
+local RecipeDetails = require("scripts.recipe_details")
 local Scene = require("scripts.export_scene")
 local Csv = require("scripts.export_csv")
 local Json = require("scripts.export_json")
@@ -49,7 +51,8 @@ local TRANSLATION_TICKS = 1800
 -- A client that is catching up takes its screenshot late, so the drawing stays
 -- for a second. Leave enough lifetime for the paint, hold and cleanup batches.
 local HOLD_TICKS, LIFETIME_TICKS = 60, 3600
-local ZOOM = 2
+local ZOOM, MIN_ZOOM = 2, 1
+local COLLECT_PER_TICK, TRANSLATE_PER_TICK, FINISH_PER_TICK = 48, 256, 48
 -- Engine limits: 16384 px per side, or 8192 px with antialiasing. Antialiased
 -- images render at twice their size, so large ones use the plain mode.
 local SMOOTH_SIDE, MAX_SIDE, MAX_PIXELS = 4096, 16384, 2 ^ 26
@@ -178,6 +181,19 @@ function Export.options(us)
   return rows
 end
 
+Export.THEMES = Themes.IDS
+
+function Export.png_theme(index)
+  return Themes.resolve(storage.export_png_themes and storage.export_png_themes[index]).id
+end
+
+function Export.set_png_theme(index, id)
+  local themes = storage.export_png_themes or {}
+  local selected = Themes.resolve(id).id
+  themes[index] = selected ~= Themes.DEFAULT and selected or nil
+  storage.export_png_themes = next(themes) and themes or nil
+end
+
 function Export.png_style(index)
   return storage.export_png_styles and storage.export_png_styles[index] or Export.STYLES[1]
 end
@@ -299,6 +315,13 @@ local function retire(index, objects)
   end
 end
 
+local function destroy_drawing(id)
+  -- Configuration changes may retire handles saved by the previous release.
+  local object = id
+  if type(id) == "number" then object = rendering.get_object_by_id(id) end
+  if object and object.valid then object.destroy() end
+end
+
 local function drain_player_retired(index, limit)
   local retired = storage.export_retired
   local list = retired and retired[index]
@@ -306,8 +329,7 @@ local function drain_player_retired(index, limit)
   local last = #list
   local stop = limit >= last and 1 or last - limit + 1
   for i = last, stop, -1 do
-    local object = list[i]
-    if object.valid then object.destroy() end
+    destroy_drawing(list[i])
     list[i] = nil
   end
   local removed = last - stop + 1
@@ -355,9 +377,7 @@ end
 function Export.cancel_all()
   for _, jobs in pairs(storage.exports or {}) do
     for _, job in pairs(jobs) do
-      for _, object in ipairs(job.objects or {}) do
-        if object.valid then object.destroy() end
-      end
+      for _, id in ipairs(job.objects or {}) do destroy_drawing(id) end
     end
   end
   storage.exports = nil
@@ -382,14 +402,23 @@ function Export.on_surface_deleted(surface_index)
   cancel_matching(function(job) return job.source_surface == surface_index end)
 end
 
-local function translate(player, job, strings)
-  job.phase, job.deadline = "translate", game.tick + TRANSLATION_TICKS
+local function translate(job, strings)
+  job.phase, job.strings, job.submit = "translate", strings, 1
   job.translated, job.pending, job.waiting = {}, {}, 0
-  if #strings == 0 then return end
-  for i, id in ipairs(player.request_translations(strings) or {}) do
-    job.pending[id] = i
-    job.waiting = job.waiting + 1
+end
+
+local function submit_translations(player, job)
+  local batch = {}
+  local last = math.min(#job.strings, job.submit + (game.tick_paused and #job.strings or TRANSLATE_PER_TICK) - 1)
+  for i = job.submit, last do batch[#batch + 1] = job.strings[i] end
+  if #batch > 0 then
+    for i, id in pairs(player.request_translations(batch) or {}) do
+      job.pending[id] = job.submit + i - 1
+      job.waiting = job.waiting + 1
+    end
   end
+  job.submit = last + 1
+  if last == #job.strings then job.deadline = game.tick + TRANSLATION_TICKS end
 end
 
 -- Fit the whole chart into one image. Zoom only drops below 2 for charts that
@@ -400,14 +429,37 @@ function Export.resolution(w, h)
   return { math.max(1, width), math.max(1, height) }, zoom, width <= SMOOTH_SIDE and height <= SMOOTH_SIDE
 end
 
+-- Tiles are row-major and share exact edges at one output pixel per layout pixel.
+function Export.tiles(w, h)
+  if w * MIN_ZOOM <= MAX_SIDE and h * MIN_ZOOM <= MAX_SIDE and w * h * MIN_ZOOM ^ 2 <= MAX_PIXELS then
+    local resolution, zoom, anti_alias = Export.resolution(w, h)
+    return { { x = 0, y = 0, w = w, h = h, resolution = resolution, zoom = zoom, anti_alias = anti_alias } }
+  end
+  local tiles = {}
+  local tile_w = math.min(MAX_SIDE, w)
+  local tile_h = math.min(MAX_SIDE, math.floor(MAX_PIXELS / (tile_w * MIN_ZOOM ^ 2)))
+  for y = 0, h - 1, tile_h do
+    for x = 0, w - 1, tile_w do
+      local width, height = math.min(tile_w, w - x), math.min(tile_h, h - y)
+      tiles[#tiles + 1] = { x = x, y = y, w = width, h = height, resolution = { width * MIN_ZOOM, height * MIN_ZOOM },
+        zoom = MIN_ZOOM, anti_alias = width <= SMOOTH_SIDE and height <= SMOOTH_SIDE }
+    end
+  end
+  return tiles
+end
+
 -- Shapes lie on the ground layer, so icons and then text draw above them.
 local function paint(player, job, limit)
   local scene, surface = job.scene, Canvas.surface()
   local players = { player.index }
   local shapes, sprites, texts = scene.shapes, scene.sprites, scene.texts
+  local count = #shapes + #sprites + #texts
+  job.tiles = job.tiles or Export.tiles(scene.w, scene.h)
+  job.ttl = job.ttl or math.max(LIFETIME_TICKS,
+    math.ceil(count / PAINT_PER_TICK) + #job.tiles + HOLD_TICKS + math.ceil(count / DESTROY_PER_TICK) + 1)
   local function at(x, y) return { (x - scene.x) * PX, Export.ORIGIN_Y + (y - scene.y) * PX } end
-  local function keep(object) if object then job.objects[#job.objects + 1] = object end end
-  local last = math.min(job.next + limit - 1, #shapes + #sprites + #texts)
+  local function keep(object) if object then job.objects[#job.objects + 1] = object.id end end
+  local last = math.min(job.next + limit - 1, count)
   for i = job.next, last do
     local shape, sprite = shapes[i], sprites[i - #shapes]
     if shape and shape.pieces then
@@ -415,45 +467,53 @@ local function paint(player, job, limit)
       for j, point in ipairs(Geometry.mesh(shape.pieces)) do vertices[j] = at(point[1], point[2]) end
       if #vertices >= 3 then
         keep(rendering.draw_polygon { surface = surface, players = players, vertices = vertices, color = shape.color,
-          draw_on_ground = true, time_to_live = LIFETIME_TICKS })
+          draw_on_ground = true, time_to_live = job.ttl })
       end
     elseif shape then
       keep(rendering.draw_rectangle { surface = surface, players = players, filled = true, color = shape.color,
         left_top = at(shape.x, shape.y), right_bottom = at(shape.x + shape.w, shape.y + shape.h),
-        draw_on_ground = true, time_to_live = LIFETIME_TICKS })
+        draw_on_ground = true, time_to_live = job.ttl })
     elseif sprite then
       keep(rendering.draw_sprite { surface = surface, players = players, sprite = sprite.sprite, target = at(sprite.x, sprite.y),
-        sprite_width = sprite.size * PX, sprite_height = sprite.size * PX, time_to_live = LIFETIME_TICKS })
+        sprite_width = sprite.size * PX, sprite_height = sprite.size * PX, time_to_live = job.ttl })
     else
       local text = texts[i - #shapes - #sprites]
       keep(rendering.draw_text { surface = surface, players = players, text = text.text, target = at(text.x, text.y),
         color = text.color, font = text.font, scale = text.size / Scene.FONTS[text.font], alignment = text.align or "left",
-        vertical_alignment = "middle", use_rich_text = not text.literal, time_to_live = LIFETIME_TICKS })
+        vertical_alignment = "middle", use_rich_text = not text.literal, time_to_live = job.ttl })
     end
   end
   job.next = last + 1
-  return job.next > #shapes + #sprites + #texts
+  return job.next > count
 end
 
 local function capture(player, job)
-  local scene = job.scene
-  local resolution, zoom, smooth = Export.resolution(scene.w, scene.h)
-  game.take_screenshot { by_player = player, surface = Canvas.surface(), resolution = resolution, zoom = zoom,
-    position = { scene.w / 2 * PX, Export.ORIGIN_Y + scene.h / 2 * PX }, path = job.path,
+  local i = job.tile or 1
+  local tile, total = job.tiles[i], #job.tiles
+  local base = job.path:sub(1, -5)
+  local path = total == 1 and job.path or base .. "_part" .. i .. ".png"
+  game.take_screenshot { by_player = player, surface = Canvas.surface(), resolution = tile.resolution, zoom = tile.zoom,
+    position = { (tile.x + tile.w / 2) * PX, Export.ORIGIN_Y + (tile.y + tile.h / 2) * PX }, path = path,
     show_gui = false, show_entity_info = false, show_cursor_building_preview = false, hide_clouds = true, hide_fog = true,
-    anti_alias = smooth, daytime = 0, force_render = true }
-  job.scene, job.phase, job.release = nil, "hold", game.tick + HOLD_TICKS
-  report(player, job.path)
+    anti_alias = tile.anti_alias, daytime = 0, force_render = true }
+  if i < total then
+    job.tile = i + 1
+  else
+    job.tiles, job.phase, job.release = nil, "hold", game.tick + HOLD_TICKS
+    if total == 1 then report(player, path)
+    else message(player, Loc("export-saved-parts", total, "script-output/" .. base .. "_part1.png", "script-output/" .. path)) end
+  end
 end
 
 local function begin_scene(player, job)
   local setting = player.mod_settings["ssk-return-direction-markers"]
   local scene = Scene.build(job.layout, job.chart, job.title, job.subtitle, setting and setting.value, job.style,
-    watermark_caption(job.watermark))
+    watermark_caption(job.watermark), job.theme, not game.tick_paused)
   job.layout, job.chart, job.request, job.watermark = nil, nil, nil, nil
   if not scene then return false end
   job.scene = scene
-  translate(player, job, Scene.strings(scene))
+  if scene.collection then job.phase = "collect"
+  else translate(job, Scene.strings(scene)) end
   return true
 end
 
@@ -467,7 +527,13 @@ end
 local function step(player, job)
   if job.phase == "layout" then
     if View.step_layout(job.layout, job.chart, job.request) then return not begin_scene(player, job) end
+  elseif job.phase == "collect" then
+    if Scene.collect_step(job.scene, COLLECT_PER_TICK) then translate(job, Scene.strings(job.scene)) end
   elseif job.phase == "translate" then
+    if not job.deadline then
+      submit_translations(player, job)
+      return false
+    end
     if job.waiting > 0 and game.tick < job.deadline then return false end
     if job.data then
       local notes, first = {}, job.first_note or 0
@@ -482,11 +548,22 @@ local function step(player, job)
       end
       return true
     end
-    job.scene = Scene.finish(job.scene, job.translated)
-    job.pending, job.translated = nil, nil
-    job.phase, job.next, job.objects = "paint", 1, {}
+    job.finish = Scene.begin_finish(job.scene, job.translated, job.strings)
+    job.scene, job.pending, job.translated, job.strings = nil, nil, nil, nil
+    job.phase = "finish"
+  elseif job.phase == "finish" then
+    job.scene = Scene.finish_step(job.finish, FINISH_PER_TICK)
+    if job.scene then
+      job.finish = nil
+      job.phase, job.next, job.objects = "paint", 1, {}
+    end
   elseif job.phase == "paint" then
-    if not waiting_for_canvas(player.index, job) and paint(player, job, PAINT_PER_TICK) then capture(player, job) end
+    if not waiting_for_canvas(player.index, job) and paint(player, job, PAINT_PER_TICK) then
+      job.scene, job.phase = nil, "capture"
+      capture(player, job)
+    end
+  elseif job.phase == "capture" then
+    capture(player, job)
   elseif job.phase == "hold" then
     return game.tick >= job.release
   end
@@ -528,7 +605,7 @@ local function finish_paused(index, format)
   while game.tick_paused do
     local jobs = storage.exports and storage.exports[index]
     local job = jobs and jobs[format]
-    if not job or job.phase == "hold" or (job.phase == "translate" and job.waiting > 0) then return end
+    if not job or job.phase == "hold" or (job.phase == "translate" and job.deadline and job.waiting > 0) then return end
     if waiting_for_canvas(index, job) then drain_player_retired(index, math.huge) end
     advance(index, format)
   end
@@ -612,7 +689,7 @@ local function run_table(player, us, source, format, job, names)
   end
   if format == "json" or format == "sankeymatic" then data.watermark = job.watermark end
   job.watermark = nil
-  translate(player, job, strings)
+  translate(job, strings)
   return true
 end
 
@@ -623,6 +700,15 @@ local function run_image(player, us, job, names)
   job.layout, job.chart, job.path = L, chart, Export.path(us, nil, "png", names)
   job.source_surface = us.sidx
   job.style = Export.png_style(player.index)
+  job.theme = Export.png_theme(player.index)
+  if L.details then
+    if job.style ~= "compact" then
+      RecipeDetails.snapshot_machines(L.details)
+      L.details.members = nil
+    else
+      L.details = nil
+    end
+  end
   job.title, job.subtitle = show_title(us), show_subtitle(us, chart.basis, chart.recorded_seconds)
   if defer and defer.request then
     job.phase, job.request = "layout", defer.request

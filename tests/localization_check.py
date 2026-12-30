@@ -150,6 +150,10 @@ def raw_text_errors(source, name="source"):
             continue  # Stable generator metadata.
         if name.endswith("export_sankeymatic.lua") and value == "Generated from Production Flow by TTLouis":
             continue  # Credit for files exported without a translation response.
+        if name.endswith("export_scene.lua") and value in (
+            "R__1__", "__1__ (Recipe)", "__1__ Recipes (__2__)", "Generated from Production Flow by TTLouis",
+        ):
+            continue  # Measurable PNG captions used only when translation is unavailable.
         visible = re.sub(r'%%|%[-+ #0]*\d*(?:\.\d+)?[cdiouxXeEfgGqs]', '', value)
         visible = re.sub(r"\[[^\]]*\]", "", visible)
         if re.search(r"[A-Z]|[a-z][ ,:;\n][a-zA-Z]", visible):

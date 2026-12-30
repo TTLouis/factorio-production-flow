@@ -558,15 +558,21 @@ format. `scripts/export.lua` runs them:
     columns and heights from the chart's tiers and links.
   - `tier_legend` draws the compact chart with recipe badges (`R1`, `R2`, …)
     and lists the cards under each tier. `Cards.widen` copies the layout and
-    adds room between columns whose cards need it, so ribbons keep their shape.
+    reserves width for full badge rows and cards, so ribbons keep their shape.
+  The **PNG theme** is independent of style and stored per player in
+  `storage.export_png_themes`. `shared/export_themes.lua` defines Factorio Dark,
+  Paper Light, Print, Blueprint, High Contrast, Industrial and Slate. Factorio Dark matches the
+  in-game chart palette. Print has no card shadows. Blueprint draws a bounded
+  drafting grid with at most 80 lines in each direction.
 - **Tooltip cards:** `scripts/export_cards.lua` holds the contents, the look and
   both layouts. `Cards.collect` turns a chart into plain rows of text, icons and
   rates. The job keeps those rows, sends each distinct caption for translation
   once, and computes positions when the names arrive, because card widths depend
   on them. Neither layout changes the chart it reads. A recipe with one product
-  has no node of its own, so its card goes with that product. "Made in" lists
+  has no node of its own, so its card goes with that product. Recipe, machine,
+  group-member, and cell input/output lists are uncapped. "Made in" lists
   the machines running the recipe on the surface or in the cell; without any, it
-  lists up to four that could craft it.
+  lists every prototype that could craft it.
 - **CSV:** `scripts/export_csv.lua` builds the table. Names are translated for
   the exporting player first, then the file is written in one call with
   `for_player`. The two formats below write the same tables the same way.
@@ -591,7 +597,16 @@ configuration or deleting the chart surface drops the job and its drawing.
 
 Factorio limits a screenshot to 16384 px per side, or 8192 px with
 antialiasing. Exports use zoom 2 with antialiasing up to 4096 px per side.
-Larger charts drop antialiasing first and then zoom.
+Larger charts drop antialiasing first and then zoom. When a chart would need
+zoom below 1, the export captures one tile per tick at zoom 1, keeping each
+tile within 16384 pixels per side and 64 Mi pixels total. Files are numbered
+`_part1.png`, `_part2.png` and so on in row-major order. The drawing stays
+alive through the last tile and the normal hold period.
+
+During gameplay, detailed exports budget card collection at 48 steps per tick,
+translation submission at 256 captions per tick, and scene finishing at 48 card-title, card-row
+or chart-label operations per tick. Missing translations are fitted using measurable
+fallback text. Paused exports advance synchronously while they can make progress.
 
 `tests/export_test.lua` covers the rules offline. For a native check, run:
 

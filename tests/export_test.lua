@@ -252,17 +252,25 @@ return function(handlers)
     connected = player.connected, writes = WRITES, write = helpers.write_file, shot = game.take_screenshot, sprite = rendering.draw_sprite,
     rect = rendering.draw_rectangle, polygon = rendering.draw_polygon, text = rendering.draw_text, get_player = game.get_player,
     renderer = settings.startup["ssk-chart-renderer"].value, rates = Sampler.rates, sources = Sampler.history_sources,
-    save_names = storage.export_save_names, watermarks = storage.export_watermarks }
-  storage.export_watermarks = nil
+    save_names = storage.export_save_names, watermarks = storage.export_watermarks, themes = storage.export_png_themes }
+  storage.export_watermarks, storage.export_png_themes = nil, nil
   local surface_valid = player.surface.valid
   player.surface.valid = true
   WRITES = {}
   settings.startup["ssk-chart-renderer"].value = "gui"
   local drawn, shots, files, printed, requests, next_id, translate = {}, {}, {}, {}, {}, 1000, true
+  local render_by_id, get_render, render_id = {}, rendering.get_object_by_id, 0
+  rendering.get_object_by_id = function(id) return render_by_id[id] end
+  local function track(object)
+    render_id = render_id + 1
+    object.id = render_id
+    render_by_id[render_id] = object
+    return object
+  end
   local long_translation
   for kind, original in pairs({ rectangle = saved.rect, polygon = saved.polygon, text = saved.text }) do
     rendering["draw_" .. kind] = function(args)
-      local object = original(args)
+      local object = track(original(args))
       drawn[#drawn + 1] = { kind = kind, args = args, object = object }
       return object
     end
@@ -271,12 +279,12 @@ return function(handlers)
     local object = { valid = true, k = "sprite", a = args }
     object.destroy = function() object.valid = false end
     drawn[#drawn + 1] = { kind = "sprite", args = args, object = object }
-    return object
+    return track(object)
   end
   game.take_screenshot = function(args)
     local index = args.by_player.index
     local job = storage.exports[index].png
-    for _, object in ipairs(job.objects) do assert(object.valid, "The drawing must exist when the image is taken") end
+    for _, id in ipairs(job.objects) do assert(render_by_id[id].valid, "The drawing must exist when the image is taken") end
     assert(not (storage.export_retired and storage.export_retired[index]), "A screenshot must exclude that player's retired drawings")
     shots[#shots + 1] = args
   end
@@ -293,7 +301,8 @@ return function(handlers)
     local pending = requests
     requests = {}
     if not translate then return end
-    for _, request in ipairs(pending) do
+    for i, request in ipairs(pending) do
+      if translate == "partial" and i > 1 then break end
       local result = long_translation or LOC(request.text)
       long_translation = nil
       handlers.on_string_translated { player_index = request.player_index or 1, id = request.id, translated = true, result = result, localised_string = request.text }
@@ -418,7 +427,7 @@ return function(handlers)
         and entries.style.bottom_margin >= 0 and panel.inner.status.style.top_margin >= 0)
       assert(panel.style.height <= window().style.height - 48 and panel.inner.horizontal_scroll_policy == "never")
       assert(136 + 8 + entries.file_name.field.style.width + 4 + 28 <= content_w, "Both filename controls fit")
-      assert(136 + 8 + entries.png_style.style.width <= content_w and #entries.children == 8, "The style control fits beside its label")
+      assert(136 + 8 + entries.png_style.style.width <= content_w and #entries.children == 10 and entries.png_theme.style.width == entries.png_style.style.width, "The style control fits beside its label")
       for _, group in ipairs(panel.inner.rows.children) do
         local actions = group.children[2]
         local used = actions.style.horizontal_spacing
@@ -440,7 +449,8 @@ return function(handlers)
     local kind = type(value)
     assert(kind == "number" or kind == "string" or kind == "boolean" or kind == "table", "Unsavable " .. kind .. " at " .. path)
     assert(kind ~= "table" or value.object_name ~= "LuaEntity", "Live entity at " .. path)
-    if kind ~= "table" or seen[value] or value.valid ~= nil and value.destroy then return end
+    if kind ~= "table" or seen[value] then return end
+    assert(not getmetatable(value), "Metatable at " .. path)
     seen[value] = true
     for key, field in pairs(value) do assert_saved(key, path, seen); assert_saved(field, path .. "." .. tostring(key), seen) end
   end
@@ -521,7 +531,7 @@ return function(handlers)
     Scene.build = build
     local shot = assert(shots[1])
     local half_w, half_h = shot.resolution[1] / shot.zoom * PX / 2, shot.resolution[2] / shot.zoom * PX / 2
-    assert(2 * half_w / PX > 16384)
+    assert(#shots == 2 and 2 * half_w / PX == 16384)
     for _, band in ipairs({ first, second }) do
       assert(shot.position[1] + half_w > band.left_top[1] and shot.position[1] - half_w < band.right_bottom[1])
       assert(shot.position[2] - half_h > band.right_bottom[2] and drawn[1].args.left_top[2] > band.right_bottom[2],
@@ -533,24 +543,6 @@ return function(handlers)
   -- PNG styles ---------------------------------------------------------------
   do
     local Cards, RecipeDetails, View = TREQ("scripts.export_cards"), TREQ("scripts.recipe_details"), TREQ("scripts.view")
-    local palette = TREQ("shared.palette")
-    -- Header text stays readable on every chart colour.
-    local function luminance(c)
-      local function linear(v) return v <= 0.03928 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4 end
-      return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
-    end
-    local colors = 0
-    for index = 1, 64 do
-      if palette.colors and not palette.colors[index] then break end
-      local good, rgb = pcall(palette.rgb, index)
-      if not good or not rgb then break end
-      colors = colors + 1
-      local contrast = (luminance(Cards.header_color(index)) + 0.05) / (luminance(Cards.TITLE_COLOR) + 0.05)
-      assert(contrast >= 7, "Colour " .. index .. " gives a header contrast of " .. contrast)
-    end
-    assert(colors >= 13, "Every palette colour is checked, saw " .. colors)
-    assert((luminance(Cards.header_color(palette.GREY)) + 0.05) / (luminance(Cards.TITLE_COLOR) + 0.05) >= 7)
-
     -- The control.
     local function picker() return find(window().ssk_export, function(e) return e.tags.ssk_ui == "export_png_style" end) end
     local function choose(style)
@@ -561,21 +553,61 @@ return function(handlers)
     open("sankey"); click(bar_button())
     assert(picker().type == "drop-down" and picker().enabled and #picker().items == 3 and picker().selected_index == 1 and storage.export_png_styles == nil,
       "Compact is the default")
+    local function theme_picker() return window().ssk_export.inner.names.png_theme end
+    assert(theme_picker().type == "drop-down" and theme_picker().enabled and #theme_picker().items == 7
+      and theme_picker().selected_index == 1 and Export.png_theme(1) == "dark")
+    assert(theme_picker().items[3][1] == "production-flow.export-theme-print")
+    theme_picker().selected_index = 3
+    assert(UI.on_selection { player_index = 1, element = theme_picker() })
+    assert(Export.png_theme(1) == "print" and storage.export_png_themes[1] == "print")
+    theme_picker().selected_index = 4
+    assert(UI.on_selection { player_index = 1, element = theme_picker() })
+    assert(Export.png_theme(1) == "blueprint" and storage.export_png_themes[1] == "blueprint")
+    Export.set_png_theme(2, "slate")
+    Export.set_png_theme(1, "invalid")
+    UI.refresh(player)
+    assert(theme_picker().selected_index == 1 and Export.png_theme(1) == "dark" and Export.png_theme(2) == "slate")
+    storage.export_png_themes[1] = "old-invalid-value"
+    assert(Export.png_theme(1) == "dark")
+    Export.set_png_theme(2, nil)
+    Export.set_png_theme(1, "blueprint")
+    clear(); click(option("chart", "png"))
+    local job = assert(storage.exports[1].png)
+    assert(job.theme == "blueprint")
+    Export.set_png_theme(1, "light")
+    local saw_scene = false
+    while #shots == 0 do
+      if job.scene then
+        assert(job.scene.theme == "blueprint")
+        saw_scene = true
+      end
+      assert(job.theme == "blueprint" and game.tick - job.tick < 400)
+      assert_saved(storage.exports, "exports", {})
+      tick()
+    end
+    assert(saw_scene and drawn[1].args.color == TREQ("shared.export_themes").resolve("blueprint").background)
+    settle()
+    Export.set_png_theme(1, "blueprint")
     choose("cards")
     assert(storage.export_png_styles[1] == "cards")
     click(bar_button()); click(bar_button())
-    assert(picker().selected_index == 2, "The style persists")
+    assert(picker().selected_index == 2 and theme_picker().selected_index == 4, "Both settings persist")
     open("balance", { pick = "item/iron-plate", bal_mode = "history" }); click(bar_button())
     assert(not picker().enabled and LOC(picker().tooltip) == LOC({ "production-flow.export-no-chart" }) and picker().selected_index == 2,
       "A view without a chart keeps the control, disabled")
+    assert(not theme_picker().enabled and theme_picker().selected_index == 4
+      and LOC(theme_picker().tooltip) == LOC(picker().tooltip))
+    theme_picker().selected_index = 1
+    assert(UI.on_selection { player_index = 1, element = theme_picker() } and Export.png_theme(1) == "blueprint")
     TREQ("scripts.export_ui").on_player_removed(1)
+    assert(storage.export_png_themes == nil and Export.png_theme(1) == "dark")
     assert(storage.export_png_styles == nil and Export.png_style(1) == "compact", "A removed player leaves no style behind")
     -- Panel height covers its rows in the full window; the small ones scroll.
     for _, pick in ipairs({ { "sankey" }, { "balance", { pick = "item/iron-plate" } }, { "transfers" } }) do
       open(pick[1], pick[2]); click(bar_button())
       local panel = window().ssk_export
       local rows = #panel.inner.rows.children / 3
-      local content = 24 + 8 + 4 + 24 + 4 * 28 + 3 * panel.inner.names.style.vertical_spacing + 8 + 4 + rows * 28 + (rows - 1) * 8 + 8 + 56 + 4 + 16
+      local content = 24 + 8 + 4 + 24 + 5 * 28 + 4 * panel.inner.names.style.vertical_spacing + 8 + 4 + rows * 28 + (rows - 1) * 8 + 8 + 56 + 4 + 16
       assert(panel.style.height >= content, "The flyout is " .. panel.style.height .. " px high for " .. content .. " px of rows")
       assert(136 + 8 + picker().style.width <= panel.style.width - 48)
     end
@@ -593,19 +625,27 @@ return function(handlers)
       end
     end
     local function print_of(value) local out = {}; digest(value, { count = 0 }, out); return table.concat(out, ";") end
-    local captured
-    local originals = { collect = Cards.collect, arrange = Cards.arrange, draw_tiers = Cards.draw_tiers, draw = Cards.draw }
+    local captured, theme_layout, theme_chart
+    local originals = { collect = Cards.collect, collect_step = Cards.collect_step, arrange = Cards.arrange, draw_tiers = Cards.draw_tiers, draw = Cards.draw }
     Cards.collect = function(L, us, style)
+      if not theme_layout then theme_layout, theme_chart = L, us end
       captured = { L = L, before = print_of(L), cards = {} }
       captured.contents = originals.collect(L, us, style)
       return captured.contents
     end
+    Cards.collect_step = function(L, us, state, limit)
+      if not theme_layout then theme_layout, theme_chart = L, us end
+      if not captured or captured.L ~= L then captured = { L = L, before = print_of(L), cards = {} } end
+      local contents = originals.collect_step(L, us, state, limit)
+      if contents then captured.contents = contents end
+      return contents
+    end
     Cards.arrange = function(...) captured.E = originals.arrange(...); return captured.E end
     Cards.draw_tiers = function(...) captured.T = originals.draw_tiers(...); return captured.T end
-    Cards.draw = function(kit, block, x, y, w, opts)
-      local h = originals.draw(kit, block, x, y, w, opts)
-      captured.cards[#captured.cards + 1] = { x = x, y = y, w = w, h = h, block = block, opts = opts }
-      return h
+    Cards.draw = function(kit, block, x, y, w, opts, theme, progress, limit)
+      local h, done, remaining = originals.draw(kit, block, x, y, w, opts, theme, progress, limit)
+      if done then captured.cards[#captured.cards + 1] = { x = x, y = y, w = w, h = h, block = block, opts = opts } end
+      return h, done, remaining
     end
     local function apart(list, what)
       for i, a in ipairs(list) do
@@ -748,50 +788,264 @@ return function(handlers)
     local fallback = RecipeDetails.crafters("electronic-circuit")
     assert(#fallback == 5 and fallback[1].name == "maker-5", "Craftable machines follow the game's order without hidden ones")
 
+    local function assert_no_more(text)
+      assert(not text:find("%+%d+ more"), "PNG cards must render every entry")
+    end
+
     for _, view in ipairs({ { "sankey" }, { "sankey", { layout = "lanes" } }, { "focus", { pick = "item/iron-plate" } }, { "balance", { pick = "item/iron-plate" } } }) do
       for _, check in ipairs({ check_cards, check_tiers }) do
         open(view[1], view[2])
         local got, text = check()
         local recipes = 0
         for _, card in ipairs(got.cards) do if card.block.kind == "recipe" then recipes = recipes + 1 end end
-        assert(recipes > 0 and #got.cards > recipes, "Both recipes and materials are described")
+        assert(recipes > 0 and #got.cards > recipes,
+          ("Both recipes and materials are described (%s: %d recipes, %d cards)"):format(view[1], recipes, #got.cards))
         for _, key in ipairs({ "export-card-ingredients", "export-card-products", "export-card-made-in" }) do
           assert(text:find(LOC({ "production-flow." .. key }), 1, true), view[1] .. " cards need " .. key)
         end
-        assert(text:find("Maker", 1, true) and text:find(LOC({ "production-flow.recipe-details-more", "1" }), 1, true),
-          "A recipe without running machines lists up to four that could craft it")
+        for i = 1, 5 do
+          assert(text:find("Maker " .. i, 1, true), "A recipe without running machines lists every machine that can craft it")
+        end
+        assert_no_more(text)
       end
     end
 
-    -- Running machines, quality, and the most a list shows.
+    -- Running machines including distinct speeds and qualities.
     local groups = RecipeDetails.machine_groups
     RecipeDetails.machine_groups = function()
       local list = { { name = "assembling-machine-2", quality = "rare", speed = 2.25, count = 6, bonus = 0 } }
       for i = 1, 5 do list[#list + 1] = { name = "assembling-machine-1", quality = "normal", speed = i, count = 1, bonus = 0 } end
       return list
     end
-    open("focus", { pick = "item/iron-plate" })
-    local _, text = check_cards()
-    assert(text:find("6 ×", 1, true) and text:find(LOC({ "production-flow.export-card-speed", "2.25" }), 1, true) and not text:find("Maker", 1, true)
-      and text:find(LOC({ "production-flow.recipe-details-more", "2" }), 1, true), "Running machines replace the craftable ones")
+    for _, check in ipairs({ check_cards, check_tiers }) do
+      open("focus", { pick = "item/iron-plate" })
+      local _, text = check()
+      assert(text:find("6 ×", 1, true) and not text:find("Maker", 1, true), "Running machines replace the craftable ones")
+      for _, speed in ipairs({ "2.25", "1", "2", "3", "4", "5" }) do
+        local caption = LOC({ "production-flow.export-card-speed", speed })
+        assert(("\n" .. text .. "\n"):find("\n" .. caption .. "\n", 1, true), "Every running machine group is listed")
+      end
+      assert_no_more(text)
+    end
     RecipeDetails.machine_groups = groups
+
+    -- Wide badge rows and tall, uncapped lists in the finished image.
+    do
+      local L = { cols = { {}, {} }, col_x = { 60, 315 }, col_tiers = { 1, 2 }, label_w = { 260, 260 },
+        nodes = {}, links = {}, lane_list = {} }
+      local chart = { sidx = 1, is_cell_chart = true }
+      local function material(key)
+        return { key = key, kind = "item", color = 1, prod = 1, cons = 0, stub_in = 0, stub_out = 0, loops = {} }
+      end
+      local function place(n, ci)
+        local col = L.cols[ci]
+        n.ci, n.x, n.top, n.h = ci, L.col_x[ci], 42 + #col * 110, 30
+        n.y = n.top + View.NODE_HEAD
+        L.nodes[n.key], col[#col + 1] = n, n
+        return n
+      end
+
+      local required, summary_materials = {}, {}
+      for i = 1, 14 do
+        local n = place(material("item/export-material-" .. i), 1)
+        local name = SK.chart.name(n)
+        required[name], summary_materials[name] = true, true
+      end
+      local first = L.cols[1][1]
+      local last = place(material("item/export-last"), 2)
+      first.contrib, last.contrib = {}, {}
+      local known, recipes = storage.graph.recipes, {}
+      for i = 1, 20 do
+        local name = string.format("export-recipe-%02d", i)
+        known[name] = { ingredients = {}, products = {}, energy = 1 }
+        recipes[i] = name
+        local contribution = { recipe = "recipe/" .. name, via = {} }
+        first.contrib[i], last.contrib[i] = contribution, contribution
+        required[LOC({ "production-flow.export-card-recipe", SK.chart.name({ key = contribution.recipe }) })] = true
+      end
+
+      first.folded_members = {}
+      local group = place({ key = "group/export-group", kind = "group", ginfo = { name = "Export Group", color = 1 },
+        members = {}, stub_in = 0, stub_out = 0, prod = 1, cons = 0, loops = {} }, 2)
+      for i = 1, 9 do
+        local folded = material("item/export-folded-" .. i)
+        local member = material("item/export-member-" .. i)
+        first.folded_members[i], group.members[i] = { key = folded.key, rate = i }, member.key
+        required[SK.chart.name(folded)], required[SK.chart.name(member)] = true, true
+      end
+      local cell = place({ key = "cell/export-cell", kind = "cell", is_cell = true, cell_name = "Export Cell", color = 1,
+        rate_line = "20/s", width = View.CELL_W, fins = {}, return_fins = {}, fouts = {}, stub_in = 0, stub_out = 0, loops = {} }, 2)
+      local function cell_side(inputs, count)
+        for i = 1, count do
+          local n = material("item/export-" .. (inputs and "in-" or "out-") .. i)
+          local list = inputs and (i <= 6 and cell.fins or cell.return_fins) or cell.fouts
+          list[#list + 1] = { link = { a = inputs and n or cell, b = inputs and cell or n, rate = i },
+            y1 = cell.y + (i - 1) * 3, y2 = cell.y + (i - 1) * 3, cell_band_h = 3, t = 3 }
+          required[SK.chart.name(n)] = true
+        end
+      end
+      cell_side(true, 10)
+      cell_side(false, 8)
+
+      local hint = "20 crafts/s · 32×"
+      local function finish(style, skip_translation)
+        local input = Scene.build(L, chart, "Fixture", "", false, style)
+        if style == "tier_legend" then input.contents.hints[first.key] = hint end
+        local strings = Scene.strings(input)
+        assert(print_of(strings) == print_of(Scene.strings(Scene.build(L, chart, "Fixture", "", false, style))),
+          "Each export collects captions in the same order")
+        local translated = {}
+        if not skip_translation then
+          for i, caption in ipairs(strings) do translated[i] = LOC(caption) end
+        end
+        local result = Scene.finish(input, translated)
+        assert(print_of(result) == print_of(Scene.finish(input, translated)), "Drawing the same layout is deterministic")
+        assert(captured.before == print_of(L), "The source layout is unchanged")
+        return result
+      end
+      local function check_entries(scene, style)
+        local found = {}
+        for _, label in ipairs(scene.texts) do
+          local text = LOC(label.text)
+          assert_no_more(text)
+          found[text:gsub("^R%d+ · ", "")] = true
+        end
+        for name in pairs(required) do assert(found[name], style .. " must render " .. name) end
+      end
+      check_entries(finish("cards"), "Cards")
+      for _, layout in ipairs({ "standard", "staggered", "swimlanes" }) do
+        L.label_above = layout ~= "swimlanes"
+        L.staggered_x = layout == "staggered" and { [1] = L.col_x[1] + 72 } or nil
+        first.x = L.staggered_x and L.staggered_x[1] or L.col_x[1]
+        L.lane_list = layout == "swimlanes" and { { c0 = 1, c1 = 2, y0 = 22, h = 1640, color = 1, name = "Export Lane" } } or {}
+        local scene = finish("tier_legend", layout == "swimlanes")
+        check_entries(scene, "Tier legend")
+        local T, seen = captured.T, {}
+        for _, card in ipairs(T.cards) do
+          if card.ci == 1 and card.block.kind == "summary" then
+            for _, row in ipairs(card.block.rows) do
+              if row.tint then assert(summary_materials[row.name]); seen[row.name] = true end
+            end
+          end
+        end
+        for name in pairs(summary_materials) do assert(seen[name], "The tier summary includes " .. name) end
+        for ci, n in ipairs({ first, last }) do
+          local W, span = T.layout.nodes[n.key], T.spans[ci]
+          local y = W.y - View.NODE_W - View.ICON_GAP + 24
+          local tags = captured.contents.tags[n.key]
+          assert(#tags == #recipes and span.w > Cards.RECIPE_W[2])
+          local badge, right = 0, W.x + View.NODE_W + 3
+          for _, shape in ipairs(scene.shapes) do
+            if shape.h == 14 and shape.y == y - 7 and shape.x >= W.x and shape.x < span.x + span.w then
+              badge = badge + 1
+              assert(shape.x == right + 3, "Badge gaps have a consistent width")
+              right = shape.x + shape.w
+              assert(shape.x >= scene.x and right <= math.min(span.x + span.w, scene.x + scene.w)
+                and shape.y >= scene.y and shape.y + shape.h <= scene.y + scene.h, "Badge stays in its column and image")
+              local text = "R" .. badge
+              local drawn_badge = false
+              for _, label in ipairs(scene.texts) do
+                if label.y == y and label.x == shape.x + shape.w / 2 and LOC(label.text) == text then drawn_badge = true end
+              end
+              assert(drawn_badge, layout .. " draws " .. text)
+            end
+          end
+          assert(badge == #recipes, layout .. " draws every badge")
+          if ci == 1 then
+            local drew_hint = false
+            for _, label in ipairs(scene.texts) do
+              if label.text == hint and label.y == y then
+                drew_hint = true
+                assert(label.x == right + 5 and label.x + Scene.text_width(hint, label.size) <= span.x + span.w,
+                  "The hint follows the badges and fits in the column")
+              end
+            end
+            assert(drew_hint, layout .. " draws the hint after every badge")
+          end
+        end
+        for _, card in ipairs(T.cards) do
+          local span = T.spans[card.ci]
+          assert(card.w <= Cards.RECIPE_W[2] and card.x + card.w <= span.x + span.w, "Badges do not stretch the cards")
+        end
+      end
+      -- Exercise the real tick pipeline with more localized captions than fit in a request.
+      L.lane_list = {}
+      for i = 1, 300 do
+        local name = "export-budget-recipe-" .. i
+        local key = "recipe/" .. name
+        known[name] = { ingredients = {}, products = {}, energy = 1 }
+        prototypes.recipe[name] = { localised_name = { "recipe-name." .. name } }
+        place({ key = key, kind = "recipe", color = 1, prod = 1, cons = 0, stub_in = 0, stub_out = 0, loops = {} }, 1)
+      end
+      local input = Scene.build(L, chart, "Budget fixture", "", false, "cards")
+      local translated = {}
+      for i, caption in ipairs(Scene.strings(input)) do translated[i] = LOC(caption) end
+      local expected = Scene.finish(input, translated)
+      clear()
+      local original_build = Scene.build
+      Scene.build = function(_, _, _, _, _, _, _, _, defer)
+        return original_build(L, chart, "Budget fixture", "", false, "cards", nil, nil, defer)
+      end
+      assert(Export.run(player, { tab_id = "sankey", sidx = 1, period = 600 }, "chart", "png"))
+      Scene.build = original_build
+      local job = storage.exports[1].png
+      local phases, maximum = {}, { collect = 0, translate = 0, finish = 0 }
+      while job.phase ~= "paint" do
+        local phase = job.phase
+        phases[phase] = (phases[phase] or 0) + 1
+        assert(phases[phase] < 100, "Export phase stalled: " .. phase)
+        local before_cards = #captured.cards
+        local before_node = job.scene and job.scene.collection and job.scene.collection.ni
+        local before_submit = job.submit
+        tick()
+        assert_saved(job, "budgeted PNG job", {})
+        if phase == "collect" and before_node and job.scene.collection and job.scene.collection.ci == 1 then
+          maximum.collect = math.max(maximum.collect, job.scene.collection.ni - before_node)
+        elseif phase == "translate" then
+          maximum.translate = math.max(maximum.translate, job.submit - before_submit)
+        elseif phase == "finish" then
+          maximum.finish = math.max(maximum.finish, #captured.cards - before_cards)
+        end
+      end
+      assert(maximum.collect > 0 and maximum.collect <= 48 and phases.collect > 1)
+      assert(maximum.translate == 256 and phases.translate > 2)
+      assert(maximum.finish > 0 and maximum.finish <= 48 and phases.finish > 1)
+      assert(print_of(job.scene) == print_of(expected), "Budgeted and synchronous scenes match")
+      print(("EXPORT TICK BUDGET PASS: %d captions; collect %d ticks, submit/wait %d ticks, finish %d ticks; maxima %d completed nodes, %d captions, %d cards")
+        :format(#translated, phases.collect, phases.translate, phases.finish, maximum.collect, maximum.translate, maximum.finish))
+      Export.cancel(1)
+      for i = 1, 300 do
+        local name = "export-budget-recipe-" .. i
+        known[name], prototypes.recipe[name] = nil, nil
+      end
+      for _, name in ipairs(recipes) do known[name] = nil end
+      print("EXPORT UNCAPPED PASS: 20 recipes and badges, 14 tier materials, 9 members per list, 10 cell inputs, 8 outputs")
+    end
 
     -- A probabilistic product and a range read like the game's tooltip.
     local cable = prototypes.recipe["electronic-circuit"]
     local products = cable.products
     cable.products = { { type = "item", name = "electronic-circuit", amount_min = 1, amount_max = 3, probability = 0.25 } }
     open("focus", { pick = "item/electronic-circuit" })
-    _, text = check_cards()
+    local _, text = check_cards()
     assert(text:find("25% 1–3 ×", 1, true), "Products show their chance and range")
     cable.products = products
 
-    -- Text that never arrives must not stop either style.
-    translate = false
+    -- A partial batch must wait for its deadline and still fit its missing captions.
+    translate = "partial"
+    local timed_recipe = prototypes.recipe["iron-plate"]
+    local timed_name = timed_recipe.localised_name
+    timed_recipe.localised_name = { "recipe-name.se-extremely-long-untranslated-modded-name-" .. string.rep("wide-", 80) }
     for _, style in ipairs({ "cards", "tier_legend" }) do
-      open("focus", { pick = "item/iron-plate" }); clear(); choose(style); click(option("chart", "png")); settle(2200)
-      assert(#shots == 1 and live() == 0)
+      open("focus", { pick = "item/iron-plate" }); clear(); choose(style)
+      local started = game.tick
+      click(option("chart", "png")); settle(2200)
+      assert(game.tick - started > 1800 and #shots == 1 and live() == 0)
+      for _, entry in ipairs(drawn) do
+        if entry.kind == "text" then assert(type(entry.args.text) == "string") end
+      end
     end
-    translate = true
+    timed_recipe.localised_name, translate = timed_name, true
     -- The compact image does not depend on the other styles.
     open("sankey"); captured = nil
     export_style("compact")
@@ -842,7 +1096,7 @@ return function(handlers)
       for _, check in ipairs({ check_cards, check_tiers }) do
         open("cells", { cells = { mode = mode == "capacity" and mode or "measured", selected = 1 } })
         local got, words = check()
-        assert(got.L.details.members[995001].object_name == "LuaEntity", "The selected-cell fixture really contains an entity")
+        assert(members[995001].object_name == "LuaEntity", "The selected-cell fixture really contains an entity")
         local found_recipe = false
         for _, card in ipairs(got.cards) do
           if card.block.recipe == "copper-cable" then
@@ -875,6 +1129,7 @@ return function(handlers)
     storage.production_cells, storage.cell_units, storage.cell_shared_units = cells, units, shared
 
     for key, value in pairs(originals) do Cards[key] = value end
+    dofile(TESTDIR .. "/export_styles_test.lua")(theme_layout, theme_chart, assert_saved)
     for name, value in pairs(categories) do prototypes.recipe[name].categories = value or nil end
     prototypes.get_entity_filtered, player.request_translations = crafters, request
     Export.set_png_style(1, "compact")
@@ -903,13 +1158,63 @@ return function(handlers)
     for _ = 1, 600 do job.scene.shapes[#job.scene.shapes + 1] = job.scene.shapes[1] end
     return job
   end
+  do
+    local function cover(w, h)
+      local tiles = Export.tiles(w, h)
+      local x, y, row_height, area = 0, 0, 0, 0
+      for _, tile in ipairs(tiles) do
+        assert(tile.x == x and tile.y == y and tile.zoom == 1)
+        local pw, ph = tile.resolution[1], tile.resolution[2]
+        assert(pw == tile.w and ph == tile.h and pw <= 16384 and ph <= 16384 and pw * ph <= 2 ^ 26)
+        assert(tile.anti_alias == (pw <= 4096 and ph <= 4096))
+        if x == 0 then row_height = ph end
+        assert(ph == row_height and x + pw <= w and y + ph <= h)
+        area, x = area + pw * ph, x + pw
+        if x == w then x, y = 0, y + row_height end
+      end
+      assert(x == 0 and y == h and area == w * h)
+      return tiles
+    end
+    local tiles = cover(2400, 100000)
+    assert(#tiles == 7)
+    cover(22000, 9000)
+    for _, dimensions in ipairs({ { 600, 400 }, { 9000, 5000 }, { 16384, 4096 } }) do
+      local w, h = table.unpack(dimensions)
+      local all = Export.tiles(w, h)
+      local resolution, zoom, aa = Export.resolution(w, h)
+      assert(#all == 1 and all[1].zoom == zoom and all[1].anti_alias == aa)
+      assert(all[1].resolution[1] == resolution[1] and all[1].resolution[2] == resolution[2])
+    end
+    clear()
+    local job = large_png()
+    job.scene.w, job.scene.h = 2400, 100000
+    local base = job.path:sub(1, -5)
+    local last_capture
+    while job.phase ~= "hold" do
+      local before = #shots
+      budgeted_tick()
+      assert(#shots - before <= 1)
+      if #shots > before then
+        if last_capture then assert(game.tick == last_capture + 1) end
+        last_capture = game.tick
+        local shot, tile = shots[#shots], tiles[#shots]
+        assert(shot.path == base .. "_part" .. #shots .. ".png" and shot.zoom * 12 >= 12)
+        assert(shot.position[1] == (tile.x + tile.w / 2) * PX)
+        assert(shot.position[2] == Export.ORIGIN_Y + (tile.y + tile.h / 2) * PX)
+        assert(shot.resolution[1] == tile.w and shot.resolution[2] == tile.h)
+      end
+    end
+    assert(#shots == 7 and #printed == 1 and printed[1]:find(base .. "_part7.png", 1, true))
+    settle()
+    print("EXPORT TILES PASS: 2400 x 100000 covered by 7 consecutive one-tile ticks at zoom 1")
+  end
   local function check_retired(index)
     index = index or 1
     local list = storage.export_retired and storage.export_retired[index]
     assert(not Export.pending(index) and list and #list > 150)
     assert_saved(storage.export_retired, "export_retired", {})
     for key, object in pairs(list) do
-      assert(type(key) == "number" and key % 1 == 0 and key >= 1 and key <= #list and object.destroy)
+      assert(type(key) == "number" and key % 1 == 0 and key >= 1 and key <= #list and type(object) == "number")
     end
   end
   local function drain()
@@ -922,6 +1227,21 @@ return function(handlers)
     assert(ticks > 1 and live() == 0, "Retired drawings drain over multiple ticks without leaking")
   end
   clear()
+  local oversized = large_png()
+  local shape, count = oversized.scene.shapes[1], 150 * 3601
+  oversized.scene.shapes = setmetatable({}, { __len = function() return count end, __index = function() return shape end })
+  oversized.scene.sprites, oversized.scene.texts = {}, {}
+  assert(budgeted_tick() == 150)
+  local ttl = drawn[1].args.time_to_live
+  assert(ttl > 3601 + 60, "The first batch of oversized exports survives past capture and hold")
+  oversized.next = count - 149
+  game.tick = game.tick + 3600
+  assert(budgeted_tick() == 150 and #shots == 1 and oversized.phase == "hold")
+  assert(drawn[#drawn].args.time_to_live == ttl, "All paint batches use the same lifetime")
+  settle()
+  assert(live() == 0)
+
+  clear()
   local large = large_png()
   local paint_ticks = 0
   while large.phase == "paint" do
@@ -930,12 +1250,13 @@ return function(handlers)
     paint_ticks = paint_ticks + 1
   end
   assert(paint_ticks > 4 and #shots == 1)
+  assert(drawn[1].args.time_to_live == 3600, "Normal exports retain the default lifetime")
   local held = live()
   while storage.exports do budgeted_tick() end
   check_retired()
   assert(live() == held, "Hold expiry retires the entire drawing")
   local retired_one = storage.export_retired[1]
-  retired_one[#retired_one].destroy()
+  render_by_id[retired_one[#retired_one]].destroy()
   local _, destroyed = budgeted_tick()
   assert(destroyed == 149, "An invalid object still consumes one cleanup slot")
   drain()
@@ -1042,8 +1363,10 @@ return function(handlers)
       request_translations = function(list) return queue_translations(2, list) end }, { __index = player })
     game.get_player = function(index) return index == 2 and peer or original_get_player(index) end
     clear()
-    large_png()
-    for _ = 1, 3 do budgeted_tick() end
+    local retiring_job = large_png()
+    local shapes = retiring_job.scene.shapes
+    for _ = 1, 1500 do shapes[#shapes + 1] = shapes[1] end
+    for _ = 1, 9 do budgeted_tick() end
     Export.cancel(1)
     check_retired(1)
     local peer_us = { tab_id = "focus", sidx = 1, period = 600, fx = { focus = "item/iron-plate" } }
@@ -1126,6 +1449,11 @@ return function(handlers)
     game.forces.spectator, player.force = spectator, primary
 
     chart(); clear(); click(option("chart", "png"))
+    for _ = 1, 400 do
+      if #requests > 0 then break end
+      game.tick = game.tick + 1
+      Export.on_tick()
+    end
     assert(storage.exports[1].png.phase == "translate" and #requests > 0)
     player.force, game.tick_paused = other, true
     deliver()
@@ -1300,9 +1628,9 @@ return function(handlers)
     end
 
     open("focus", { pick = "item/iron-plate" }); click(bar_button())
-    assert(names().children[6] == names().png_style)
+    assert(names().children[6] == names().png_style and names().children[8] == names().png_theme)
     local checkbox, field = names().watermark_toggle, names().watermark_text
-    assert(names().children[7] == checkbox and names().children[8] == field)
+    assert(names().children[9] == checkbox and names().children[10] == field)
     assert(checkbox.type == "checkbox" and checkbox.state and LOC(checkbox.caption) == "Watermark" and LOC(checkbox.tooltip) ~= "")
     assert(field.type == "textfield" and field.enabled and field.text == "" and LOC(field.tooltip) ~= "")
     check_text(credit)
@@ -1570,6 +1898,9 @@ return function(handlers)
   end
   clear()
   for _, pair in ipairs({ { "chart", "sankeymatic" }, { "graph", "json" } }) do click(option(pair[1], pair[2])) end
+  game.tick = game.tick + 1
+  Export.on_tick()
+  assert(#requests > 0)
   Export.cancel(1); deliver(); tick()
   assert(not storage.exports and #files == 0, "Cancelling drops every format")
   game.tick_paused = true; click(option("chart", "sankeymatic")); deliver(); game.tick_paused = nil
@@ -1702,11 +2033,12 @@ return function(handlers)
   game.take_screenshot, helpers.write_file, rendering.draw_sprite = saved.shot, saved.write, saved.sprite
   helpers.table_to_json = table_to_json
   rendering.draw_rectangle, rendering.draw_polygon, rendering.draw_text = saved.rect, saved.polygon, saved.text
+  rendering.get_object_by_id = get_render
   player.print, player.request_translations, player.connected = saved.print, saved.request, saved.connected
   settings.startup["ssk-chart-renderer"].value = saved.renderer
   player.surface.valid = surface_valid
   game.tick, storage.ui[1], WRITES = saved.tick, saved.ui, saved.writes
   storage.export_save_names = saved.save_names
-  storage.export_watermarks = saved.watermarks
+  storage.export_watermarks, storage.export_png_themes = saved.watermarks, saved.themes
   print("EXPORT PASS: CSV, JSON and SankeyMATIC text, file names, image limits, drawing lifecycle, player targeting and flyout")
 end

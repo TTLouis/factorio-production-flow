@@ -6,6 +6,22 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.5.25 — 2026-12-30
+
+### Features
+
+- Choose from seven Export PNG color themes in the Export panel: Factorio Dark (default), Paper Light, Print (pure white, shadow-free), Blueprint (with a subtle drafting grid), High Contrast, Industrial, and Slate. Your theme choice is remembered per player and applies across Compact, Tooltip cards, and Chart + tier tooltips PNGs.
+- Exported recipe tooltip cards and tier legends now show all recipes, machines, group members, and cell inputs/outputs without truncating long lists.
+- Oversized PNG exports that would otherwise shrink below readable 1x zoom now automatically split into numbered full-resolution PNG tiles (_part1.png, _part2.png, and so on) while normal-sized charts continue exporting as a single image.
+
+### Optimizations
+
+- Spread detailed PNG card collection, translation requests, scene finishing, and multi-tile screenshot capture across multiple ticks so large modpack exports stay smooth during gameplay.
+
+### Bugfixes
+
+- Fit untranslated fallback captions to card row and badge widths when Factorio's translation wait times out, preventing long modded names from overlapping adjacent rates.
+
 ## 0.5.24 — 2026-12-29
 
 ### Bugfixes

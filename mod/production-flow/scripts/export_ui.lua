@@ -48,6 +48,7 @@ end
 function UI.on_player_removed(index)
   if storage.export_save_names then storage.export_save_names[index] = nil end
   Export.set_png_style(index, nil)
+  Export.set_png_theme(index, nil)
   Export.set_watermark(index, true, "")
 end
 
@@ -69,25 +70,40 @@ local function add_field(entries, name, caption, value, tooltip, width)
   return row, field
 end
 
--- Always listed, so the panel keeps its shape; views without a chart disable it.
-local function add_style(entries, options, index, width)
-  local enabled, reason, items, selected = false, Loc("export-no-chart"), {}, 1
+local function png_availability(options)
   for _, row in ipairs(options) do
     for _, format in ipairs(row.formats) do
-      if format == "png" then enabled, reason = row.enabled, row.reason end
+      if format == "png" then return row.enabled, row.reason end
     end
   end
-  for i, style in ipairs(UI.STYLES) do
-    items[i] = STYLE_CAPTIONS[style]
-    if style == Export.png_style(index) then selected = i end
+  return false, Loc("export-no-chart")
+end
+
+local function selected_index(ids, value)
+  for i, id in ipairs(ids) do
+    if id == value then return i end
   end
-  local tooltip = enabled and Loc("export-style-help") or reason
-  local caption = entries.add { type = "label", caption = Loc("export-style"), tooltip = tooltip }
-  caption.style.width = 136
-  local picker = entries.add { type = "drop-down", name = "png_style", items = items, selected_index = selected,
-    enabled = enabled, tooltip = tooltip, tags = { ssk_ui = "export_png_style" } }
+  return 1
+end
+
+-- Keep the PNG controls visible even when the current view has no chart.
+local function add_picker(entries, kind, ids, value, items, width, enabled, reason)
+  local tooltip = enabled and Loc(kind == "theme" and "export-theme-help" or "export-style-help") or reason
+  entries.add { type = "label", caption = Loc(kind == "theme" and "export-theme" or "export-style"), tooltip = tooltip }.style.width = 136
+  local picker = entries.add { type = "drop-down", name = "png_" .. kind, items = items,
+    selected_index = selected_index(ids, value), enabled = enabled, tooltip = tooltip,
+    tags = { ssk_ui = "export_png_" .. kind } }
   picker.style.width, picker.style.height = width, ROW_H
 end
+
+local THEME_CAPTIONS = {
+  dark = Loc("export-theme-dark"), light = Loc("export-theme-light"), print = Loc("export-theme-print"),
+  blueprint = Loc("export-theme-blueprint"),
+  oled = Loc("export-theme-oled"), industrial = Loc("export-theme-industrial"), slate = Loc("export-theme-slate"),
+}
+local style_items, theme_items = {}, {}
+for i, id in ipairs(UI.STYLES) do style_items[i] = STYLE_CAPTIONS[id] end
+for i, id in ipairs(Export.THEMES) do theme_items[i] = THEME_CAPTIONS[id] end
 
 local function add_watermark(entries, index, width)
   local enabled, text = Export.watermark(index)
@@ -145,7 +161,9 @@ function UI.open(window, us, player, custom)
   label_field.tags = { ssk_ui = "export_save_label" }
   local file_row = add_field(entries, "file_name", Loc("export-file-name"), custom or suggested, Loc("export-file-name-help"), field_w)
   icon(file_row, "utility/reset", Loc("export-file-name-reset"), { ssk_ui = "export_reset" })
-  add_style(entries, options, player.index, field_w)
+  local png_enabled, png_reason = png_availability(options)
+  add_picker(entries, "style", UI.STYLES, Export.png_style(player.index), style_items, field_w, png_enabled, png_reason)
+  add_picker(entries, "theme", Export.THEMES, Export.png_theme(player.index), theme_items, field_w, png_enabled, png_reason)
   add_watermark(entries, player.index, field_w)
   local rows = inner.add { type = "table", name = "rows", column_count = compact and 1 or 3 }
   rows.style.vertical_spacing, rows.style.horizontal_spacing = ROW_GAP, BUTTON_GAP
@@ -178,7 +196,7 @@ function UI.open(window, us, player, custom)
   status.style.single_line = false
   status.style.top_margin, status.style.width = 8, content_w
   if not compact then status.style.height = STATUS_H end
-  local names_height = 4 * ROW_H + 3 * 4 + 8 + FRAME_GAP
+  local names_height = 5 * ROW_H + 4 * 4 + 8 + FRAME_GAP
   local height = 4 + 24 + 8 + 4 + 24 + names_height + #options * ROW_H + (#options - 1) * ROW_GAP + 8 + STATUS_H + 16
   if compact then
     height = math.min(window_h - 48, height + #options * 24)
@@ -202,15 +220,20 @@ function UI.sync(window, us, player)
   if not UI.is_open(window) then return end
   local panel = window[UI.NAME]
   local _, file = fields(panel)
+  local picker = panel.inner.names.png_theme
   local tag = panel.tags
   local suggested = Export.suggested_name(us, save_label(player.index))
   local custom = custom_name(panel, file)
-  if tag.signature ~= signature(Export.options(us)) then
+  if not picker or tag.signature ~= signature(Export.options(us)) then
     UI.open(window, us, player, custom ~= "" and custom or nil)
   elseif tag.suggested ~= suggested then
     if not custom or custom == "" then file.text = suggested end
     tag.suggested = suggested
     panel.tags = tag
+  end
+  if picker and picker.valid then
+    local selected = selected_index(Export.THEMES, Export.png_theme(player.index))
+    if picker.selected_index ~= selected then picker.selected_index = selected end
   end
 end
 
@@ -245,9 +268,16 @@ function UI.on_checked(player, element)
 end
 
 function UI.on_selection(player, element)
-  if element.tags.ssk_ui ~= "export_png_style" then return false end
-  local style = UI.STYLES[element.selected_index]
-  if style then Export.set_png_style(player.index, style) end
+  local action = element.tags.ssk_ui
+  if action == "export_png_theme" then
+    local theme = Export.THEMES[element.selected_index]
+    if element.enabled and theme then Export.set_png_theme(player.index, theme) end
+  elseif action == "export_png_style" then
+    local style = UI.STYLES[element.selected_index]
+    if style then Export.set_png_style(player.index, style) end
+  else
+    return false
+  end
   return true
 end
 

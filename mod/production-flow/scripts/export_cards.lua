@@ -12,25 +12,17 @@ local RecipeDetails = require("scripts.recipe_details")
 local Sampler = require("scripts.sampler")
 local palette = require("shared.palette")
 
+local Themes = require("shared.export_themes")
+
 local Cards = {}
 
-local RECIPES_PER_NODE, MACHINES, PROTOTYPES, MEMBERS, MATERIALS = 3, 4, 4, 6, 10
 local TITLE_H, ROW_H, SUB_H, NOTE_H, LINE_H, FOOT = 24, 20, 18, 16, 7, 6
 local PAD, ICON = 8, 16
 local TITLE, BODY, SMALL = 13, 12, 11
 Cards.RECIPE_W, Cards.MATERIAL_W = { 240, 340 }, { 164, 240 }
 
-local function hex(r, g, b) return { r = r / 255, g = g / 255, b = b / 255, a = 1 } end
-local BORDER, BODY_COLOR, LINE = hex(0x0d, 0x0c, 0x0e), hex(0x29, 0x28, 0x2a), hex(0x3c, 0x3b, 0x3f)
-local BAND, SHADOW = hex(0x30, 0x31, 0x34), hex(0x12, 0x12, 0x14)
-Cards.TITLE_COLOR = hex(0x18, 0x16, 0x14)
-local WHITE, SOFT, MUTED, BLUE = { 1, 1, 1 }, { 0.82, 0.82, 0.82 }, { 0.62, 0.62, 0.62 }, hex(0x7d, 0xb4, 0xe8)
-
--- A chart colour, mixed 60% towards white. The dark title text stays readable on all of them.
-function Cards.header_color(index)
-  local rgb = palette.rgb(index)
-  local function mix(value) return (value * 0.4 + 255 * 0.6) / 255 end
-  return { r = mix(rgb[1]), g = mix(rgb[2]), b = mix(rgb[3]), a = 1 }
+function Cards.header_color(index, theme)
+  return Themes.header_color(theme or Themes.resolve(), index)
 end
 
 local function node_color(n) return n.color or n.ginfo and n.ginfo.color or palette.GREY end
@@ -64,10 +56,8 @@ end
 
 local function machine_rows(rows, L, name)
   local groups = L.details and RecipeDetails.machine_groups(L.details, name) or {}
-  local shown = 0
   if #groups > 0 then
-    for i = 1, math.min(#groups, MACHINES) do
-      local group = groups[i]
+    for _, group in ipairs(groups) do
       local entity = prototypes.entity[group.name]
       local caption = entity and entity.localised_name or group.name
       if group.quality ~= "normal" then
@@ -77,15 +67,11 @@ local function machine_rows(rows, L, name)
       rows[#rows + 1] = { k = "item", icon = "entity/" .. group.name, amount = string.format("%d ×", group.count), name = caption,
         note = Loc("export-card-speed", number(group.speed)) }
     end
-    shown = #groups - MACHINES
   else
-    local crafters = RecipeDetails.crafters(name)
-    for i = 1, math.min(#crafters, PROTOTYPES) do
-      rows[#rows + 1] = { k = "item", icon = "entity/" .. crafters[i].name, name = crafters[i].localised_name or crafters[i].name }
+    for _, crafter in ipairs(RecipeDetails.crafters(name)) do
+      rows[#rows + 1] = { k = "item", icon = "entity/" .. crafter.name, name = crafter.localised_name or crafter.name }
     end
-    shown = #crafters - PROTOTYPES
   end
-  if shown > 0 then rows[#rows + 1] = { k = "note", text = Loc("recipe-details-more", string.format("%d", shown)) } end
 end
 
 -- The vanilla recipe tooltip's order: ingredients, crafting time, products, machines.
@@ -143,12 +129,20 @@ local function net_text(n, stock)
   return held and Loc("export-card-net-stock", net, SK.chart.format(held)) or Loc("export-card-net", net)
 end
 
-local function more(rows, count)
-  if count > 0 then rows[#rows + 1] = { k = "note", text = Loc("recipe-details-more", string.format("%d", count)) } end
+local function material_members(rows, n)
+  for _, member in ipairs(n.folded_members or {}) do
+    local key = member.key or SK.chart.base_key(member.graph_key)
+    rows[#rows + 1] = { k = "item", icon = key, name = material_name(key),
+      note = Loc("recipe-details-rate", SK.chart.format(member.rate)) }
+  end
+  if n.kind == "group" then
+    for _, key in ipairs(n.members or {}) do
+      rows[#rows + 1] = { k = "item", icon = SK.chart.base_key(key), name = material_name(key) }
+    end
+  end
 end
 
-local function material_block(L, us, n, stock, hidden_recipes)
-  local fmt = SK.chart.format
+local function material_block(L, us, n, stock)
   -- Balance's uses are rated by how much of the selected material they take.
   local icon = SK.chart.usage(us, n) and us.focus or SK.chart.sprite(n)
   local rows = { { k = "value", icon = icon, text = SK.chart.rate(L, us, n) } }
@@ -157,30 +151,16 @@ local function material_block(L, us, n, stock, hidden_recipes)
     rows[#rows + 1] = { k = "note", text = Loc("export-card-made-used", amount(n.prod or 0), amount(n.cons or 0)) }
     rows[#rows + 1] = { k = "note", text = net }
   end
-  for i, member in ipairs(n.folded_members or {}) do
-    if i > MEMBERS then more(rows, #n.folded_members - MEMBERS); break end
-    local key = member.key or SK.chart.base_key(member.graph_key)
-    rows[#rows + 1] = { k = "item", icon = key, name = material_name(key), note = Loc("recipe-details-rate", fmt(member.rate)) }
-  end
-  if n.kind == "group" then
-    for i, key in ipairs(n.members or {}) do
-      if i > MEMBERS then more(rows, #n.members - MEMBERS); break end
-      rows[#rows + 1] = { k = "item", icon = SK.chart.base_key(key), name = material_name(key) }
-    end
-  end
-  if hidden_recipes > 0 then
-    rows[#rows + 1] = { k = "note", text = Loc("export-card-more-recipes", string.format("%d", hidden_recipes)) }
-  end
+  material_members(rows, n)
   return { kind = "material", color = node_color(n), title = SK.chart.name(n), rows = rows }
 end
 
-local function cell_block(L, us, n)
+local function cell_block(n)
   local rows = { { k = "value", icon = SK.chart.sprite(n), text = n.rate_line or n.context or "" } }
   local function side(heading, segments, inputs)
     if #segments == 0 then return end
     rows[#rows + 1] = { k = "head", text = heading, line = true }
-    for i, segment in ipairs(segments) do
-      if i > MEMBERS then more(rows, #segments - MEMBERS); break end
+    for _, segment in ipairs(segments) do
       local other = inputs and segment.link.a or segment.link.b
       rows[#rows + 1] = { k = "item", icon = SK.chart.sprite(other), name = SK.chart.name(other),
         note = Loc("recipe-details-rate", SK.chart.format(segment.link.rate)) }
@@ -255,89 +235,107 @@ end
 -- Everything the cards say:
 --   nodes[key] = blocks from top to bottom, for "cards"
 --   tiers[ci]  = { heading, blocks }, tags[key] = { {text, color} }, hints[key], for "tier_legend"
-function Cards.collect(L, us, style)
-  local stock, built = stock_of(us), {}
+function Cards.begin_collect(us, style)
+  local contents = { style = style }
+  if style == "cards" then contents.nodes = {}
+  else contents.tiers, contents.tags, contents.hints = {}, {}, {} end
+  return { contents = contents, stock = stock_of(us), built = {}, ci = 1, ni = 1, tags = {}, count = 0 }
+end
+
+function Cards.collect_step(L, us, state, limit)
+  local contents = state.contents
+  if state.details then L = setmetatable({ details = state.details }, { __index = L }) end
   local function recipe(name, color)
     local id = name .. "|" .. color
-    built[id] = built[id] or recipe_block(L, name, color)
-    return built[id]
+    state.built[id] = state.built[id] or recipe_block(L, name, color)
+    return state.built[id]
   end
-  local contents = { style = style }
-  if style == "cards" then
-    contents.nodes = {}
-    for _, col in ipairs(L.cols) do
-      for _, n in ipairs(col) do
-        local blocks, recipes = {}, node_recipes(L, n)
-        if n.is_cell then blocks[1] = cell_block(L, us, n)
-        elseif n.kind ~= "recipe" then blocks[1] = material_block(L, us, n, stock, math.max(0, #recipes - RECIPES_PER_NODE)) end
-        for i = 1, math.min(#recipes, RECIPES_PER_NODE) do blocks[#blocks + 1] = recipe(recipes[i], node_color(n)) end
-        if #blocks == 0 then blocks[1] = material_block(L, us, n, stock, 0) end
+  for _ = 1, limit do
+    local ci = state.ci
+    if not L.cols[ci] then return contents end
+    if not state.column then
+      state.column = contents.nodes and L.cols[ci] or sorted_nodes(L.cols[ci])
+      state.tier, state.listed, state.rows = { blocks = {} }, {}, {}
+      state.recipes_here, state.materials = 0, 0
+    end
+    local n = state.column[state.ni]
+    local tier, listed, rows, stock = state.tier, state.listed, state.rows, state.stock
+    if not n then
+      if contents.tiers then
+        local recipes_here = state.recipes_here
+        local heading = SK.chart.heading(L, us, L.col_tiers[ci], ci)
+        if #rows > 0 then
+          tier.blocks[#tier.blocks + 1] = { kind = "summary", color = palette.GREY, title = Loc("export-card-materials"), rows = rows }
+        end
+        local numbered = not (us.neighborhood or L.column_labels or L.col_tiers[ci] == L.mining_column)
+        local total = string.format("%d", recipes_here)
+        if recipes_here > 0 then
+          heading = numbered and Loc("export-card-tier-recipes", heading, total)
+            or Loc.join(heading, " · ", Loc("export-card-recipes", total))
+        elseif numbered and #rows > 0 then heading = Loc.join(heading, " · ", Loc("export-card-materials")) end
+        tier.heading = heading
+        contents.tiers[ci] = tier
+      end
+      state.ci, state.ni, state.column = ci + 1, 1, nil
+    elseif not state.recipes then
+      state.recipes, state.ri = node_recipes(L, n), 1
+      if contents.nodes then
+        local blocks = {}
+        if n.is_cell then blocks[1] = cell_block(n)
+        elseif n.kind ~= "recipe" then blocks[1] = material_block(L, us, n, stock) end
         contents.nodes[n.key] = blocks
       end
-    end
-    return contents
-  end
-  contents.tiers, contents.tags, contents.hints = {}, {}, {}
-  local tags, count = {}, 0
-  for ci, col in ipairs(L.cols) do
-    local tier, listed, rows, recipes_here = { blocks = {} }, {}, {}, 0
-    local materials = 0
-    for _, n in ipairs(sorted_nodes(col)) do
-      local recipes = node_recipes(L, n)
-      for i = 1, math.min(#recipes, RECIPES_PER_NODE) do
-        local name = recipes[i]
-        if not tags[name] then
-          count = count + 1
-          tags[name] = Loc("export-card-tag", string.format("%d", count))
+    else
+      local recipes, name = state.recipes, state.recipes[state.ri]
+      if name then
+        if contents.nodes then
+          local blocks = contents.nodes[n.key]
+          blocks[#blocks + 1] = recipe(name, node_color(n))
+        else
+          if not state.tags[name] then
+            state.count = state.count + 1
+            state.tags[name] = Loc("export-card-tag", string.format("%d", state.count))
+          end
+          if not listed[name] then
+            listed[name], state.recipes_here = node_color(n), state.recipes_here + 1
+            local card = {}
+            for key, value in pairs(recipe(name, node_color(n))) do card[key] = value end
+            card.title = Loc.join(state.tags[name], " · ", card.title)
+            tier.blocks[#tier.blocks + 1] = card
+          end
+          contents.tags[n.key] = contents.tags[n.key] or {}
+          table.insert(contents.tags[n.key], { text = state.tags[name], color = listed[name], recipe = name })
         end
-        if not listed[name] then
-          listed[name], recipes_here = node_color(n), recipes_here + 1
-          local card = {}
-          for key, value in pairs(recipe(name, node_color(n))) do card[key] = value end
-          card.title = Loc.join(tags[name], " · ", card.title)
-          tier.blocks[#tier.blocks + 1] = card
-        end
-        contents.tags[n.key] = contents.tags[n.key] or {}
-        table.insert(contents.tags[n.key], { text = tags[name], color = listed[name], recipe = name })
-      end
-      if n.is_cell then
-        tier.blocks[#tier.blocks + 1] = cell_block(L, us, n)
-      elseif n.kind == "recipe" then
-        local parts, machines, name = {}, 0, recipes[1]
-        local crafts = name and crafts_of(L, name)
-        if crafts then parts[1] = Loc("rate-per-second", SK.chart.format(crafts)) end
-        for _, group in ipairs(name and L.details and RecipeDetails.machine_groups(L.details, name) or {}) do machines = machines + group.count end
-        if machines > 0 then parts[#parts + 1] = string.format("%d×", machines) end
-        if #parts > 0 then contents.hints[n.key] = Loc.join_list(parts, " · ") end
+        state.ri = state.ri + 1
+      elseif contents.nodes then
+        local blocks = contents.nodes[n.key]
+        if #blocks == 0 then blocks[1] = material_block(L, us, n, stock) end
       else
-        materials = materials + 1
-        if materials <= MATERIALS then
-          rows[#rows + 1] = { k = "item", icon = SK.chart.sprite(n), name = SK.chart.name(n), tint = node_color(n), line = materials > 1,
+        if n.is_cell then
+          tier.blocks[#tier.blocks + 1] = cell_block(n)
+        elseif n.kind == "recipe" then
+          local parts, machines, name = {}, 0, recipes[1]
+          local crafts = name and crafts_of(L, name)
+          if crafts then parts[1] = Loc("rate-per-second", SK.chart.format(crafts)) end
+          for _, group in ipairs(name and L.details and RecipeDetails.machine_groups(L.details, name) or {}) do machines = machines + group.count end
+          if machines > 0 then parts[#parts + 1] = string.format("%d×", machines) end
+          if #parts > 0 then contents.hints[n.key] = Loc.join_list(parts, " · ") end
+        else
+          state.materials = state.materials + 1
+          rows[#rows + 1] = { k = "item", icon = SK.chart.sprite(n), name = SK.chart.name(n), tint = node_color(n), line = state.materials > 1,
             note = SK.chart.rate(L, us, n) }
           local net = net_text(n, stock)
           if net then rows[#rows + 1] = { k = "note", text = net, indent = true } end
-          if #recipes > RECIPES_PER_NODE then
-            rows[#rows + 1] = { k = "note", indent = true,
-              text = Loc("export-card-more-recipes", string.format("%d", #recipes - RECIPES_PER_NODE)) }
-          end
+          material_members(rows, n)
         end
       end
+      if not name then state.ni, state.recipes = state.ni + 1, nil end
     end
-    more(rows, materials - MATERIALS)
-    local heading = SK.chart.heading(L, us, L.col_tiers[ci], ci)
-    if #rows > 0 then
-      tier.blocks[#tier.blocks + 1] = { kind = "summary", color = palette.GREY, title = Loc("export-card-materials"), rows = rows }
-    end
-    local numbered = not (us.neighborhood or L.column_labels or L.col_tiers[ci] == L.mining_column)
-    local total = string.format("%d", recipes_here)
-    if recipes_here > 0 then
-      heading = numbered and Loc("export-card-tier-recipes", heading, total)
-        or Loc.join(heading, " · ", Loc("export-card-recipes", total))
-    elseif numbered and #rows > 0 then heading = Loc.join(heading, " · ", Loc("export-card-materials")) end
-    tier.heading = heading
-    contents.tiers[ci] = tier
   end
-  return contents
+end
+
+function Cards.collect(L, us, style)
+  return Cards.collect_step(L, us, Cards.begin_collect(us, style), math.huge)
 end
 
 -- Captions that need a translation, in a stable order.
@@ -371,11 +369,12 @@ end
 ---------------------------------------------------------------------------
 -- one card. kit holds the drawing calls and the translated text:
 --   rect(x, y, w, h, color), icon(sprite, x, y, size), text(plain, x, y, width, size, color, font, align)
---   plain(caption) -> string or nil, width(text, size), clip(text, size, limit) -> text, size, width
+--   plain(caption) -> string, width(text, size), clip(text, size, limit) -> text, size, width
 ---------------------------------------------------------------------------
 local BOLD, PLAIN = "ssk-export-bold", "ssk-export"
-local ROW = { sub = { SUB_H, SMALL, BLUE }, head = { ROW_H, BODY, WHITE, BOLD }, item = { ROW_H, BODY, WHITE },
-  value = { ROW_H + 2, TITLE, WHITE, BOLD }, note = { NOTE_H, SMALL, MUTED } }
+local ROW = { sub = { SUB_H, SMALL, "card_accent" }, head = { ROW_H, BODY, "card_text", BOLD },
+  item = { ROW_H, BODY, "card_soft" }, value = { ROW_H + 2, TITLE, "card_text", BOLD },
+  note = { NOTE_H, SMALL, "card_muted" } }
 
 function Cards.height(block)
   local h = TITLE_H + 2 + FOOT
@@ -387,15 +386,25 @@ local function text_left(row)
   return PAD + ((row.k == "item" or row.k == "value" or row.indent) and ICON + 6 or 0)
 end
 
-local function natural(kit, block)
-  local w = kit.width(kit.plain(block.title) or "", TITLE) * 1.04 + 2 * PAD
-  for _, row in ipairs(block.rows) do
-    local style = ROW[row.k]
-    local text = (row.amount and row.amount .. " " or "") .. (kit.plain(row.name or row.text) or "")
-    local note = row.note and kit.width(kit.plain(row.note) or "", SMALL) + 14 or 0
-    w = math.max(w, text_left(row) + kit.width(text, style[2]) + note + PAD)
+-- Measure the title and rows incrementally before the geometry pass.
+function Cards.measure(kit, block, progress, limit)
+  if not progress.row then
+    progress.width = kit.width(kit.plain(block.title), TITLE) * 1.04 + 2 * PAD
+    progress.row = 1
+    limit = limit - 1
   end
-  return w + 2
+  local last = math.min(#block.rows, progress.row + limit - 1)
+  for i = progress.row, last do
+    local row = block.rows[i]
+    local style = ROW[row.k]
+    local text = (row.amount and row.amount .. " " or "") .. kit.plain(row.name or row.text)
+    local note = row.note and kit.width(kit.plain(row.note), SMALL) + 14 or 0
+    progress.width = math.max(progress.width, text_left(row) + kit.width(text, style[2]) + note + PAD)
+  end
+  limit = limit - (last - progress.row + 1)
+  progress.row = last + 1
+  if progress.row > #block.rows then return progress.width + 2, limit end
+  return nil, limit
 end
 
 -- The width a column needs for these cards, within the readable range.
@@ -404,24 +413,20 @@ function Cards.width(kit, blocks)
   for _, block in ipairs(blocks) do
     if block.kind == "recipe" or block.kind == "cell" then low, high = Cards.RECIPE_W[1], Cards.RECIPE_W[2] end
     if block.kind == "summary" then high = math.max(high, 270) end
-    w = math.max(w, natural(kit, block))
+    w = math.max(w, kit.measure and kit.measure[block] or Cards.measure(kit, block, {}, math.huge))
   end
   return math.ceil(math.min(high, math.max(low, w)))
 end
 
-function Cards.draw(kit, block, x, y, w, opts)
-  local h = math.max(Cards.height(block), opts and opts.height or 0)
-  if not (opts and opts.shadow == false) then kit.rect(x + 2, y + 2, w, h, SHADOW) end
-  kit.rect(x, y, w, h, BORDER)
-  kit.rect(x + 1, y + 1, w - 2, h - 2, BODY_COLOR)
-  local header = Cards.header_color(block.color)
-  kit.rect(x + 1, y + 1, w - 2, TITLE_H, header)
-  kit.rect(x + 1, y + TITLE_H - 1, w - 2, 2, { r = header.r * 0.86, g = header.g * 0.86, b = header.b * 0.86, a = 1 })
+function Cards.draw(kit, block, x, y, w, opts, theme, progress, limit)
+  theme = theme or Themes.resolve()
+  progress, limit = progress or {}, limit or math.huge
+  local h = progress.height or math.max(Cards.height(block), opts and opts.height or 0)
   local function put(prefix, caption, left, middle, limit, size, color, font, align)
     local plain = kit.plain(caption)
-    if not plain then
-      kit.text(prefix and Loc.join("[font=ssk-export-bold]", prefix, "[/font] ", caption) or caption, left, middle, limit, size, color, font, align)
-      return
+    if limit <= 0 then return end
+    if prefix and kit.width(prefix .. " ", size) >= limit then
+      plain, prefix = prefix .. " " .. plain, nil
     end
     local room = limit - (prefix and kit.width(prefix .. " ", size) or 0)
     local used
@@ -431,27 +436,52 @@ function Cards.draw(kit, block, x, y, w, opts)
     end
     kit.text(plain, left, middle, used, size, color, font, align)
   end
-  put(nil, block.title, x + PAD, y + 1 + TITLE_H / 2, (w - 2 * PAD) / 1.04, TITLE, Cards.TITLE_COLOR, BOLD)
-  local at = y + 1 + TITLE_H + 2
-  for _, row in ipairs(block.rows) do
+  if not progress.row then
+    if theme.card_shadow and not (opts and opts.shadow == false) then
+      kit.rect(x + 2, y + 2, w, h, theme.card_shadow)
+    end
+    kit.rect(x, y, w, h, theme.card_border)
+    kit.rect(x + 1, y + 1, w - 2, h - 2, theme.card_bg)
+    local header = Cards.header_color(block.color, theme)
+    kit.rect(x + 1, y + 1, w - 2, TITLE_H, header)
+    kit.rect(x + 1, y + TITLE_H - 1, w - 2, 2, { r = header.r * 0.86, g = header.g * 0.86, b = header.b * 0.86, a = 1 })
+    put(nil, block.title, x + PAD, y + 1 + TITLE_H / 2, (w - 2 * PAD) / 1.04, TITLE, theme.card_title, BOLD)
+    progress.height, progress.at, progress.row = h, y + 1 + TITLE_H + 2, 1
+    limit = limit - 1
+  end
+  local at = progress.at
+  local last = math.min(#block.rows, progress.row + limit - 1)
+  for i = progress.row, last do
+    local row = block.rows[i]
     local style = ROW[row.k]
     if row.line then
-      kit.rect(x + PAD, at + 3, w - 2 * PAD, 1, LINE)
+      kit.rect(x + PAD, at + 3, w - 2 * PAD, 1, theme.card_line)
       at = at + LINE_H
     end
     local middle, left, right = at + style[1] / 2, x + text_left(row), x + w - PAD
     if row.icon then kit.icon(row.icon, x + PAD, middle - ICON / 2, ICON) end
     if row.note then
-      local plain = kit.plain(row.note)
-      local width = plain and kit.width(plain, SMALL) or 60
-      put(nil, row.note, right, middle, width, SMALL, MUTED, PLAIN, "right")
+      local plain, known = kit.plain(row.note)
+      local width = kit.width(plain, SMALL)
+      local room = right - left - 8
+      if not known or width >= room then width = math.min(width, math.max(0, room / 2)) end
+      put(nil, row.note, right, middle, width, SMALL, theme.card_muted, PLAIN, "right")
       right = right - width - 8
     end
-    local color = row.tint and Cards.header_color(row.tint) or row.k == "item" and SOFT or style[3]
+    local color = theme[style[3]]
+    if row.tint then
+      if theme.id == "light" or theme.id == "print" then
+        color = theme.card_accent
+      else
+        color = Cards.header_color(row.tint, theme)
+      end
+    end
     put(row.amount, row.name or row.text, left, middle, right - left, style[2], color, style[4] or PLAIN)
     at = at + style[1]
   end
-  return h
+  limit = limit - (last - progress.row + 1)
+  progress.at, progress.row = at, last + 1
+  return h, progress.row > #block.rows, limit
 end
 
 ---------------------------------------------------------------------------
@@ -717,27 +747,28 @@ function Cards.arrange(kit, L, contents)
   return E
 end
 
-function Cards.draw_chart(kit, L, us, contents, show_markers)
+function Cards.draw_chart(kit, L, us, contents, show_markers, theme)
+  theme = theme or Themes.resolve()
   local chart, E = SK.chart, Cards.arrange(kit, L, contents)
   local columns = E.columns
   for _, placed in ipairs(E.lanes) do
     local lane = placed.lane
     local left, right = columns[placed.c0].x - 22, columns[placed.c1].x + columns[placed.c1].w + 22
-    kit.rect(left, placed.y, right - left, placed.h, palette.tint(lane.color, 0.10))
-    kit.rect(left, placed.y, 4, placed.h, palette.tint(lane.color, 0.35))
-    kit.label(lane.name, left + 10, placed.y + 12, right - left - 20, 14, { 0.85, 0.85, 0.85 }, BOLD)
+    kit.rect(left, placed.y, right - left, placed.h, Themes.lane_fill(theme, lane.color))
+    kit.rect(left, placed.y, 4, placed.h, Themes.lane_edge(theme, lane.color))
+    kit.label(lane.name, left + 10, placed.y + 12, right - left - 20, 14, theme.lane_label, BOLD)
     if lane.titled then
       for _, sub in ipairs(placed.subs) do
         local from, to = columns[sub.c0].x - 14, columns[sub.c1].x + columns[sub.c1].w + 14
-        kit.rect(from, sub.y, to - from, sub.h, palette.tint(lane.color, 0.10))
-        kit.rect(from, sub.y, to - from, 1, palette.tint(lane.color, 0.35))
-        kit.label(sub.sub.name, from + 4, sub.y + 9, to - from - 8, 12, SOFT, PLAIN)
+        kit.rect(from, sub.y, to - from, sub.h, Themes.lane_fill(theme, lane.color))
+        kit.rect(from, sub.y, to - from, 1, Themes.lane_edge(theme, lane.color))
+        kit.label(sub.sub.name, from + 4, sub.y + 9, to - from - 8, 12, theme.card_soft, PLAIN)
       end
     end
   end
 
   for _, sg in ipairs(E.segments) do
-    local color = palette.tint(palette.muted(chart.color(us, sg.link)))
+    local color = Themes.ribbon_color(theme, chart.color(us, sg.link))
     local pieces = Geometry.route(sg, sg.xa, sg.xb, sg.y1, sg.y2)
     if sg.b.via then Geometry.rect(pieces, sg.xb, sg.b.outs[1].y1, sg.b.w, sg.t) end
     kit.ribbon(pieces, color)
@@ -745,7 +776,7 @@ function Cards.draw_chart(kit, L, us, contents, show_markers)
 
   for i, R in ipairs(E.returns) do
     if #R.sources > 0 and #R.targets > 0 then
-      local color = kit.return_color(node_color(R.route.sources[1]))
+      local color = Themes.return_color(theme, node_color(R.route.sources[1]))
       local first, last, stops = math.huge, -math.huge, {}
       local function reach(at, kind)
         first, last = math.min(first, at), math.max(last, at)
@@ -768,14 +799,14 @@ function Cards.draw_chart(kit, L, us, contents, show_markers)
       if show_markers then
         chart.return_markers(R.y, stops, 1, function(sprite, x, y, size) kit.icon(sprite, x, y, size) end)
       end
-      kit.label(chart.return_caption(R.route), first + 6, R.y + 14, 480, 12, SOFT, PLAIN)
+      kit.label(chart.return_caption(R.route), first + 6, R.y + 14, 480, 12, theme.card_soft, PLAIN)
     end
   end
 
   for ci, col in ipairs(L.cols) do
     for _, n in ipairs(col) do
       local item = E.items[n.key]
-      local color = palette.tint(node_color(n), 1)
+      local color = Themes.node_color(theme, node_color(n))
       if item.stub_out > 0 then kit.stub(item.x + item.w, item.stub_out_y, item.stub_out, true) end
       if item.stub_in > 0 then kit.stub(item.x - View.STUB, item.stub_in_y, item.stub_in, false) end
       local bar_top, bar_bottom = math.huge, -math.huge
@@ -792,9 +823,9 @@ function Cards.draw_chart(kit, L, us, contents, show_markers)
           high = low + 22
         end
         bar_top, bar_bottom = math.min(bar_top, low), math.max(bar_bottom, high)
-        kit.rect(x, low, BAR, high - low, n.is_cell and palette.tint(palette.GREY, 1) or color)
+        kit.rect(x, low, BAR, high - low, n.is_cell and Themes.node_color(theme, palette.GREY) or color)
         if n.is_cell then
-          for _, sg in ipairs(list) do kit.rect(x, sg[edge], BAR, sg.t, palette.tint(chart.color(us, sg.link), 1)) end
+          for _, sg in ipairs(list) do kit.rect(x, sg[edge], BAR, sg.t, Themes.node_color(theme, chart.color(us, sg.link))) end
         end
       end
       bar(item.ins, "y2", item.stub_in_y, item.stub_in, item.legs_in, item.x)
@@ -809,18 +840,18 @@ function Cards.draw_chart(kit, L, us, contents, show_markers)
       local y = y0
       for i, block in ipairs(item.blocks) do
         local opts = { shadow = false, height = i == #item.blocks and Cards.height(block) + extra or nil }
-        y = y + Cards.draw(kit, block, item.x + BAR, y, item.w - 2 * BAR, opts) + STACK_GAP
+        y = y + (kit.card or Cards.draw)(kit, block, item.x + BAR, y, item.w - 2 * BAR, opts, theme) + STACK_GAP
       end
       item.bar_top, item.bar_bottom = bar_top < math.huge and bar_top or nil, bar_bottom > -math.huge and bar_bottom or nil
       item.card_top, item.card_bottom = y0, y - STACK_GAP
       for _, loop in ipairs(n.loops) do
         if not loop.routed then
-          kit.label("↺", item.x - 14, item.y + 12, 18, 14, WHITE, BOLD)
+          kit.label("↺", item.x - 14, item.y + 12, 18, 14, theme.card_text, BOLD)
           break
         end
       end
     end
-    kit.label(chart.heading(L, us, L.col_tiers[ci], ci), columns[ci].x + BAR, 15, columns[ci].w + CARD_GAP - 24, 12, MUTED, BOLD)
+    kit.label(chart.heading(L, us, L.col_tiers[ci], ci), columns[ci].x + BAR, 15, columns[ci].w + CARD_GAP - 24, 12, theme.card_muted, BOLD)
   end
   return E
 end
@@ -830,8 +861,8 @@ end
 ---------------------------------------------------------------------------
 local COLUMN_PAD, BAND_LEFT, BAND_GAP = 30, 14, 6
 
--- A copy of the layout whose columns are at least as wide as the cards under
--- them. The extra room goes between a node's name and the next gap's bends, so
+-- A copy of the layout whose columns fit the cards and badge rows.
+-- The extra room goes between a node's name and the next gap's bends, so
 -- every ribbon keeps its shape. Returns the copy, each column's left edge and width.
 function Cards.widen(L, widths)
   local count = #L.cols
@@ -913,24 +944,63 @@ function Cards.widen(L, widths)
   return W, spans
 end
 
--- draw_compact(layout) paints the ordinary chart and returns its lowest edge.
-function Cards.draw_tiers(kit, L, contents, draw_compact)
-  local widths = {}
-  for ci, tier in ipairs(contents.tiers) do widths[ci] = #tier.blocks > 0 and Cards.width(kit, tier.blocks) or 0 end
+local function badge_row(kit, tags, hint)
+  local row = { badges = {} }
+  local x = View.NODE_W + 6
+  for _, tag in ipairs(tags or {}) do
+    local plain, known = kit.plain(tag.text)
+    local width = math.ceil(kit.width(plain, 10))
+    local w = (known and width or math.min(width, 24)) + 9
+    row.badges[#row.badges + 1] = { x = x, w = w, tag = tag }
+    x = x + w + 3
+  end
+  if hint then
+    local plain, known = kit.plain(hint)
+    local width = math.ceil(kit.width(plain, 11))
+    local w = known and width or math.min(width, 120)
+    row.hint = { x = x + 2, w = w, text = hint }
+    row.w = row.hint.x + w
+  else
+    row.w = x - 3
+  end
+  return row
+end
+
+-- draw_compact(layout, badge_rows) paints the chart and returns its lowest edge.
+function Cards.draw_tiers(kit, L, contents, draw_compact, theme)
+  theme = theme or Themes.resolve()
+  local widths, card_widths, badge_rows = {}, {}, {}
+  for ci, tier in ipairs(contents.tiers) do
+    local col = L.cols[ci]
+    local left = L.col_x[ci]
+    for _, n in ipairs(col) do left = math.min(left, n.x) end
+    local badge_width = 0
+    for _, n in ipairs(col) do
+      local tags, hint = contents.tags[n.key], contents.hints[n.key]
+      if tags or hint then
+        local row = badge_row(kit, tags, hint)
+        badge_rows[n.key] = row
+        badge_width = math.max(badge_width, n.x - left + row.w)
+      end
+    end
+    card_widths[ci] = #tier.blocks > 0 and Cards.width(kit, tier.blocks) or 0
+    widths[ci] = math.max(card_widths[ci], badge_width)
+  end
   local W, spans = Cards.widen(L, widths)
   local bands = {}
-  for ci, span in ipairs(spans) do bands[ci] = kit.rect(span.x - BAND_LEFT, 2, span.w, 10, BAND) end
-  local line = math.ceil(draw_compact(W)) + 18
+  for ci, span in ipairs(spans) do bands[ci] = kit.rect(span.x - BAND_LEFT, 2, span.w, 10, theme.card_band) end
+  local line = math.ceil(draw_compact(W, badge_rows)) + 18
   local left, right = spans[1].x - BAND_LEFT, spans[#spans].x - BAND_LEFT + spans[#spans].w
   kit.rect(left, line, right - left, 2, { r = 0.42, g = 0.42, b = 0.43, a = 1 })
   local placed, bottom = {}, line
   for ci, tier in ipairs(contents.tiers) do
     local y = line + 34
     if #tier.blocks > 0 then
-      kit.label(tier.heading, spans[ci].x, line + 18, spans[ci].w - 2 * BAND_LEFT, 13, WHITE, BOLD)
+      kit.label(tier.heading, spans[ci].x, line + 18, spans[ci].w - 2 * BAND_LEFT, 13, theme.card_text, BOLD)
       for _, block in ipairs(tier.blocks) do
-        local h = Cards.draw(kit, block, spans[ci].x, y, widths[ci])
-        placed[#placed + 1] = { ci = ci, block = block, x = spans[ci].x, y = y, w = widths[ci], h = h }
+        local w = card_widths[ci]
+        local h = (kit.card or Cards.draw)(kit, block, spans[ci].x, y, w, nil, theme)
+        placed[#placed + 1] = { ci = ci, block = block, x = spans[ci].x, y = y, w = w, h = h }
         y = y + h + 14
       end
     end

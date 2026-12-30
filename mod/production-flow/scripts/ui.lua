@@ -1864,7 +1864,9 @@ function UI.on_selection(e)
   if not el or el.valid == false then return false end
   local tags = el.tags
   if not tags or next(tags) == nil then return false end
-  if ExportUI.on_selection(game.get_player(e.player_index), el) then return true end
+  if tags.ssk_ui == "export_png_style" or tags.ssk_ui == "export_png_theme" then
+    return ExportUI.on_selection(game.get_player(e.player_index), el)
+  end
   if tags.ssk_ui == "observed_force" then
     local player = game.get_player(e.player_index)
     if not ForceScope.spectator(player) then return true end
