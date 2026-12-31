@@ -3,6 +3,7 @@ local ForceScope = require("scripts.force_scope")
 local Loc=require("scripts.locale")
 local Data=require("scripts.se_transfer_data")
 local Cannons=require("scripts.se_cannons")
+local Rockets=require("scripts.se_rockets")
 local Panels=require("scripts.se_transfer_panels")
 local Manifest=require("scripts.transfer_manifest_ui")
 local Canvas=require("scripts.canvas")
@@ -546,7 +547,16 @@ function UI.render(content,player,surface,period,state,width,height)
     state.period=period
   end
   state.view=state.view or "flow";state.history=state.history or {}
-  if not state.endpoints or state.rescan_endpoints then state.endpoints=Cannons.discover(surface,ForceScope.view(player));state.rescan_endpoints=nil end
+  if not state.endpoints or state.endpoints.launch_truncated == nil or state.endpoints.landing_truncated == nil
+    or state.endpoints.rocket_truncated == nil or state.rescan_endpoints then
+    local force=ForceScope.view(player)
+    local endpoints=Cannons.available() and Cannons.discover(surface,force) or {}
+    local rockets=Rockets.available() and Rockets.discover(surface,force) or {launch_pads={},landing_pads={},launch_truncated=false,landing_truncated=false,truncated=false}
+    endpoints.launch_pads,endpoints.landing_pads=rockets.launch_pads,rockets.landing_pads
+    endpoints.launch_truncated, endpoints.landing_truncated = rockets.launch_truncated, rockets.landing_truncated
+    endpoints.rocket_truncated=rockets.truncated
+    state.endpoints,state.rescan_endpoints=endpoints,nil
+  end
   local base=Data.query(ForceScope.view(player),surface,game.tick,period,{timing="either",_skip_groups=true})
   state.cannon_shots=#(base.unpaired or {})
   local materials=choices(base,player,surface,state)

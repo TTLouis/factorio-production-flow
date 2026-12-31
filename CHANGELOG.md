@@ -6,6 +6,22 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.5.26 — 2026-12-31
+
+### Optimizations
+
+- Zooming in, zooming out, and fitting large Full Sankey, Cells, and Electricity charts now reuse the current layout and routes in single-player, painting 3-4x faster while keeping the existing chart, minimap, and inspector responsive until the replacement is ready.
+- Spread camera render-object retirement cleanly across ticks (at most 72 destructions per tick, zero bulk visibility writes) using reserved camera slots, including during live window resizes.
+- Debounce Factorio window and UI-scale resize redraws during unpaused gameplay so dragging a window border rebuilds once after resizing settles (rebuilds stay immediate while paused).
+
+### Gui
+
+- Removed the redundant "Total is the default. Select an entity to focus its history." footer note from the Transfers History entity sidebar to give entity rows more vertical room.
+
+### Bugfixes
+
+- Space Exploration Transfers → History now discovers and lists cargo rocket launch pads and landing pads on the selected surface even when they have zero shipments in the current period, with independent 256-entity discovery limits and a localized partial-list notice if a limit is reached.
+
 ## 0.5.25 — 2026-12-30
 
 ### Features

@@ -1645,7 +1645,7 @@ function V.build(player, us, W, viewH, source, automatic, defer)
     L.render_fingerprint = Budget.fingerprint(signature, L, {
       minimum_evidence, has_mining and L.seconds, source and source.empty, L.column_labels, L.all_tiers, L.details and L.details.rates,
       L.details and RecipeDetails.machine_counts(L.details), (source or us.neighborhood) and us.sel, us.pinned, us.show_labels,
-      us.chart_zoom, us.chart_fit, us.renderer, us.color_mode, player.display_scale, us.detailed_ribbons,
+      us.renderer, us.color_mode, player.display_scale, us.detailed_ribbons,
       player.mod_settings["ssk-return-direction-markers"] and player.mod_settings["ssk-return-direction-markers"].value,
       stock_known, stock_snap, status_snap,
     })

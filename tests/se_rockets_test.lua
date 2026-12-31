@@ -11,6 +11,65 @@ local own={valid=true,index=1}
 local other={valid=true,index=2}
 game={tick=0,forces={player=own,other=other},surfaces={[1]=a,[2]=b}}
 prototypes={item={iron={stack_size=100},copper={stack_size=1}}}
+local function pad(unit,name,surface,force)
+  return {valid=true,unit_number=unit,name=name,surface=surface or a,force=force or own,position={x=unit,y=0},
+    get_inventory=function() error("Discovery must not inspect pad inventories") end}
+end
+local launch_name,landing_name="se-rocket-launch-pad","cargo-landing-pad"
+local legacy_landing_name="se-rocket-landing-pad"
+local found={pad(4,launch_name),pad(3,landing_name),pad(2,launch_name),pad(1,legacy_landing_name),
+  pad(5,launch_name,b),pad(6,landing_name,a,other),{valid=false},pad(7,"other-entity")}
+local queries=0
+a.find_entities_filtered=function(filter)
+  queries=queries+1
+  assert(filter.force==own and filter.limit==257)
+  local allowed, matches = {}, {}
+  for _, name in ipairs(filter.name) do allowed[name] = true end
+  assert(not (allowed[launch_name] and allowed[landing_name]))
+  for _, entity in ipairs(found) do
+    if allowed[entity.name] then matches[#matches + 1] = entity end
+    if #matches == filter.limit then break end
+  end
+  return matches
+end
+prototypes.entity={[launch_name]={},[landing_name]={},[legacy_landing_name]={}}
+local discovered=R.discover(a,own)
+assert(not discovered.truncated and discovered.observed_tick==game.tick)
+assert(#discovered.launch_pads==2 and discovered.launch_pads[1].endpoint.unit_number==2
+  and discovered.launch_pads[2].endpoint.unit_number==4 and discovered.launch_pads[1].endpoint.kind=="rocket_sender")
+assert(#discovered.landing_pads==2 and discovered.landing_pads[1].endpoint.unit_number==1
+  and discovered.landing_pads[2].endpoint.unit_number==3 and discovered.landing_pads[1].endpoint.kind=="rocket_receiver")
+prototypes.entity={[launch_name]={},[landing_name]={}}
+discovered=R.discover(a,own)
+assert(#discovered.launch_pads==2 and #discovered.landing_pads==1 and discovered.landing_pads[1].endpoint.name==landing_name)
+prototypes.entity={[launch_name]={}}
+discovered=R.discover(a,own)
+assert(#discovered.launch_pads==2 and #discovered.landing_pads==0)
+prototypes.entity={}
+assert(#R.discover(a,own).launch_pads==0 and queries==5,"Missing prototypes must not trigger an entity query")
+prototypes.entity=nil
+local previous_queries=queries
+discovered=R.discover(a,own)
+assert(#discovered.launch_pads==0 and #discovered.landing_pads==0 and discovered.truncated==false
+  and queries==previous_queries,"An absent prototype catalog must skip both entity queries")
+assert(#R.discover(a,{valid=false}).launch_pads==0 and #R.discover({valid=false},own).landing_pads==0)
+prototypes.entity={[launch_name]={},[landing_name]={}}
+script.active_mods["space-exploration"]=nil
+assert(#R.discover(a,own).launch_pads==0 and queries==5,"Unavailable discovery must skip the scan")
+script.active_mods["space-exploration"]="0.7.64"
+found={}
+for i=256,1,-1 do found[#found+1]=pad(i,launch_name) end
+assert(not R.discover(a,own).truncated,"Exactly 256 candidates is not truncated")
+for i=1,257 do found[#found+1]=pad(256+i,landing_name) end
+discovered=R.discover(a,own)
+assert(discovered.truncated and not discovered.launch_truncated and discovered.landing_truncated
+  and #discovered.launch_pads==256 and #discovered.landing_pads==256
+  and discovered.launch_pads[1].endpoint.unit_number==1 and discovered.launch_pads[256].endpoint.unit_number==256)
+found[#found+1]=pad(514,launch_name)
+discovered=R.discover(a,own)
+assert(discovered.launch_truncated and discovered.landing_truncated
+  and #discovered.launch_pads==256 and #discovered.landing_pads==256)
+a.find_entities_filtered=nil
 local cargo_modifier,pad_modifier=.9,.8
 local zones={
   [1]={surface_index=1,type="planet",stellar_position={x=4,y=8},star_gravity_well=20,planet_gravity_well=10},
@@ -85,4 +144,4 @@ other.valid=false;other.index=nil
 setmetatable(other,{__index=function(_,key) if key=='index' then error('Invalid force index access') end end})
 for i=2,4100 do R.on_launch(event(i,i,a,b,own,{{name='iron',count=1}})) end
 assert(R.query(own,a,4100,600).shipments==4096,'Deleted-force history broke overflow')
-print('SE ROCKETS PASS: exact qualities, duplicate/reload, directional scope, force isolation, unknown receipts, padless ambiguity and bounded retention')
+print('SE ROCKETS PASS: scoped and bounded pad discovery, exact qualities, duplicate/reload, directional scope, force isolation, unknown receipts, padless ambiguity and bounded retention')

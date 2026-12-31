@@ -26,6 +26,7 @@ local INSPECTOR_W = 328
 local OVERVIEW_CHAIN_LIMIT = 80
 local EMPTY_LIST = {}
 local retire_layers
+local zoom_charts = {}
 
 local function round(v) return math.floor(v + 0.5) end
 
@@ -1217,6 +1218,7 @@ local function plot_background(canvas, w, h)
 end
 
 local PAINT_BUDGET = 72
+local ZOOM_PAINT_BUDGET = 144
 
 local function paint_stages(work, sliced, stages, budget)
   budget = budget or PAINT_BUDGET
@@ -1328,8 +1330,8 @@ local function paint_reachable(work, neighbors, visited, key, edge_count, take)
   return true
 end
 
-local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns, label_bound, work)
-  local sliced = work ~= nil
+local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_balance, detailed_ribbons, overview_returns, label_bound, work, paths)
+  local sliced = work ~= nil and not work.immediate
   work = work or {}
   local first = work.late == nil
   local selection = st.selection
@@ -1403,7 +1405,9 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
 
   -- 2. Shared route primitives; backend selection cannot change the route.
   local function ribbon(l, xa, xb, color)
-    local route = Geometry.route(l, xa, xb, l.y1, l.y2)
+    -- A zoom repaints the same layout in the same route order as the published plot.
+    local previous = paths and paths[#st.paths + 1]
+    local route = previous and previous.pieces or Geometry.route(l, xa, xb, l.y1, l.y2)
     local link = l.link or l
     st.paths[#st.paths + 1] = { from=l.from, to=l.to, pieces=route, color=color, weight=link.w }
     if work.chain then
@@ -1854,7 +1858,7 @@ local function draw(canvas, L, us, st, player, W, H, zoom, recipe_icons, read_ba
       if not work.chain then return true end
       return paint_columns(work, L.cols, take, 3, function(n) highlight_node(st.node_visuals[n.key], n.key, work.chain) end)
     end,
-  })
+  }, paths and ZOOM_PAINT_BUDGET)
   work.count = count
   if not done then return nil, nil end
   if not sliced then return count, highlight(st, st.selected) end
@@ -2095,12 +2099,13 @@ local function select_node_visual(st, canvas, key, us, active)
   end
 end
 
-local function apply_chart_selection(st, canvas, us)
+local function apply_chart_selection(st, canvas, us, keep_overview)
   local key = chart_selection(us)
   if st.selected ~= key then select_node_visual(st, canvas, st.selected, us, false) end
   st.selected = key
   select_node_visual(st, canvas, key, us, true)
-  select_overview(st.selection.map, key, highlight(st, key))
+  local chain = highlight(st, key)
+  if not keep_overview then select_overview(st.selection.map, key, chain) end
 end
 
 local function clamp_pan(value, maximum)
@@ -2249,6 +2254,12 @@ local function recipe_materials(body, parts, heading, options, us, width)
   end
 end
 
+local function place_selection_drawer(summary, height, drawer_x, inspector_h)
+  local top, drawer_height = -height + 4, inspector_h - 8
+  summary.style.height, summary.style.left_margin = drawer_height, drawer_x
+  summary.style.top_margin, summary.style.bottom_margin = top, -(top + drawer_height)
+end
+
 local function render_selection(parent, L, us, width, height, player, options, drawer_x, inspector_h)
   local key, sidx = chart_selection(us), us.sidx or player.surface.index
   local focus = us.view == "focus"
@@ -2328,9 +2339,7 @@ local function render_selection(parent, L, us, width, height, player, options, d
   if not key then return end
   if drawer_x and not keep then
     -- Cancel the drawer's height so opening a selection leaves the chart in place.
-    local top, drawer_height = -height + 4, inspector_h - 8
-    summary.style.height, summary.style.left_margin = drawer_height, drawer_x
-    summary.style.top_margin, summary.style.bottom_margin = top, -(top + drawer_height)
+    place_selection_drawer(summary, height, drawer_x, inspector_h)
     summary.visible = not (options.hidden_drawer or staged == "build" or us.settings_open)
   end
 
@@ -2401,6 +2410,16 @@ end
 -- st: runtime per-player render state (ribbon element refs for hover)
 local function render_key(pi, view)
   return (view == "focus" or view == "electricity" or view == "cells") and pi .. ":" .. view or pi
+end
+
+local function chart_render_view(us)
+  return us.cell_panel and "cells" or us.is_electricity_chart and "electricity" or us.view
+end
+
+local function forget_zoom_charts(index)
+  zoom_charts[index] = nil
+  zoom_charts[render_key(index, "cells")] = nil
+  zoom_charts[render_key(index, "electricity")] = nil
 end
 
 local function rstate(pi, view)
@@ -2663,6 +2682,7 @@ function SK.step_inspections(tick)
 end
 
 function SK.clear_window_state(index)
+  forget_zoom_charts(index)
   for _, field in ipairs({ "sk_render", "sk_inspections" }) do
     local states = storage[field]
     if states then
@@ -2719,9 +2739,49 @@ local function chart_settings(player)
   return table.concat(values, "|")
 end
 
+-- A joining peer can replay GUI events with cold module locals. Only use the
+-- transient layout to choose a different drawing schedule in single player.
+local function can_cache_zoom()
+  return not (game.is_multiplayer and game.is_multiplayer())
+end
+
+local ZOOM_SCOPE_FIELDS = {"sidx", "period", "view", "preset", "layout", "heights", "height_mode", "lines", "split_raw",
+  "renderer", "tier_mode", "tier_lo", "tier_hi", "top_n", "reflow", "show_labels", "color_mode", "plain_names",
+  "sidebar_folded", "is_cell_chart", "is_electricity_chart", "cell_panel", "focus", "neighborhood"}
+local ZOOM_LAYOUT_MAPS = {"hidden", "collapsed", "overview_open", "pos", "gpos", "lpos"}
+
+local function zoom_scope(player, us)
+  local root = storage.ui and storage.ui[player.index]
+  local cells = us.cell_panel and root and root.cells
+  local force_cells = cells and ForceScope.data().production_cells
+  local res = player.display_resolution
+  local managed = player.mod_settings["ssk-live-sankey-overview"]
+  local scope = {
+    surface=us.sidx or player.surface.index, force=ForceScope.view_index(player), owner=player.force.index,
+    settings=chart_settings(player), managed=managed and managed.value, scale=player.display_scale,
+    width=res.width, height=res.height, tab=root and root.tab_id,
+    selected_cell=cells and cells.selected, cell_scope=cells and cells.scope, cell_mode=cells and cells.mode,
+    cell_view=cells and cells.view, cell_revision=force_cells and force_cells.revision,
+    cell_full_speed=us.is_electricity_chart and root and root.bal_cell_full_speed,
+  }
+  for _, field in ipairs(ZOOM_SCOPE_FIELDS) do scope[field] = us[field] end
+  return scope
+end
+
+local function same_zoom_fields(previous, current)
+  for key, value in pairs(previous) do if current[key] ~= value then return false end end
+  for key, value in pairs(current) do if previous[key] ~= value then return false end end
+  return true
+end
+
 function SK.draw_pending(index)
   local draws = storage.sk_draws
   return draws ~= nil and draws.jobs[index] ~= nil
+end
+
+function SK.zoom_draw_pending(index)
+  local job = storage.sk_draws and storage.sk_draws.jobs[index]
+  return job and job.zoom_only
 end
 
 function SK.draw_blocks_input(index)
@@ -2784,6 +2844,7 @@ local function drain_retired(index, immediate)
       if not immediate then limit = CLEAR_CAMERA_BATCH end
       Canvas.clear(index, limit, layer.camera)
     else
+      if layer.camera then Canvas.clear(index, nil, layer.camera) end
       queue[#queue] = nil
     end
   until not immediate or #queue == 0
@@ -2795,19 +2856,12 @@ function SK.retiring(index)
   return storage.sk_retired ~= nil and storage.sk_retired[index] ~= nil
 end
 
-function SK.discard_retired(index, cameras_only)
-  if cameras_only then
-    -- Other tabs reuse the player's camera region immediately. The hidden
-    -- widgets, however, can still be disposed of within the normal budget.
-    for _, layer in ipairs(storage.sk_retired and storage.sk_retired[index] or {}) do
-      if layer.camera then Canvas.clear(index, nil, layer.camera) end
-    end
-    return
-  end
+function SK.discard_retired(index)
   drain_retired(index, true)
 end
 
-function SK.cancel_draw(index, replace)
+function SK.cancel_draw(index, replace, keep_zoom)
+  if not keep_zoom then forget_zoom_charts(index) end
   local draws = storage.sk_draws
   local job = draws and draws.jobs[index]
   if not job then return end
@@ -2817,8 +2871,10 @@ function SK.cancel_draw(index, replace)
   if job.buffered then
     -- The published chart stays, without the change this drawing was asked for.
     local shown = storage.sk_render and storage.sk_render[job.render_key or index]
-    if shown and not job.only_auto then shown.redraw = true end
-    if job.stage_details then
+    if shown and not job.only_auto and not (job.zoom_only and keep_zoom) then shown.redraw = true end
+    if job.zoom_only then
+      retire_layers(index, job.canvas, nil, nil, job.plot.camera)
+    elseif job.stage_details then
       retire_layers(index, job.canvas, job.side and job.side.valid and job.side.ssk_next_overview, nil,
         job.plot.camera, staged_selection(job.inspector))
     else
@@ -2844,10 +2900,12 @@ function SK.cancel_draw(index, replace)
   if job.canvas.valid then job.canvas.clear() end
   if job.side and job.side.valid then job.side.clear() end
   if job.drawer and job.c.valid and job.c.ssk_selected_material then job.c.ssk_selected_material.destroy() end
-  Canvas.clear(index)
+  local camera = Canvas.set_aside(index)
+  if camera.slot ~= nil or #camera.objs > 0 then retire_layers(index, nil, nil, nil, camera) end
 end
 
 function SK.cancel_draws()
+  zoom_charts = {}
   local draws = storage.sk_draws
   if draws then
     for index in pairs(draws.jobs) do SK.cancel_draw(index) end
@@ -2872,6 +2930,7 @@ function SK.cell_chart_due(player, plot, scope, chart)
 end
 
 function SK.retire_cell_chart(index, c)
+  zoom_charts[render_key(index, "cells")] = nil
   local pane = c and c.valid and SK.scroll_pane(c)
   if pane and pane.ssk_canvas then retire_layers(index, pane.ssk_canvas) end
   if c and c.valid and c.ssk_size_notice then c.ssk_size_notice.visible = false end
@@ -2890,6 +2949,7 @@ end
 -- Other tabs reuse the render state and, with the camera renderer, the player's
 -- drawing. Keep both for a finished Full Sankey until the player returns to it.
 function SK.park_chart(index, c)
+  zoom_charts[index] = nil
   local st = finished_chart(index, c)
   if not st then return false end
   storage.sk_parked = storage.sk_parked or {}
@@ -2915,11 +2975,21 @@ function SK.restore_chart(index)
   forget_parked(index)
 end
 
-function SK.drop_parked(index)
+function SK.drop_parked(index, retire_camera)
+  zoom_charts[index] = nil
   local parked = storage.sk_parked and storage.sk_parked[index]
   if not parked then return end
-  if parked.camera then Canvas.clear(index, nil, parked.camera) end
+  if parked.camera then
+    if retire_camera then retire_layers(index, nil, nil, nil, parked.camera)
+    else Canvas.clear(index, nil, parked.camera) end
+  end
   forget_parked(index)
+end
+
+function SK.retire_window_cameras(index)
+  SK.drop_parked(index, true)
+  local camera = Canvas.set_aside(index)
+  if camera.slot ~= nil or #camera.objs > 0 then retire_layers(index, nil, nil, nil, camera) end
 end
 
 -- Whether the finished chart still belongs to this window and scope.
@@ -2982,7 +3052,11 @@ local function chart_readers(player, job)
     else icons = observed_recipe_icons(player, job.us) end
   end
   local model = job.model
-  if not job.source and model and model.used and model.rates
+  local shown = job.zoom_only and storage.sk_render[job.render_key]
+  local rows = shown and shown.selection and shown.selection.material_rows
+  if rows and next(rows) then
+    reader = function(key) return rows[key] end
+  elseif not job.source and model and model.used and model.rates
     and (job.nn > 0 or (job.inspector and chart_selection(job.us))) then
     local read
     reader = function(key)
@@ -2993,7 +3067,30 @@ local function chart_readers(player, job)
   return icons, reader
 end
 
-local function finish_chart(player, job, read_balance, recipe_icons)
+local ZOOM_PAINT_FIELDS = {"c", "body", "visibility", "pane", "side", "inspector", "us", "render_key", "cell_overview", "full_chart",
+  "sidebar_chart", "drawer", "layout", "nn", "chart_w", "inspector_w", "sidebar_w", "detailed_ribbons",
+  "managed_scroll", "reserve_horizontal", "settings", "model", "balance_snapshot", "icons", "staged"}
+
+local function remember_zoom_chart(player, job)
+  local us = job.us
+  if not (job.nn > 0 and (job.full_chart or job.source and job.source.chart_zoom)
+    and us.view ~= "focus" and not us.neighborhood and can_cache_zoom()) then return end
+  local chart, maps = {}, {}
+  for _, field in ipairs(ZOOM_PAINT_FIELDS) do chart[field] = job[field] end
+  chart.viewH = job.viewH
+  local source = job.source
+  if source then chart.source = {chart_zoom=source.chart_zoom, fit_if_readable=source.fit_if_readable} end
+  for _, field in ipairs(ZOOM_LAYOUT_MAPS) do
+    local copy = {}
+    for key, value in pairs(us[field] or {}) do copy[key] = value end
+    maps[field] = copy
+  end
+  local st = job.st
+  zoom_charts[job.render_key] = {chart=chart, scope=zoom_scope(player, us), maps=maps, canvas=job.canvas,
+    signature=us.layout_snapshot and us.layout_snapshot.signature, data_tick=st.data_tick}
+end
+
+local function finish_chart(player, job)
   local L, us, st = job.layout, job.us, job.st
   local chart_w, viewH, zoom = job.chart_w, job.viewH, job.zoom
   local CW, CH, inner_w, inner_h = job.CW, job.CH, job.inner_w, job.inner_h
@@ -3045,19 +3142,22 @@ local function finish_chart(player, job, read_balance, recipe_icons)
     selection.inner_w, selection.inner_h = inner_w, inner_h
     st.completed_canvas = canvas
   end
-  if job.full_chart then
-    st.completed_canvas, st.surface, st.period = canvas, us.sidx, us.period
+  if job.full_chart or job.source and job.source.chart_zoom then
+    st.completed_canvas, st.surface, st.period, st.cell_overview = canvas, us.sidx, us.period, job.cell_overview
     st.force = ForceScope.view_index(player)
     st.renderer, st.scale, st.settings = us.renderer, player.display_scale, job.settings
     st.camera = us.renderer == "poly" and job.nn > 0 or nil
-    st.data_tick, st.redraw = job.request_tick or game.tick, nil
-  elseif us.cell_panel then
-    st.completed_canvas, st.cell_overview = canvas, job.cell_overview
-    st.surface, st.period, st.force = us.sidx, us.period, ForceScope.view_index(player)
-    st.settings, st.data_tick, st.redraw = job.settings, job.data_tick or game.tick, nil
+    st.data_tick, st.redraw = job.data_tick or job.request_tick or game.tick, nil
   end
-  us.zoom_pending, us.render_fingerprint = nil, L.render_fingerprint
+  us.zoom_pending, us.fit_pending, us.render_fingerprint = nil, nil, L.render_fingerprint
   us.last_order, us.last_lanes, us.last_subs = L.order, L.lane_order, L.sub_order
+  if job.keep_inspector then
+    local summary = job.drawer and job.inspector.ssk_selected_material
+    if summary then place_selection_drawer(summary, viewH, job.drawer_x, job.inspector_h) end
+    local inspection = storage.sk_inspections and storage.sk_inspections[job.render_key]
+    if inspection then inspection.canvas = canvas end
+  end
+  remember_zoom_chart(player, job)
 end
 
 local function compute_zoom(us, L, source, scalable_chart, chart_w, viewH)
@@ -3141,18 +3241,19 @@ local function paint_chart(player, job)
     return false
   end
   local recipe_icons, read_balance = chart_readers(player, job)
+  local shown = job.zoom_only and storage.sk_render[job.render_key]
   if not job.paint_done then
     if job.nn > 0 and not job.plot_done then
       local count, chain = draw(job.canvas, L, us, st, player, job.CW, job.CH, job.zoom, recipe_icons, read_balance,
-        job.detailed_ribbons, job.overview_returns, job.label_bound, job.plot)
+        job.detailed_ribbons, job.overview_returns, job.label_bound, job.plot, shown and shown.paths)
       if job.progress then
         job.bar.value = 0.36 + 0.46 * (job.plot.progress or 0)
         if count == nil then return false end
       end
       job.plot_done, job.chain = true, chain
-      if job.progress and job.side then return false end
+      if job.progress and job.side and not job.keep_overview then return false end
     end
-    if job.side then
+    if job.side and not job.keep_overview then
       local scale, x, y, map = render_overview(job.side, L, st.selected, st.paths or {}, job.chain,
         job.sidebar_w, job.viewH, player, job.managed_scroll, job.overview_bands, job.overview_returns, job.map,
         job.buffered and job.stage_details)
@@ -3164,13 +3265,13 @@ local function paint_chart(player, job)
       st.selection.map = map
     end
     job.paint_done = true
-    if job.progress and job.inspector then
+    if job.progress and job.inspector and not job.keep_inspector then
       job.bar.value = 0.95
       job.card = {}
       return false
     end
   end
-  if job.inspector then
+  if job.inspector and not job.keep_inspector then
     local card_key = chart_selection(us)
     if job.card and job.card_key ~= card_key then
       local stale = staged_selection(job.inspector)
@@ -3184,34 +3285,35 @@ local function paint_chart(player, job)
     if pending == "pending" then return false end
   end
   local previous_card
-  if job.stage_details and job.inspector then
+  if job.stage_details and job.inspector and not job.keep_inspector then
     previous_card = publish_selection(job.inspector, L, us, job.inspector_w, job.viewH, player, job.drawer_x, job.inspector_h)
   end
   if st.selection then
-    if job.nn > 0 then apply_chart_selection(st, job.canvas, us)
+    if job.keep_overview then st.selection.map = shown.selection.map end
+    if job.nn > 0 then apply_chart_selection(st, job.canvas, us, job.keep_overview)
     else st.selected = chart_selection(us) end
   end
-  if job.progress then
-    if job.buffered then
-      SK.clear_hover(player.index)
-      local old = job.plot.camera and Canvas.exchange(player.index, job.plot.camera)
-      local side = job.body.ssk_sidebar
-      if job.stage_details then side = side and side.ssk_overview end
-      retire_layers(player.index, job.pane.ssk_canvas, side, nil, old, previous_card)
-      job.canvas.name, job.canvas.visible = "ssk_canvas", true
-      if job.side then
-        if job.stage_details then
-          local overview = job.side.ssk_next_overview
-          overview.name, overview.visible = "ssk_overview", job.nn > 0
-        else
-          job.side.name, job.side.visible = "ssk_sidebar", true
-        end
+  if job.buffered then
+    SK.clear_hover(player.index)
+    local old = job.plot.camera and Canvas.exchange(player.index, job.plot.camera)
+    local side = not job.keep_overview and job.body.ssk_sidebar
+    if job.stage_details then side = side and side.ssk_overview end
+    retire_layers(player.index, job.pane.ssk_canvas, side, nil, old, previous_card)
+    job.canvas.name, job.canvas.visible = "ssk_canvas", true
+    if job.side and not job.keep_overview then
+      if job.stage_details then
+        local overview = job.side.ssk_next_overview
+        overview.name, overview.visible = "ssk_overview", job.nn > 0
+      else
+        job.side.name, job.side.visible = "ssk_sidebar", true
       end
-      storage.sk_render[job.render_key or player.index] = st
-      job.publishing = true
-      size_canvas(job, job.zoom)
     end
-    if job.drawer and not job.stage_details then
+    storage.sk_render[job.render_key or player.index] = st
+    job.publishing = true
+    size_canvas(job, job.zoom)
+  end
+  if job.progress then
+    if job.drawer and not job.stage_details and not job.keep_inspector then
       local previous = job.c.ssk_selected_material
       if previous then previous.destroy() end
       local next_card = job.c.ssk_next_material
@@ -3222,7 +3324,7 @@ local function paint_chart(player, job)
     visible.visible = true
   end
   if previous_card and not job.buffered then previous_card.destroy() end
-  finish_chart(player, job, read_balance, recipe_icons)
+  finish_chart(player, job)
   return true
 end
 
@@ -3244,12 +3346,12 @@ local function enqueue_draw(player, job, width)
     if job.drawer and c.ssk_selected_material then c.ssk_selected_material.visible = false end
   end
   local model = job.model
-  if model and model.used and model.rates then
+  if not job.zoom_only and model and model.used and model.rates then
     job.model = {used=model.used, rates=model.rates, residuals=model.residuals, capacity=model.capacity}
     job.balance_snapshot = {}
     Balance.material_reader(job.us.sidx or player.surface.index, job.model, true, job.balance_snapshot)
   end
-  if job.full_chart then
+  if job.full_chart and not job.zoom_only then
     local observed = observed_recipe_icons(player, job.us)
     job.icons = {}
     local details = job.layout.details
@@ -3270,6 +3372,48 @@ local function enqueue_draw(player, job, width)
   local draws = storage.sk_draws or {jobs={}, last_player=0}
   draws.jobs[player.index] = job
   storage.sk_draws = draws
+end
+
+function SK.zoom_chart(player, us, caption)
+  if not (caption and (us.zoom_pending or us.fit_pending) and us.view ~= "focus" and not us.neighborhood
+    and can_cache_zoom()) then return false end
+  local index = player.index
+  local key = render_key(index, chart_render_view(us))
+  local cached = zoom_charts[key]
+  local shown = storage.sk_render and storage.sk_render[key]
+  local pending = storage.sk_draws and storage.sk_draws.jobs[index]
+  if not (cached and shown and shown.completed_canvas == cached.canvas and cached.canvas.valid
+    and not shown.redraw and shown.data_tick == cached.data_tick and cached.chart.us == us
+    and (not pending or pending.zoom_only and pending.render_key == key)
+    and cached.signature == (us.layout_snapshot and us.layout_snapshot.signature)
+    and same_zoom_fields(cached.scope, zoom_scope(player, us))) then return false end
+  for field, previous in pairs(cached.maps) do
+    if not same_zoom_fields(previous, us[field] or {}) then return false end
+  end
+
+  SK.cancel_draw(index, nil, true)
+  local job = {}
+  for field, value in pairs(cached.chart) do job[field] = value end
+  job.zoom_only, job.buffered, job.keep_overview, job.keep_inspector = true, true, true, true
+  job.data_tick, job.prepared = shown.data_tick, true
+  job.canvas = job.pane.add{type="flow", name="ssk_next_canvas", direction="vertical"}
+  job.canvas.style.vertical_spacing, job.canvas.visible = 0, false
+  job.st = {ribbons={}}
+  if shown.selection then
+    job.st.selection = {nodes={}, material_nodes={}, material_rows={}, details=shown.selection.details}
+  end
+  local viewport = shown.viewport
+  if viewport then job.map_scale, job.map_x, job.map_y = viewport.map_scale, viewport.map_x, viewport.map_y end
+  local zoom = compute_zoom(us, job.layout, job.source, true, job.chart_w, job.viewH)
+  size_canvas(job, zoom)
+  caption.caption = SK.zoom_caption(us)
+  if not game.tick_paused and (job.staged or job.nn >= DRAW_NODE_THRESHOLD or #job.layout.links >= DRAW_LINK_THRESHOLD) then
+    enqueue_draw(player, job, job.chart_w)
+  else
+    job.plot = {immediate=true, camera=us.renderer == "poly" and Canvas.back_layer(index) or nil}
+    paint_chart(player, job)
+  end
+  return true
 end
 
 local function retire_container(job, stage)
@@ -3332,12 +3476,17 @@ local function draw_force(player, index, job)
   local cell = job.cell_overview
   local cells = cell and us and us.cells
   local frame = cells and player and player.valid ~= false and player.gui.screen.ssk_main
+  local zoom_cell = job.zoom_only and job.us.cell_panel
+  local zoom_power = job.zoom_only and job.us.is_electricity_chart
+  local tab = (cell or zoom_cell) and "cells" or zoom_power and "balance" or "sankey"
   if not (player and player.valid ~= false and player.connected ~= false and player.index == index
-    and us and us.tab_id == (cell and "cells" or "sankey")
+    and us and us.tab_id == tab
     and (frame and frame.valid and frame.visible ~= false and cells.chart == job.us and cells.overview == cell
       and not cells.view and cells.selected == cell.selected and cells.scope == cell.scope
       and (cells.mode == "capacity" and "capacity" or "measured") == cell.mode
-      or not cell and us == job.us)
+      or not cell and (us == job.us or zoom_cell and us.cells and us.cells.chart == job.us and not us.cells.view
+        or zoom_power and us.bal_mode ~= "history" and (us.bal_cell_power_selected and us.bal_cell_power_fx == job.us
+          or us.bal_electricity_selected and us.bal_elec_fx == job.us)))
     and us.sidx == job.surface_index and us.period == job.period
     and job.c.valid and job.pane.valid and job.canvas.valid and job.body.valid and job.progress.valid
     and job.bar.valid and (not job.side or job.side.valid) and player.force.index == job.owner_index) then
@@ -3390,10 +3539,13 @@ function SK.step_draws(tick)
   end
   draws.last_player, draws.last_tick = index, tick
   local job = draws.jobs[index]
-  if storage.sk_retired and storage.sk_retired[index] and not (job and job.layout_request and tick > job.request_tick) then
+  local retired = storage.sk_retired and storage.sk_retired[index]
+  local ready = job and tick > job.request_tick
+  if retired and (not ready or #retired > 4 or job.only_auto) then
     drain_retired(index)
     return
   end
+  if not ready then return end
   local player = game.get_player(index)
   local force = draw_force(player, index, job)
   if not force then
@@ -3417,7 +3569,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     and game.tick - us.last_staged_draw_tick < MIN_CHART_DISPLAY_TICKS then
     return
   end
-  local view = us.cell_panel and "cells" or us.is_electricity_chart and "electricity" or us.view
+  local view = chart_render_view(us)
+  local key = render_key(player.index, view)
   local st = rstate(player.index, view)
   local folded = st.folded_inspector
   if folded then
@@ -3436,6 +3589,8 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     while ancestor and ancestor~=c do ancestor=ancestor.parent end
     if ancestor==c and only_auto and not full then return end
   end
+  local cached = zoom_charts[key]
+  zoom_charts[key] = nil
   SK.clear_hover(player.index)
   SK.defaults(us)
   local keep_controls = (only_auto or refresh_graph) and not full
@@ -3567,6 +3722,10 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
   local drawer_x, inspector_h
   if not L then
     if unchanged and (full_chart or cell_overview) then st.data_tick = source and source.data_tick or game.tick end
+    if unchanged and cached and cached.canvas == canvas and same_zoom_fields(cached.scope, zoom_scope(player, us)) then
+      cached.data_tick = st.data_tick
+      zoom_charts[key] = cached
+    end
     -- The history clock advances even when every rate and ribbon on the chart is unchanged.
     local summary = inspector and inspector.ssk_selected_material
     local scroll = summary and summary.ssk_selected_scroll
@@ -3671,15 +3830,15 @@ function SK.fill(player, c, us, W, viewH, full, only_auto, source, refresh_graph
     side.style.width, side.style.height, side.style.vertical_spacing = sidebar_w, viewH, 8
   end
   local job = {c=c, body=body, visibility=cell_overview and pane or body, pane=pane, canvas=canvas, side=side,
-    inspector=inspector, us=us, st=st, render_key=render_key(player.index, view), cell_overview=cell_overview,
+    inspector=inspector, us=us, st=st, render_key=key, cell_overview=cell_overview,
     full_chart=full_chart, sidebar_chart=sidebar_chart, drawer=drawer, full=full, only_auto=only_auto,
-    source=source, model=model, layout=L, nn=nn, layout_request=layout_request, buffered=buffered,
+    source=source, model=model, layout=L, nn=nn, layout_request=layout_request, buffered=buffered, staged=layout_request ~= nil,
     stage_details=full_chart and (buffered or not layout_request),
     chart_w=chart_w, viewH=viewH, inspector_w=inspector_w, sidebar_w=sidebar_w,
     detailed_ribbons=detailed_ribbons, managed_scroll=managed_scroll, reserve_horizontal=reserve_horizontal,
     overview_bands=overview_bands, overview_returns=overview_bands and {} or nil,
     zoom_label=cell_overview and staged, data_tick=source and source.data_tick,
-    settings=(full_chart or cell_overview) and chart_settings(player) or nil}
+    settings=(full_chart or scalable_chart) and chart_settings(player) or nil}
   if layout_request then
     local actions = controls and controls.ssk_toolbar_actions
     job.zoom_label = job.zoom_label or (actions and actions.ssk_zoom)
@@ -3935,7 +4094,7 @@ function SK.on_click(e, us)
       local tenth = round(zoom * 100) / 10
       local next_step = a == "zoom_in" and math.floor(tenth) + 1 or math.ceil(tenth) - 1
       us.chart_zoom = math.max(math.min(0.02, zoom), math.min(2.5, next_step / 10))
-      us.chart_fit, us.center_pending, us.zoom_pending = false, true, true
+      us.chart_fit, us.center_pending, us.zoom_pending, us.fit_pending = false, true, true, nil
     end
   elseif a == "zoom_fit" then
     if us.view == "focus" or us.neighborhood then

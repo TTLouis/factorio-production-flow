@@ -13,6 +13,8 @@ local function group(e)
   local kind=e.kind
   if kind=="rocket_sender" then return "rocket_sender" end
   if kind=="rocket_receiver" then return "rocket_receiver" end
+  if e.name=="se-rocket-launch-pad" then return "rocket_sender" end
+  if e.name=="se-rocket-landing-pad" then return "rocket_receiver" end
   if e.name=="se-delivery-cannon" then return "cannon" end
   if e.name=="se-delivery-cannon-chest" then return "receiver" end
   if e.name=="rocket-silo" then return "silo" end
@@ -51,6 +53,9 @@ function N.entries(data,surface,force,endpoints,method)
   if method~="rocket" and method~="cargo-pod" then
     for _,kind in ipairs({"cannons","receivers"}) do for _,e in ipairs(endpoints and endpoints[kind] or {}) do add(e.endpoint) end end
   end
+  if method~="cannon" and method~="cargo-pod" then
+    for _,kind in ipairs({"launch_pads","landing_pads"}) do for _,e in ipairs(endpoints and endpoints[kind] or {}) do add(e.endpoint) end end
+  end
   local entries={};for _,entry in pairs(map) do entries[#entries+1]=entry end
   table.sort(entries,function(a,b)
     local ag,bg=GROUPS[a.group].order,GROUPS[b.group].order
@@ -88,19 +93,18 @@ local function favourites(player)
   return us.transport_entity_favs
 end
 -- The sidebar matches the Transfers Items list: a 56 px toolbar strip, then the
--- heading, Total and entity rows in one bordered box inset 12 px that reaches
--- down to the note, so the list area, not bare panel, takes any spare height.
+-- heading, Total and entity rows in one bordered box inset 12 px on all sides.
 -- A 12 px scrollbar lane and 8 px gutter sit right of the rows. While every row
 -- fits, with one to spare, the entity column takes both (wheel scrolling stays
 -- on), so the rows meet the box's right edge as they meet its left one.
 local LANE,GUTTER,ROW_H,GROUP_H=12,8,34,36
-local PAD,STRIP_H,NOTE_H=12,56,44
+local PAD,STRIP_H=12,56
 -- Height left for the rows below the heading (32) and Total (34) rows.
-local function rows_space(height) return math.max(80,height-STRIP_H-PAD-NOTE_H-32-34-8) end
+local function rows_space(height) return math.max(80,height-STRIP_H-2*PAD-32-34-8) end
 local function build(parent,width,height)
   parent.clear()
   local outer=math.max(300,math.min(450,math.floor(width*.32)))
-  local root=parent.add{type="flow",name="entity_history",direction="horizontal",tags={width=width,height=height,left=outer,framed=2}}
+  local root=parent.add{type="flow",name="entity_history",direction="horizontal",tags={width=width,height=height,left=outer,framed=4}}
   root.style.horizontal_spacing,root.style.width,root.style.height=12,width,height
   -- Match Balance's inset list and chart: sibling deep frames share the same
   -- background and border depth, rather than drawing a separate dividing line.
@@ -123,7 +127,7 @@ local function build(parent,width,height)
   search.style.width=144
   bar.add{type="sprite-button",style="tool_button",sprite="utility/reset",tooltip=Loc("transport-items-clear-search"),tags={history_entity_clear_search=true}}
   local box=sidebar.add{type="frame",name="box",style="inside_deep_frame",direction="vertical"}
-  box.style.width,box.style.height,box.style.padding=box_w,height-STRIP_H-PAD-NOTE_H,0
+  box.style.width,box.style.height,box.style.padding=box_w,height-STRIP_H-2*PAD,0
   box.style.left_margin,box.style.top_margin=PAD,PAD
   local header=box.add{type="frame",name="header",style="ssk_balance_header",direction="vertical"}
   header.style.width,header.style.height=box_w,32
@@ -138,13 +142,13 @@ local function build(parent,width,height)
   label(total,"total_caption",Loc("history-entities-total"),left-198,"bold_label").tags={history_entity_total=true}
   label(total,"count","",62,"bold_label",true)
   label(total,nil,Loc("history-entities-all"),76,"bold_label",true)
+  local notice = box.add{type="label", name="partial", style="grey_label",
+    caption=Loc("history-entities-partial"), visible=false}
+  notice.style.left_margin, notice.style.maximal_width, notice.style.single_line = 6, box_w - 12, false
   local scroll=box.add{type="scroll-pane",name="scroll",style="naked_scroll_pane",horizontal_scroll_policy="never",vertical_scroll_policy="auto-and-reserve-space"}
   scroll.style.width=box_w
   scroll.style.vertically_stretchable,scroll.style.minimal_height=true,0
   local rows=scroll.add{type="flow",name="rows",direction="vertical"};rows.style.vertical_spacing=0
-  -- Up to two lines, centred in a fixed band so one-line text sits mid-band.
-  local note=label(sidebar,"note",Loc("history-entities-help"),box_w,"grey_label");note.style.single_line=false
-  note.style.left_margin,note.style.top_margin,note.style.height,note.style.vertical_align=PAD,4,40,"center"
   local main=root.add{type="frame",name="main",style="inside_deep_frame",direction="vertical"}
   main.style.width,main.style.height=width-outer-12,height
   main.style.padding=4
@@ -179,14 +183,19 @@ function N.render(parent,player,surface,period,state,width,height,data,endpoints
     return a.endpoint.unit_number<b.endpoint.unit_number
   end)
   local root=parent.entity_history
-  if not root or root.tags.framed~=2 or root.tags.width~=width or root.tags.height~=height then root=build(parent,width,height) end
+  if not root or root.tags.framed~=4 or root.tags.width~=width or root.tags.height~=height then root=build(parent,width,height) end
   local sidebar=root.sidebar
   local box,left=sidebar.box,root.tags.left-2*PAD-GUTTER
+  local method = hs.method
+  local partial = endpoints and (
+    method ~= "cannon" and method ~= "cargo-pod" and (endpoints.launch_truncated or endpoints.landing_truncated)
+    or method ~= "rocket" and method ~= "cargo-pod" and endpoints.truncated)
+  box.partial.visible = partial == true
   local groups,last=0,nil
   for _,entry in ipairs(entries) do if entry.group~=last then groups,last=groups+1,entry.group end end
   -- Estimated from every entry (the search can only shorten the list), so typing
   -- in the search box does not make the columns jump.
-  local extra=(#entries+1)*ROW_H+groups*GROUP_H<=rows_space(height) and LANE+GUTTER or 0
+  local extra=(#entries+1)*ROW_H+groups*GROUP_H<=rows_space(height) - (partial and 40 or 0) and LANE+GUTTER or 0
   box.scroll.vertical_scroll_policy=extra>0 and "dont-show-but-allow-scrolling" or "auto-and-reserve-space"
   box.header.columns.entity_heading.style.width=left-198+extra
   box.total.total_caption.style.width=left-198+extra

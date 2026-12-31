@@ -13,9 +13,8 @@ local C = {}
 C.SURFACE = "ssk-canvas"
 local PX = 1 / 32
 local REGION = 512 -- tiles between player regions (one region = 16k px wide)
--- Live charts start at y = 0 or y = 8192, with redraw buffers above each band.
--- PNG exports start at y = 65536 in export.lua.
-local OTHER_BAND = 8192
+-- Keep live camera slots on the negative side, away from PNG exports.
+local SLOT_BAND = 8192
 -- The engine returns this limit when unlimited (zero) dimensions are assigned.
 local MAP_LIMIT = 2000000
 
@@ -88,6 +87,27 @@ local function state(pi)
   return st
 end
 
+local function reserve_slot(pi, layer)
+  storage.canvas_slots = storage.canvas_slots or {}
+  local occupied = storage.canvas_slots[pi] or {}
+  local slot = 0
+  while occupied[slot] do slot = slot + 1 end
+  occupied[slot], layer.slot = true, slot
+  storage.canvas_slots[pi] = occupied
+  return -slot * SLOT_BAND
+end
+
+local function release_slot(pi, layer)
+  local slots = storage.canvas_slots
+  local occupied = slots and slots[pi]
+  if occupied and layer.slot ~= nil then
+    occupied[layer.slot] = nil
+    if not next(occupied) then slots[pi] = nil end
+    if not next(slots) then storage.canvas_slots = nil end
+  end
+  layer.slot = nil
+end
+
 function C.clear(pi, limit, layer)
   local st = layer or (storage.canvas and storage.canvas[pi])
   if not st then return true end
@@ -97,10 +117,13 @@ function C.clear(pi, limit, layer)
       if o.valid then o.destroy() end
       st.objs[i] = nil
     end
-    return #st.objs == 0
+    if #st.objs > 0 then return false end
+    release_slot(pi, st)
+    return true
   end
   for _, o in pairs(st.objs) do if o.valid then o.destroy() end end
   st.objs = {}
+  release_slot(pi, st)
   return true
 end
 
@@ -185,13 +208,8 @@ local function painter(pi, s, W, H, background, layer)
   return P
 end
 
--- Begin a drawing, including the background outside the visible plot area.
--- Two non-overlapping half planes let the camera keep showing the previous
--- chart until every object of its successor is ready.
-function C.back_layer(pi)
-  local st = state(pi)
-  local base = st.base or 0
-  return {objs={}, base=base, alternate=(st.oy or base) == base}
+function C.back_layer()
+  return {objs={}}
 end
 
 function C.exchange(pi, layer)
@@ -200,18 +218,16 @@ function C.exchange(pi, layer)
   return old
 end
 
--- Hands over the player's current drawing with its objects alive. Whatever is
--- drawn next uses the other band, so neither camera can show the other's shapes.
+-- The caller owns the old layer and its reserved slot until it is restored or cleared.
 function C.set_aside(pi)
-  local base = state(pi).base or 0
-  return C.exchange(pi, {objs={}, base=base == 0 and OTHER_BAND or 0})
+  return C.exchange(pi, C.back_layer())
 end
 
 function C.begin(player, W, H, layer)
   local pi = player.index
   C.clear(pi, nil, layer)
   local st = layer or state(pi)
-  local s, ox, oy = surface(), pi * REGION, (st.base or 0) + (st.alternate and -math.ceil(H * PX) - 8 or 0)
+  local s, ox, oy = surface(), pi * REGION, reserve_slot(pi, st)
   st.oy = oy
   prepare_area(player, s, ox - 4, oy - 4, ox + W * PX + 4, oy + H * PX + 4)
   return painter(pi, s, W, H, true, st)

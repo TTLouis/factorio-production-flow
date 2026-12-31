@@ -82,6 +82,24 @@ local function launch(unit,from,to,name,count)
 end
 storage.se_rockets=nil;Rockets.init(game.tick-200)
 storage.se_cannons=nil;Cannons.init(game.tick-200)
+local idle_launch=endpoint(40901,origin,"se-rocket-launch-pad",5,10)
+local idle_landing=endpoint(40902,origin,"se-rocket-landing-pad",5,20)
+local idle_view=player.gui.screen.add{type="flow",name="idle_rocket_history_test"}
+local idle_state={view="history",scope_surface=origin,scope_force=player.force,endpoints={cannons={},receivers={}}}
+SEView.render(idle_view,player,origin,600,idle_state,1200,650)
+local sidebar=idle_view.ssk_se_logistics.se_tabs.se_history.viewport.body.entity_history.sidebar
+local idle_rows=sidebar.box.scroll.rows
+for _,candidate in ipairs({{idle_launch,"rocket_sender"},{idle_landing,"rocket_receiver"}}) do
+  local cells=assert(idle_rows["group_"..candidate[2]]).children
+  assert(cells[2].tags.history_entity==origin.index..":"..candidate[1].unit_number
+    and cells[3].caption=="0" and cells[4].caption=="—",
+    "History must discover idle rocket pads without shipment records")
+end
+assert(sidebar.box.total.count.caption=="0" and #Panels.last_records(idle_state.history)==0
+  and idle_state.endpoints.rocket_truncated==false and idle_state.endpoints.launch_truncated==false
+  and idle_state.endpoints.landing_truncated==false and not idle_state.endpoints.truncated,
+  "Installing pad discovery must refresh older caches without inventing records or cannon truncation")
+idle_view.destroy()
 launch(40001,origin,orbit,"iron-plate",1000)
 launch(40002,orbit,origin,"copper-plate",400)
 local cannon=endpoint(41000,origin,"se-delivery-cannon",10,10)

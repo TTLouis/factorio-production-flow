@@ -9,6 +9,9 @@ local Endpoints = require("scripts.transfer_endpoints")
 local RocketLoss = require("scripts.se_rocket_loss")
 local R = {}
 local LIMIT = 4096
+local DISCOVERY_LIMIT = 256
+local LAUNCH_PAD = "se-rocket-launch-pad"
+local LANDING_PADS = { "cargo-landing-pad", "se-rocket-landing-pad", "se-legacy-cargo-landing-pad" }
 local MOD = "space-exploration"
 local CARGO_VERSION = "0.7.64"
 -- Refresh well inside SE's 360-tick descent so the last read follows losses.
@@ -19,6 +22,33 @@ local RETENTION = Sampler.PERIODS[#Sampler.PERIODS] * 60
 function R.available()
   return script and script.active_mods and script.active_mods["space-exploration"] ~= nil
     and type(defines.events.se_on_cargo_rocket_launched) == "number"
+end
+
+function R.discover(surface,force)
+  local result = {launch_pads={}, landing_pads={}, launch_truncated=false, landing_truncated=false,
+    truncated=false, observed_tick=game.tick}
+  if not (R.available() and surface and surface.valid and force and force.valid) then return result end
+  local function discover(prototype_names, kind, list)
+    local names = {}
+    for _, name in ipairs(prototype_names) do
+      if prototypes.entity and prototypes.entity[name] then names[#names + 1] = name end
+    end
+    if #names == 0 then return false end
+    local found = surface.find_entities_filtered{name=names, force=force, limit=DISCOVERY_LIMIT + 1}
+    for i = 1, math.min(#found, DISCOVERY_LIMIT) do
+      local entity = found[i]
+      if entity.valid and entity.force == force and entity.surface == surface then
+        local endpoint = Endpoints.snapshot(entity, kind)
+        if endpoint then list[#list + 1] = {endpoint=endpoint} end
+      end
+    end
+    table.sort(list, function(a, b) return a.endpoint.unit_number < b.endpoint.unit_number end)
+    return #found > DISCOVERY_LIMIT
+  end
+  result.launch_truncated = discover({LAUNCH_PAD}, "rocket_sender", result.launch_pads)
+  result.landing_truncated = discover(LANDING_PADS, "rocket_receiver", result.landing_pads)
+  result.truncated = result.launch_truncated or result.landing_truncated
+  return result
 end
 
 function R.init(tick)

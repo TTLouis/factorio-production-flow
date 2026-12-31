@@ -40,6 +40,7 @@ local TAB_CAPTIONS = { balance = Loc("ui-balance"), focus = Loc("ui-focus"), cel
 local WIN = "ssk_main"
 -- A closed window stays hidden this long, so reopening it needs no new chart.
 local HIDDEN_TICKS = 60 * 60
+local DISPLAY_RESIZE_DEBOUNCE_TICKS = 10
 local THUMBS = {x="ssk_scroll_thumb_x", y="ssk_scroll_thumb_y"}
 local sync_scroll_thumbs
 
@@ -692,6 +693,7 @@ end
 -- full = "show" is for arriving at a tab: a finished Full Sankey that still
 -- matches is shown at once, and updates behind it when it is out of date.
 function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
+  if only_auto and not full and SK.zoom_draw_pending(player.index) then return end
   if ForceScope.view(player) ~= ForceScope.force() then
     return ForceScope.run(ForceScope.view(player), UI.refresh, player, only_auto, full, keep_balance_rows, refresh_graph)
   end
@@ -705,8 +707,7 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if not c then CellsUI.cancel_overview(player.index); SK.cancel_draw(player.index); return end
   if us.window_tab ~= id then
     ElectricityCharts.close_jump(us)
-    local parked = us.window_tab == "sankey" and SK.park_chart(player.index, content(player, "sankey").ssk_chart)
-    if not parked then SK.discard_retired(player.index, true) end
+    if us.window_tab == "sankey" then SK.park_chart(player.index, content(player, "sankey").ssk_chart) end
     Canvas.clear(player.index)
     us.window_tab = id
   end
@@ -799,15 +800,26 @@ local function forget_hidden(index)
   end
 end
 
-local function destroy_window(player)
+local function clear_display_resize(index)
+  local pending = storage.ui_resize_pending
+  if not pending then return end
+  pending[index] = nil
+  if not next(pending) then storage.ui_resize_pending = nil end
+end
+
+local function destroy_window(player, retire_cameras)
   local index = player.index
   local us, f = storage.ui and storage.ui[index], player.gui.screen[WIN]
   SK.cancel_draw(index)
   CellsUI.cancel_overview(index)
-  SK.discard_retired(index)
-  SK.drop_parked(index)
+  if retire_cameras then
+    SK.retire_window_cameras(index)
+  else
+    SK.discard_retired(index)
+    SK.drop_parked(index)
+    Canvas.clear(index)
+  end
   SK.clear_window_state(index)
-  Canvas.clear(index)
   forget_hidden(index)
   if us then
     us.window_key, us.window_tab = nil, nil
@@ -825,7 +837,8 @@ local function window_key(player)
 end
 
 -- A normal close hides the window for a minute. destroy = true removes it now.
-function UI.close(player, destroy)
+function UI.close(player, destroy, retire_cameras)
+  clear_display_resize(player.index)
   local f = player.gui.screen[WIN]
   local open = window(player)
   local us = storage.ui and storage.ui[player.index]
@@ -856,7 +869,7 @@ function UI.close(player, destroy)
   HistoryUI.clear_hover(player.index)
   SK.clear_hover(player.index)
   if not keep then
-    destroy_window(player)
+    destroy_window(player, retire_cameras)
   elseif open then
     -- Keep the Full Sankey camera. Cells retains its sprite plot in the tab.
     if us.window_tab ~= "sankey" then Canvas.clear(player.index) end
@@ -901,6 +914,7 @@ function UI.expire_hidden(tick)
 end
 
 function UI.sanitize_saved_states()
+  storage.ui_resize_pending = nil
   for index in pairs(storage.cell_overviews and storage.cell_overviews.jobs or {}) do CellsUI.cancel_overview(index) end
   SK.cancel_draws()
   for _,us in pairs(storage.ui or {}) do
@@ -915,6 +929,7 @@ function UI.sanitize_saved_states()
 end
 
 local function clear_view(index)
+  clear_display_resize(index)
   SK.cancel_draw(index)
   CellsUI.cancel_overview(index)
   SK.discard_retired(index)
@@ -940,6 +955,7 @@ function UI.on_player_removed(index)
 end
 
 function UI.on_player_left(index)
+  clear_display_resize(index)
   -- An offline player's hidden window would only add to the save.
   local player = game.get_player(index)
   if player then
@@ -949,6 +965,13 @@ function UI.on_player_left(index)
   SK.cancel_draw(index)
   CellsUI.cancel_overview(index)
   SK.discard_retired(index)
+  local layer = storage.canvas and storage.canvas[index]
+  local parked = storage.sk_parked and storage.sk_parked[index]
+  if layer and #layer.objs > 0 or parked and parked.camera then
+    Canvas.clear(index)
+    SK.drop_parked(index)
+    SK.clear_window_state(index)
+  end
 end
 
 local function sync_surface_picker(player, us, picker)
@@ -993,11 +1016,12 @@ local function reopen_hidden(player)
   return true
 end
 
-function UI.open(player, size)
-  if ForceScope.view(player) ~= ForceScope.force() then return ForceScope.run(ForceScope.view(player), UI.open, player, size) end
+function UI.open(player, size, retire_cameras)
+  clear_display_resize(player.index)
+  if ForceScope.view(player) ~= ForceScope.force() then return ForceScope.run(ForceScope.view(player), UI.open, player, size, retire_cameras) end
   Cells.cancel(player)
   if not size and reopen_hidden(player) then return end
-  UI.close(player, true)
+  UI.close(player, true, retire_cameras)
   local res, sc = player.display_resolution, player.display_scale
   local W, H = UI.dimensions(res, sc)
   local compact_window = player.mod_settings["ssk-allow-small-window"]
@@ -1618,8 +1642,12 @@ function UI.on_click(e)
     elseif r ~= "none" then
       local action = tags.ssk_sk
       if action == "chart_settings" and chart.settings_open then ElectricityCharts.close_jump(us) end
-      local graph_only = action == "zoom_in" or action == "zoom_out" or action == "zoom_fit"
-        or action == "center_selection" or action == "reflow"
+      local zoom = action == "zoom_in" or action == "zoom_out" or action == "zoom_fit"
+      if zoom and SK.zoom_chart(player, chart, el.parent and el.parent.ssk_zoom) then
+        sync_scroll_thumbs(player)
+        return true
+      end
+      local graph_only = zoom or action == "center_selection" or action == "reflow"
       refresh_material(player, chart, previous, false, graph_only)
     end
     return true
@@ -2313,6 +2341,13 @@ function UI.auto_refresh(phase, slots)
 end
 
 function UI.step_chart_draws(tick)
+  for index, deadline in pairs(storage.ui_resize_pending or {}) do
+    if tick >= deadline then
+      clear_display_resize(index)
+      local player = game.get_player(index)
+      if player and player.valid and player.connected and UI.is_open(player) then UI.open(player, nil, true) end
+    end
+  end
   -- Share the draw budget with data preparation while both queues have work.
   local drawing = storage.sk_draws or storage.sk_retired
   if (drawing and tick % 2 == 0) or not CellsUI.step_overviews(tick) then
@@ -2329,7 +2364,15 @@ function UI.step_chart_draws(tick)
 end
 
 function UI.on_display_changed(player)
-  if UI.is_open(player) then UI.open(player) else UI.discard_hidden(player) end
+  if not UI.is_open(player) then
+    clear_display_resize(player.index)
+    UI.discard_hidden(player)
+  elseif game.tick_paused == false then
+    storage.ui_resize_pending = storage.ui_resize_pending or {}
+    storage.ui_resize_pending[player.index] = game.tick + DISPLAY_RESIZE_DEBOUNCE_TICKS
+  else
+    UI.open(player)
+  end
 end
 
 function UI.on_surface_changed(player)
