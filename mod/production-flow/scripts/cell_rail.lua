@@ -25,6 +25,88 @@ function Rail.live_stop(stop, surface)
   return not stop.detached and eligible(entity, surface) and entity.type == "train-stop" and entity or nil
 end
 
+function Rail.live_buffer(entity, surface)
+  return eligible(entity, surface) and TYPES[entity.type] and entity or nil
+end
+
+function Rail.linked_buffers(record, buffers)
+  for _, stop in pairs(record.stops or {}) do
+    if Rail.live_stop(stop, record.surface_index) then
+      for _, entity in pairs(stop.buffers or {}) do
+        if Rail.live_buffer(entity, record.surface_index) then
+          buffers[entity.unit_number] = entity
+        end
+      end
+    end
+  end
+  return buffers
+end
+
+function Rail.buffer_signature(units)
+  local sorted = {}
+  for unit in pairs(units) do sorted[#sorted + 1] = unit end
+  table.sort(sorted)
+  return #sorted > 0 and table.concat(sorted, ",") or nil
+end
+
+local function stop_buffer_signature(entry)
+  local buffers = {}
+  if Rail.live_stop(entry.stop, entry.surface) then
+    for _, entity in pairs(entry.stop.buffers or {}) do
+      if Rail.live_buffer(entity, entry.surface) then buffers[entity.unit_number] = true end
+    end
+  end
+  return Rail.buffer_signature(buffers)
+end
+
+local function update_buffer_revision(s, entry, previous)
+  local links, sig = Rail.buffer_signature(entry.stop.buffers or {}), stop_buffer_signature(entry)
+  if previous and previous.buffer_rev and previous.buffer_links == links and previous.buffer_sig == sig then
+    entry.buffer_rev = previous.buffer_rev
+  else
+    s.buffer_rev = (s.buffer_rev or 0) + 1
+    entry.buffer_rev = s.buffer_rev
+  end
+  entry.buffer_links, entry.buffer_sig = links, sig
+end
+
+local function update_buffer_revisions(s, stops, previous)
+  local units = {}
+  for unit in pairs(stops) do units[#units + 1] = unit end
+  table.sort(units)
+  for _, unit in ipairs(units) do
+    local entry, old = stops[unit], previous[unit]
+    if old and (old.cell ~= entry.cell or old.surface ~= entry.surface) then old = nil end
+    update_buffer_revision(s, entry, old)
+  end
+end
+
+function Rail.refresh_buffer_revisions()
+  local s = ForceScope.data().cell_rail
+  if s and s.stops then update_buffer_revisions(s, s.stops, s.stops) end
+end
+
+function Rail.cell_buffer_scope(record, cells)
+  local buffers, revisions = {}, {}
+  local rail = ForceScope.data().cell_rail
+  local stops = rail and rail.stops or {}
+  local function collect(cell)
+    Rail.linked_buffers(cell, buffers)
+    for unit in pairs(cell.stops or {}) do
+      local entry = stops[unit]
+      if entry and entry.cell == cell.id and entry.buffer_rev then
+        revisions[entry.buffer_rev] = true
+      end
+    end
+    for _, id in ipairs(cells and cells.children and cells.children[cell.id] or {}) do
+      local child = cells.records[id]
+      if child then collect(child) end
+    end
+  end
+  collect(record)
+  return Rail.buffer_signature(buffers), Rail.buffer_signature(revisions)
+end
+
 function Rail.name(stop)
   return not stop.detached and stop.entity.valid and stop.entity.force == ForceScope.force()
     and stop.entity.backer_name or stop.name
@@ -100,6 +182,7 @@ function Rail.reindex(records)
   for train, visit in pairs(s.visits) do
     if not same_owner(visit.stop) then s.visits[train] = nil end
   end
+  update_buffer_revisions(s, stops, s.stops)
   s.stops, s.buffers = stops, buffers
 end
 
@@ -126,7 +209,7 @@ function Rail.move(record, surface, first, deleting_source)
       return copy.entity
     end
   end
-  local moved = {}
+  local moved, entries = {}, {}
   for unit, stop in pairs(record.stops) do
     local entity = not stop.detached and replacement(unit, stop.entity)
     if entity and not s.stops[entity.unit_number] then
@@ -138,7 +221,8 @@ function Rail.move(record, surface, first, deleting_source)
       local target = entity.unit_number
       moved[target] = { entity = entity, name = entity.backer_name, role = stop.role, buffers = buffers }
       local previous = s.stops[unit]
-      s.stops[target] = { cell = record.id, surface = surface, stop = moved[target], since = previous and previous.since }
+      local entry = { cell = record.id, surface = surface, stop = moved[target], since = previous and previous.since }
+      s.stops[target], entries[target] = entry, entry
       local history = s.history[unit]
       if history then
         for _, row in pairs(history.rows) do row.stop = target end
@@ -150,6 +234,7 @@ function Rail.move(record, surface, first, deleting_source)
       moved[-math.abs(unit)] = detached_stop(stop)
     end
   end
+  update_buffer_revisions(s, entries, {})
   record.stops = moved
 end
 
@@ -260,6 +345,10 @@ local function cargo(train)
 end
 
 local function record(s, visit, finish, tick)
+  local owner = s.stops[visit.stop]
+  if owner then update_buffer_revision(s, owner, owner) end
+  local mismatch = not owner or owner.surface ~= visit.surface_index
+    or owner.buffer_sig ~= visit.buffer_sig or owner.buffer_rev ~= visit.buffer_rev
   local loaded, unloaded = {}, {}
   for key, old in pairs(visit.cargo) do
     local new = finish[key]
@@ -277,6 +366,8 @@ local function record(s, visit, finish, tick)
   local previous = history.rows[history.next]
   if previous then history.lost_tick = previous.tick end
   history.rows[history.next] = { id = s.serial, stop = visit.stop, train = visit.train.id,
+    surface_index = visit.surface_index, has_buffers = visit.has_buffers,
+    buffer_sig = visit.buffer_sig, buffer_rev = visit.buffer_rev, scope_mismatch = mismatch or nil,
     arrival = visit.tick, tick = tick, loaded = Rail.sorted(loaded), unloaded = Rail.sorted(unloaded) }
   history.next = history.next % RETAIN + 1
 end
@@ -325,7 +416,10 @@ function Rail.on_state(e)
         end
         owner.stop.berth = {train = train, slots = slots, loaders = loaders, direction = station.direction, position = station.position}
         if next(owner.stop.buffers or {}) then Handoff.remember_pumps(owner.stop.berth, station) end
+        update_buffer_revision(s, owner, owner)
         s.visits[id] = { train = train, stop = unit, ends = ends,
+          surface_index = owner.surface, has_buffers = owner.buffer_sig ~= nil,
+          buffer_sig = owner.buffer_sig, buffer_rev = owner.buffer_rev,
           tick = e.tick or game.tick, cargo = cargo(train) }
       end
     elseif visit then

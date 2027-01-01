@@ -5,6 +5,7 @@ local Selection = TREQ("shared.cell_selection")
 
 local player, nauvis, FORCE = game.players[1], game.surfaces[1], game.forces.player
 local saved_storage, saved_cursor = storage.production_cells, player.cursor_stack
+local saved_buffer_units, saved_buffer_cells = storage.cell_buffer_units, storage.cell_buffer_cells
 local saved_translate, saved_clear_cursor = player.request_translation, player.clear_cursor
 storage.production_cells = nil
 player.cursor_stack = { valid_for_read = true, name = Selection.tool, clear = function() end }
@@ -45,7 +46,9 @@ stop.backer_name = "[item=copper-plate]"
 local wagon = machine(3, 3, nil, FORCE, "cargo-wagon")
 wagon.bounding_box = {left_top = {x = 2, y = 2}, right_bottom = {x = 4, y = 4}}
 local matched = machine(4, 3, nil, FORCE, "container")
-matched.get_inventory = function() return { get_contents = function() return {{name = "copper-plate", count = 12}} end } end
+matched.get_inventory = function()
+  return { valid = true, get_contents = function() return {{name = "copper-plate", count = 12}} end }
+end
 local inserter = machine(3.5, 3, nil, FORCE, "inserter")
 inserter.pickup_target, inserter.drop_target = wagon, matched
 stop.get_stopped_train = function() return {valid = true, carriages = {wagon}} end
@@ -66,6 +69,7 @@ nauvis.find_entities_filtered = old_find
 draft.stops[stop.unit_number].role = "export"
 Cells.pick_port(player, "outputs", "item/iron-gear-wheel")
 local buffer = machine(2, 3, nil, FORCE, "container")
+buffer.get_inventory = function() return {valid = true, get_contents = function() return {} end} end
 draft.stops[stop.unit_number].buffers[buffer.unit_number] = buffer
 select_area { a, b, later_stop }
 assert(draft.stops[stop.unit_number].role == "export" and draft.stops[stop.unit_number].buffers[buffer.unit_number] == buffer
@@ -248,5 +252,7 @@ Cells.finish_delete(player, true)
 assert(record(second) == snapshot, "Deleting a parent with children must be blocked")
 
 Cells.cancel(player)
+matched.valid, buffer.valid = false, false
+storage.cell_buffer_units, storage.cell_buffer_cells = saved_buffer_units, saved_buffer_cells
 storage.production_cells, player.cursor_stack, player.request_translation, player.clear_cursor = saved_storage, saved_cursor, saved_translate, saved_clear_cursor
 print("CELL MEMBERSHIP PASS: positions, upgrade/rebuild re-attach, guards, edit keep/forget, replace, shared, delete, backfill")

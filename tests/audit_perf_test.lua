@@ -18,8 +18,8 @@ local Neighborhood = TREQ("scripts.neighborhood")
 local player = game.players[1]
 
 do
-  assert(table.concat(CellsUI.view_ids(false), ",") == "flow,map")
-  assert(table.concat(CellsUI.view_ids(true), ",") == "flow,map,train_stops,train_history")
+  assert(table.concat(CellsUI.view_ids(false), ",") == "flow,history,map")
+  assert(table.concat(CellsUI.view_ids(true), ",") == "flow,history,map,train_stops,train_history")
   local UI = TREQ("scripts.ui")
   local original_ui = storage.ui
   storage.ui = {{cells = {view = "rate", selected = 7}}, {cells = {view = "rate_calc"}},

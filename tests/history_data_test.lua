@@ -1,4 +1,5 @@
 local H = require("scripts.history")
+local Sampler = require("scripts.sampler")
 local Transport = require("scripts.transport_flows")
 local original_events = Transport.events
 local crossings, crossing_metadata = {}, {}
@@ -282,8 +283,34 @@ assert(h.stock[#h.stock].live and h.stock[#h.stock].extrapolated and h.stock[#h.
 near(h.stock[#h.stock].count, 0)
 near(stock_at(H.build(2, 12, material), 300).count, 2950)
 near(stock_at(H.build(nil, 12, material), 300).count, 3140)
-assert(not H.build(1, 12, "fluid/water").stock_supported and #H.build(1, 12, "fluid/water").stock == 0)
+local water = "fluid/water"
+local no_tanks = H.build(1, 12, water)
+assert(no_tanks.stock_supported and #no_tanks.stock == 0, "Legacy scans must not appear as zero tank stock")
 assert(#H.build(999, 12, material).stock == 0)
+
+for second = 0, 11 do
+  storage.bins[second].stat[1][water] = { i = 12, o = 2 }
+  storage.bins[second].stat[2][water] = { i = 100, o = 0 }
+end
+storage.stock[2].tanks = {[1]={[water]=25.5}}
+storage.stock[3].tanks = {[1]={[water]=35.5}}
+local surface_events = Transport.events
+Transport.events = function() error("Fluid history must not request item receipts") end
+local tank_history = H.build(1, 12, water)
+assert(not stock_at(tank_history, 30) and not stock_at(tank_history, 630).joined)
+near(stock_at(tank_history, 630).count, 25.5)
+near(stock_at(tank_history, 660).count, 30.5)
+assert(stock_at(tank_history, 690).measured and stock_at(tank_history, 690).joined)
+near(stock_at(tank_history, 690).count, 35.5)
+near(stock_at(tank_history, game.tick).count, 35.5 + 50 / 6)
+local all_tanks = H.build(nil, 12, water)
+near(stock_at(all_tanks, 660).count, 30.5)
+near(stock_at(all_tanks, game.tick).count, 35.5 + 50 / 6)
+assert(not all_tanks.import_receipts and #all_tanks.stock_events == 0)
+storage.stock[3].tanks[2] = {}
+assert(not stock_at(H.build(nil, 12, water), 690).joined, "Different tank scopes must not join")
+assert(stock_at(H.build(2, 12, water), 690).count == 0, "Covered empty tank stock must be measured as zero")
+Transport.events = surface_events
 
 local clipped = H.build(1, 10, material)
 assert(not stock_at(clipped, 30) and stock_at(clipped, 300))
@@ -617,16 +644,49 @@ storage.bins[6].cell_shared = {
   [3] = {smelt = {c = 2, n = 2}},
 }
 scan(5 * 60, 1000)
+storage.stock[1].cells = {[2]={[material]=900}}
+scan(7 * 60, 1000)
+storage.stock[2].cells = {[2]={[material]=25, [water]=14.5}}
+scan(8 * 60, 1000)
+storage.stock[3].cells = {[2]={}, [4]={}}
+scan(11 * 60, 1000)
+storage.stock[4].cells = {[2]={[material]=900}}
+storage.cell_buffer_cells = {[5]=true}
 Transport.events = function() error("Cell History must not request surface transport events") end
 local cell = {id = 2, surface_index = 1, since = 6 * 60 + 30}
 h = H.cell_history(5, material, cell)
-assert(h.start_tick == 5 * 60 and h.end_tick == 10 * 60 and #h.stock == 0 and not h.stock_supported)
+assert(h.start_tick == 5 * 60 and h.end_tick == 10 * 60 and #h.stock == 2 and h.stock_supported)
+assert(h.stock[1].tick == 7 * 60 and h.stock[1].count == 25 and h.stock[1].measured and h.stock[1].boundary)
+assert(h.stock[2].tick == 8 * 60 and h.stock[2].count == 0 and h.stock[2].measured and h.stock[2].boundary)
+local short_stock = H.cell_history(2, material, cell).stock
+assert(#short_stock == 1 and short_stock[1].tick == 480 and short_stock[1].measured,
+  "Measured cell readings must stay inside the history window")
+assert(not h.stock[2].joined, "A gap in recorded rates must separate physical scans")
+assert(h.stock_transport_incomplete, "Legacy scope metadata permits measured readings only")
+near(H.cell_history(5, water, cell).stock[1].count, 14.5)
+local unlinked = H.cell_history(5, material, {id=3, surface_index=1})
+assert(#unlinked.stock == 0 and not unlinked.stock_supported)
+local awaiting = H.cell_history(5, material, {id=5, surface_index=1, stops = {
+  [50] = {entity = {valid=true, type="train-stop", unit_number=50, force=game.forces.player, surface=game.surfaces[1]},
+    buffers = {[51] = {valid=true, type="container", unit_number=51, force=game.forces.player, surface=game.surfaces[1]}}},
+}})
+assert(#awaiting.stock == 0 and awaiting.stock_supported)
+storage.stock_basis = "physical-chests-v1"
+assert(#H.cell_history(5, material, cell).stock == 0, "Ignore snapshots from other stock bases")
+storage.stock_basis = "physical-storage-v2"
 assert(not h.import_receipts and not h.stock_events and not h.rolling_points)
 assert(h.points[1].made == nil and h.points[2].start_tick == cell.since and h.points[3].made == nil)
 near(h.points[2].made, 16); near(h.points[2].used, 14); near(h.points[2].net, 2)
 near(h.points[4].made, 0); near(h.points[4].used, 0); near(h.seconds, 2.5)
 assert(h.usage_keys[1] == a and h.usage_keys[2] == H.OTHER and #h.usage_keys == 2)
 near(h.usage_totals[a], 6); near(h.usage_totals[H.OTHER], 1)
+local inclusive = H.cell_history(5, material, cell, {exclusive = false})
+near(inclusive.points[2].made, 28); near(inclusive.points[2].used, 20); near(inclusive.points[2].net, 8)
+near(inclusive.usage_totals[a], 9); near(inclusive.usage_totals[H.OTHER], 1)
+near(inclusive.seconds, h.seconds)
+local explicit_exclusive = H.cell_history(5, material, cell, {exclusive = true})
+near(explicit_exclusive.points[2].made, h.points[2].made)
+near(explicit_exclusive.points[2].used, h.points[2].used)
 local same_output = H.cell_history(5, material, {id = 3, surface_index = 1, since = 6 * 60})
 near(totals(same_output), 144)
 assert(#same_output.usage_keys == 0 and storage.bins[6].cell[2].smelt.c == 6
@@ -660,7 +720,18 @@ storage.rings = {{secs = 60, bins = {
     cell = {[2] = {smelt = {c = 40, n = 40}}}},
 }}}
 cell.since = 3920 * 60 + 30
-h = H.cell_history(3600, material, cell)
+local function single_scan(period)
+  local history_sources, scans = Sampler.history_sources, 0
+  Sampler.history_sources = function(...)
+    scans = scans + 1
+    return history_sources(...)
+  end
+  local history = H.cell_history(period, material, cell)
+  Sampler.history_sources = history_sources
+  assert(scans == 1, "Summary and plot must share one sampler scan")
+  return history
+end
+h = single_scan(3600)
 near(h.rolling_seconds, 180)
 assert(#h.points == #h.rolling_points and h.points[1].start_tick == cell.since and h.rolling_points[1].partial)
 near(h.points[1].seconds, 29.5)
@@ -675,6 +746,248 @@ local cropped = H.cell_history(25, material, cell)
 near(cropped.seconds, 15)
 near(totals(cropped), 105 * 15 / 29.5)
 
+-- The summary can use a complete fine suffix even when the rolling chart
+-- prefers its containing coarse bin for the extra earlier coverage.
+reset(7210 * 60)
+storage.graph = cell_graph
+cell.since = 0
+storage.rings = {{secs = 60, bins = {{id = 60, secs = 60, stat = {{}}, rec = {},
+  cell = {[2] = {smelt = {c = 60, n = 60}}}}}}}
+for sec = 3610, 3659 do
+  fine(sec, {})
+  storage.bins[sec].cell = {[2] = {smelt = {c = 10, n = 10}}}
+end
+storage.stock = {{tick = 3600 * 60, cells = {[2] = {[material] = 5}}}}
+h = single_scan(3600)
+near(h.points[1].made, 30)
+near(h.rolling_points[1].made, 3)
+near(totals(h), 1500)
+assert(h.stock_transport_incomplete and not stock_at(h, 3610 * 60),
+  "Legacy scans without scope metadata cannot anchor estimates")
+
+do
+  reset(630)
+  storage.graph = cell_graph
+  local force, surface = game.forces.player, game.surfaces[1]
+  local function stop(unit)
+    return {entity = {valid = true, unit_number = unit, force = force, surface = surface, type = "train-stop"},
+      buffers = {[99] = {valid = true, unit_number = 99, force = force, surface = surface, type = "container"}}}
+  end
+  local linked = {id = 2, surface_index = 1, since = 210, stops = {[10] = stop(10)}}
+  storage.cell_buffer_states = {[2] = {scope = "99", surface = 1, rev = 1}}
+  storage.production_cells = {children = {[2] = {3}, [3] = {4}}, records = {
+    [2] = linked, [3] = {id = 3, surface_index = 1, stops = {[20] = stop(20)}}, [4] = {id = 4, surface_index = 1, stops = {[30] = stop(30)}},
+    [5] = {id = 5, stops = {[40] = {}}},
+  }}
+  for sec = 4, 9 do
+    fine(sec, stats(100, 200))
+    storage.bins[sec].cell = {[2] = {smelt = {c = 2, n = 2}, gear = {c = 1, n = 1}}}
+  end
+  for _, sample in ipairs({{180, 999}, {240, 100}, {300, 10}, {420, 30}, {540, 7}, {660, 999}}) do
+    storage.stock[#storage.stock + 1] = {tick = sample[1], cells = {[2] = {[material] = sample[2]}},
+      cell_scopes = {[2] = "99"}, cell_surfaces = {[2] = 1}, cell_scope_revs = {[2] = 1}}
+  end
+  table.insert(storage.stock, 5, {tick = 450})
+  local function item(count, quality) return {kind = "item", name = "iron-plate", quality = quality, count = count} end
+  local other_cargo = {kind = "fluid", name = "iron-plate", count = 900}
+  local function visit(id, tick, unloaded, loaded)
+    return {id = id, tick = tick, surface_index = 1, has_buffers = true, buffer_sig = "99", buffer_rev = 1,
+      unloaded = unloaded or {}, loaded = loaded or {}}
+  end
+  storage.cell_rail = {history = {
+    [10] = {rows = {
+      visit(1, 300, {item(200)}), visit(3, 315, {item(4)}), visit(2, 360, nil, {item(5)}),
+      visit(5, 420, {item(99)}), visit(9, 480, {item(11)}, {item(11)})}},
+    [20] = {lost_tick = 300, rows = {visit(10, 360, {item(10), item(3, "rare"), other_cargo}),
+      visit(11, 390, nil, {item(100)}), visit(12, 631, {item(999)})}},
+    [30] = {rows = {visit(13, 600, nil, {item(2)}), visit(14, 630, {item(6)})}},
+    [40] = {rows = {visit(15, 540, {item(999)})}},
+  }, visits = {[101] = {stop = 10, tick = 450, train = {valid = true}}}}
+
+  h = H.cell_history(5, material, linked)
+  assert(h.stock_transport_incomplete and h.stock_supported and #h.stock_events == 7)
+  assert(h.stock_transport_truncated)
+  assert(h.stock_events[1].tick == 315 and h.stock_events[2].key == "rail:10" and h.stock_events[3].key == "rail:2",
+    "Keep pre-window rail deltas and sort simultaneous visits by event key")
+  assert(h.stock_events[2].surface_index == 1 and h.stock_events[2].delta == 13 and h.stock_events[3].delta == -5)
+  assert(h.stock[1].tick == 330 and not h.stock[1].measured and not stock_at(h, 300) and not stock_at(h, 315))
+  near(h.stock[1].count, 15.5)
+  near(stock_at(h, 360).count, 25)
+  near(stock_at(h, 390).count, 0)
+  local measured = stock_at(h, 420)
+  assert(measured.measured and measured.joined and measured.boundary and measured.count == 30)
+  near(stock_at(h, 480).count, 33)
+  near(stock_at(h, 540).count, 7)
+  near(stock_at(h, 600).count, 8)
+  near(stock_at(h, 630).count, 15.5)
+  assert(stock_at(h, 630).live and stock_at(h, 630).extrapolated and not stock_at(h, 630).measured)
+  for _, sample in ipairs(h.stock) do
+    assert(sample.count >= 0 and sample.tick <= h.end_tick)
+    assert(sample.transport_incomplete == (not sample.measured or nil))
+  end
+
+  local tail = H.cell_history(1, material, linked)
+  assert(tail.stock_supported and not tail.stock_transport_incomplete and #tail.stock_events == 2)
+  for _, sample in ipairs(tail.stock) do assert(not sample.measured and sample.tick >= tail.start_tick) end
+  near(stock_at(tail, 630).count, 15.5)
+end
+
+do
+  reset(300)
+  storage.graph = cell_graph
+  local force = game.forces.player
+  local surface = {index = 1}
+  local stop = {valid = true, unit_number = 10, type = "train-stop", force = force, surface = surface}
+  local chest = {valid = true, unit_number = 11, type = "container", force = force, surface = surface}
+  local linked = {id = 2, surface_index = 1, stops = {[10] = {entity = stop, buffers = {[11] = chest}}}}
+  storage.cell_buffer_states = {[2] = {scope = "11", surface = 1, rev = 1}}
+  local function reading(tick, count, scope, rev)
+    return {tick = tick, cells = count and {[2] = {[material] = count}} or {},
+      cell_scopes = {[2] = scope}, cell_surfaces = {[2] = 1}, cell_scope_revs = {[2] = rev}}
+  end
+  storage.stock = {reading(200, 100, "11", 1)}
+  storage.cell_rail = {visits = {}, history = {[10] = {rows = {{
+    id = 1, stop = 10, arrival = 100, tick = 250, unloaded = {{kind = "item", name = "iron-plate", count = 100}}, loaded = {},
+  }}}}}
+  for sec = 3, 4 do fine(sec, {}) end
+  local history = H.cell_history(5, material, linked)
+  assert(history.stock_transport_incomplete and not stock_at(history, 250))
+  near(assert(stock_at(history, 300)).count, 100)
+
+  local rail = storage.cell_rail.history[10]
+  local legacy_visit = rail.rows[1]
+  local visit = {id = 2, stop = 10, arrival = 185, tick = 190, surface_index = 1, has_buffers = true,
+    buffer_sig = "11", buffer_rev = 1, unloaded = legacy_visit.unloaded, loaded = {}}
+  storage.stock[1].start = 180
+  rail.rows[1] = visit
+  history = H.cell_history(5, material, linked)
+  assert(history.stock_transport_incomplete and #history.stock_events == 1 and not stock_at(history, 190))
+  near(assert(stock_at(history, 300)).count, 100)
+  for _, point in ipairs(history.stock) do
+    assert(point.transport_incomplete == (not point.measured or nil))
+  end
+
+  visit.surface_index = 2
+  history = H.cell_history(5, material, linked)
+  assert(not history.stock_transport_incomplete and stock_at(history, 300).transport_incomplete == false)
+
+  visit.surface_index, visit.arrival, visit.tick = 1, 255, 260
+  storage.stock[2] = reading(270, 20, "11", 1)
+  storage.stock[2].start = 250
+  history = H.cell_history(5, material, linked)
+  assert(history.stock_transport_incomplete and not stock_at(history, 260))
+  assert(stock_at(history, 240).transport_incomplete and stock_at(history, 300).transport_incomplete)
+  near(stock_at(history, 240).count, 100)
+  near(stock_at(history, 300).count, 20)
+
+  visit.tick = 280
+  history = H.cell_history(5, material, linked)
+  assert(history.stock_transport_incomplete and not stock_at(history, 280))
+  assert(stock_at(history, 240).transport_incomplete == true,
+    "A visit spanning the ending scan must qualify estimates before that scan")
+  assert(stock_at(history, 300).transport_incomplete == true)
+  near(stock_at(history, 240).count, 100)
+  near(stock_at(history, 300).count, 20)
+
+  local Csv = require("scripts.export_csv")
+  game.surfaces[1].name = "nauvis"
+  local data = Csv.history({period = 5}, material, linked)
+  assert(data.columns[#data.columns] == "stock_transport_incomplete")
+  Csv.strings(data)
+  local csv = Csv.encode(data, {})
+  local expected = {[200] = "", [240] = "1", [270] = "", [300] = "1"}
+  for line in csv:gmatch("[^\r\n]+") do
+    local tick = tonumber(line:match("^stock_%a+,[^,]*,[^,]*,[^,]*,[^,]*,[^,]*,(%d+),"))
+    if tick then
+      assert(line:match("([^,]*)$") == expected[tick], "Unexpected CSV stock qualification at tick " .. tick)
+      expected[tick] = nil
+    end
+  end
+  assert(next(expected) == nil, "CSV must include both scans and both estimates")
+
+  storage.stock[1].start, storage.stock[2], rail.rows[1] = nil, nil, legacy_visit
+  local second_chest = {valid = true, unit_number = 12, type = "container", force = force, surface = surface}
+  linked.stops[10].buffers = {[12] = second_chest}
+  history = H.cell_history(5, material, linked)
+  assert(#history.stock == 1 and history.stock[1].measured and not stock_at(history, 300))
+  storage.stock[2] = reading(270, 20, "12", 2)
+  storage.cell_buffer_states[2] = {scope = "12", surface = 1, rev = 2}
+  history = H.cell_history(5, material, linked)
+  assert(stock_at(history, 200).measured and stock_at(history, 270).measured and not stock_at(history, 270).joined)
+  near(assert(stock_at(history, 300)).count, 20)
+  linked.stops[10].buffers = {}
+  storage.stock[3] = reading(290)
+  history = H.cell_history(5, material, linked)
+  assert(#history.stock == 2 and not stock_at(history, 300))
+end
+
+do
+  reset(360)
+  storage.graph = cell_graph
+  local Rail, ChestStock = require("scripts.cell_rail"), require("scripts.chest_stock")
+  ChestStock.init()
+  local function entity(unit, kind, surface)
+    return {unit_number = unit, type = kind, surface = game.surfaces[surface], valid = true, force = game.forces.player}
+  end
+  local station, buffer = entity(10, "train-stop", 1), entity(11, "container", 1)
+  local linked = {id = 2, surface_index = 1, stops = {[10] = {entity = station, buffers = {[11] = buffer}}}}
+  local records = {[2] = linked}
+  storage.production_cells = {records = records}
+  local function reindex()
+    Rail.reindex(records)
+    ChestStock.refresh_cell_buffers(records)
+  end
+  local function reading(tick, count)
+    local scope = storage.cell_buffer_states[2]
+    return {tick = tick, cells = {[2] = {[material] = count}}, cell_scopes = {[2] = scope.scope},
+      cell_surfaces = {[2] = scope.surface}, cell_scope_revs = {[2] = scope.rev}}
+  end
+  for sec = 2, 5 do fine(sec, {}, {}) end
+  reindex()
+  storage.stock = {reading(180, 40)}
+  local first = storage.stock[1]
+  linked.stops[10].buffers = {}
+  reindex()
+  linked.stops[10].buffers = {[11] = buffer}
+  reindex()
+  storage.stock[2] = reading(300, 42)
+  local second = storage.stock[2]
+  assert(first.cell_scopes[2] == second.cell_scopes[2] and first.cell_scope_revs[2] < second.cell_scope_revs[2])
+  local history = H.cell_history(6, material, linked)
+  assert(stock_at(history, 180).measured and stock_at(history, 300).measured
+    and not stock_at(history, 300).joined and not stock_at(history, 240) and history.stock_transport_incomplete)
+
+  local rail = storage.cell_rail
+  local prev_rev = rail.stops[10].buffer_rev
+  local function visit(id, surface, sig, rev, has_buffers)
+    return {id = id, stop = 10, surface_index = surface, buffer_sig = sig, buffer_rev = rev,
+      has_buffers = has_buffers, arrival = 250, tick = 300, loaded = {},
+      unloaded = {{kind = "item", name = "iron-plate", count = 500}}}
+  end
+  local old_visit = visit(1, 1, "11", prev_rev, true)
+  rail.history[10] = {rows = {old_visit}}
+  local clone, clone_buffer = entity(20, "train-stop", 2), entity(21, "container", 2)
+  Rail.on_cloned(station, clone)
+  Rail.on_cloned(buffer, clone_buffer)
+  Rail.move(linked, 2, game.tick, true)
+  linked.surface_index = 2
+  local unlinked_stop = entity(22, "train-stop", 2)
+  linked.stops[22] = {entity = unlinked_stop, buffers = {}}
+  reindex()
+  assert(rail.history[20].rows[1] == old_visit and old_visit.stop == 20 and old_visit.surface_index == 1
+    and old_visit.buffer_sig == "11" and old_visit.buffer_rev == prev_rev and rail.stops[20].buffer_rev > prev_rev)
+  local unlinked_visit = visit(2, 2, nil, rail.stops[22].buffer_rev, false)
+  unlinked_visit.stop = 22
+  storage.stock = {reading(240, 40)}
+  history = H.cell_history(6, material, linked)
+  near(assert(stock_at(history, 360)).count, 40)
+  assert(not history.stock_transport_incomplete, "A prior-surface visit on a cloned stop must not affect estimates")
+  rail.history[22] = {rows = {unlinked_visit}}
+  history = H.cell_history(6, material, linked)
+  near(assert(stock_at(history, 360)).count, 40)
+  assert(not history.stock_transport_incomplete, "A visit without eligible buffers must not affect estimates")
+end
+
 -- A steady factory's eight-second poll reports one or two deltas in each
 -- ten-second display bucket. Keep the recorded totals and de-alias the plot.
 reset(720 * 60)
@@ -684,7 +997,7 @@ for sec = 100, 719 do
   fine(sec, stats(120, 30))
   if sec % 8 == 7 then storage.bins[sec].cell = {[2] = {smelt = {c = 320, n = 320}, gear = {c = 80, n = 80}}} end
 end
-h = H.cell_history(600, material, cell)
+h = single_scan(600)
 assert(h.bucket_seconds == 10 and #h.rolling_points == #h.points and h.rolling_seconds == nil)
 assert(h.points[1].made ~= 120, "Fixture must show aliasing in recorded, unsmoothed buckets")
 local made, used = totals(h)

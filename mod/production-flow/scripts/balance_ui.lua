@@ -1081,12 +1081,20 @@ local function selected_entry(us, keys, ids)
   end
 end
 
-local function entry_history_stock(readings, index)
-  local row = index and readings and readings[tostring(index)]
-  if not row then return end
+local function history_stock(row)
+  if not row or row.stock == nil then return end
   local amount, maximum = linked_amounts(row)
   if row.stock_max and row.stock_max > 0 then return Loc("balance-cell-stock-inline-with-max", amount, maximum) end
   return amount
+end
+
+function BU.cell_history_stock(record, key)
+  local amount, maximum = Balance.cell_linked_stock(record, key)
+  return history_stock({key = key, stock = amount, stock_max = maximum})
+end
+
+local function entry_history_stock(readings, index)
+  return history_stock(index and readings and readings[tostring(index)])
 end
 
 local function row_identity(key, cell_id)

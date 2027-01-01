@@ -163,11 +163,19 @@ do
   a.get_train_stop_trains, b.get_train_stop_trains = old_candidates, old_candidates
   surface.find_entities_filtered, game.train_manager.get_trains = old_find, old_get_trains
 end
+local arrival_rev = storage.cell_rail.stops[1].buffer_rev
+edited[1].buffers = {}
+Rail.reindex(records)
+edited[1].buffers = {[3] = chest}
+Rail.reindex(records)
 train.speed, train.front_stock, train.back_stock, back.position = 0.1, back, front, {x = 3, y = 7}
 back.bounding_box = {left_top = {x = 2, y = 4}, right_bottom = {x = 4, y = 10}}
 Rail.on_tick(20)
 local visits = Rail.read_history(draft.stops, 0)
 assert(#visits == 1 and visits[1].stop == 1 and visits[1].tick == 20)
+assert(visits[1].surface_index == 1 and visits[1].has_buffers and visits[1].buffer_sig == "3"
+  and visits[1].buffer_rev == arrival_rev and visits[1].scope_mismatch,
+  "An unlink/relink during the visit invalidates its arrival scope")
 assert(visits[1].arrival == 1 and berth.slots[10].left_top.x == -1,
   "Save the actual arrival and retain the stationary wagon footprint after departure")
 local up, down = Rail.summary(1, 0)

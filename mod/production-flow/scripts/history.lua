@@ -2,6 +2,7 @@ local ForceScope = require("scripts.force_scope")
 -- History reads completed sampler bins and chest scans without changing them.
 local Sampler = require("scripts.sampler")
 local Graph = require("scripts.graph")
+local Rail = require("scripts.cell_rail")
 local Transport = require("scripts.transport_flows")
 local Cells = require("scripts.cells")
 local PowerFlow = require("scripts.cell_power_flow")
@@ -170,16 +171,18 @@ local function cell_material_totals(source, bin, id, outputs, inputs, recipes, e
   local shared = exclusive and bin.cell_shared and bin.cell_shared[id]
   local made, used, estimates = 0, 0, {}
   if samples then
-    for name, amount in pairs(outputs) do
-      local normal, bonus = cell_crafts(samples[name], shared and shared[name])
-      made = made + normal * amount.normal + bonus * amount.bonus
-    end
-    for name, amount in pairs(inputs) do
-      local normal = cell_crafts(samples[name], shared and shared[name])
-      used = used + normal * amount
-      local recipe = recipes and recipes[name]
-      if recipe and normal > 0 then
-        estimates[recipe.key] = (estimates[recipe.key] or 0) + normal * recipe.amount
+    for name, sample in pairs(samples) do
+      local output, input = outputs[name], inputs[name]
+      if output or input then
+        local normal, bonus = cell_crafts(sample, shared and shared[name])
+        if output then made = made + normal * output.normal + bonus * output.bonus end
+        if input then
+          used = used + normal * input
+          local recipe = recipes and recipes[name]
+          if recipe and normal > 0 then
+            estimates[recipe.key] = (estimates[recipe.key] or 0) + normal * recipe.amount
+          end
+        end
       end
     end
   end
@@ -293,20 +296,28 @@ local function add_rolling(result, points)
   return has_other
 end
 
-local function stock_count(snap, sidx, key)
+local function stock_scope(scan, fluid)
+  if fluid then return scan.tanks end
+  return scan.s
+end
+
+local function stock_count(snap, sidx, key, is_fluid)
+  local scope = stock_scope(snap, is_fluid)
+  if not scope then return nil end
   if sidx then
-    local surface = snap.s[sidx]
+    local surface = scope[sidx]
     return surface and (surface[key] or 0)
   end
-  if not next(snap.s) then return nil end
+  if not next(scope) then return nil end
   local count = 0
-  for _, surface in pairs(snap.s) do count = count + (surface[key] or 0) end
+  for _, surface in pairs(scope) do count = count + (surface[key] or 0) end
   return count
 end
 
-local function same_stock_scope(left, right)
-  for index in pairs(left.s) do if not right.s[index] then return false end end
-  for index in pairs(right.s) do if not left.s[index] then return false end end
+local function same_stock_scope(left, right, is_fluid)
+  local left_scope, right_scope = stock_scope(left, is_fluid), stock_scope(right, is_fluid)
+  for index in pairs(left_scope) do if not right_scope[index] then return false end end
+  for index in pairs(right_scope) do if not left_scope[index] then return false end end
   return true
 end
 
@@ -366,14 +377,45 @@ local function scoped_stock_sources(sources, scope, key)
   return result
 end
 
-local function add_stock_estimates(result, sources, from, to, old, new, scope, key)
+local function matches_linked_stock(event, anchor)
+  if event.surface_index and event.surface_index ~= anchor.surface then return false end
+  if event.scope_mismatch then return nil end
+  if event.has_buffers == false then return false end
+  if event.has_buffers == nil or not event.surface_index
+    or not event.buffer_sig or not event.buffer_rev then return nil end
+  local scope = "," .. anchor.scope .. ","
+  for unit in event.buffer_sig:gmatch("[^,]+") do
+    if not scope:find("," .. unit .. ",", 1, true) then return false end
+  end
+  return true
+end
+
+local function add_stock_estimates(result, sources, from, to, old, new, scope, key, anchor)
   sources = scoped_stock_sources(sources, scope, key)
   local live = new == nil
   local tick, net, point_index = from, 0, 1
   local estimates, last_rate, last_rate_end = {}, nil, nil
+  local interval_incomplete = result.stock_transport_truncated == true
+  local from_start = anchor and anchor.start or from
+  local to_start = anchor and anchor.end_start or to
   local crossings={}
   for _,event in ipairs(result.stock_events or {}) do
-    if event.tick>from and event.tick<=to and (not scope or scope[event.surface_index]) then crossings[#crossings+1]=event end
+    local within = event.tick > from and event.tick <= to
+    local arrival = event.arrival or event.tick
+    local overlaps_start = from_start < from and event.tick > from_start and arrival <= from
+    local overlaps_end = not live and (
+      (anchor and event.arrival and event.arrival <= to and event.tick > to)
+      or (to_start < to and event.tick > to_start and event.tick <= to))
+    if (within or overlaps_start or overlaps_end) and (not scope or scope[event.surface_index]) then
+      local matches = true
+      if anchor then matches = matches_linked_stock(event, anchor) end
+      if matches ~= false and (matches == nil or overlaps_start or overlaps_end or arrival <= from) then
+        interval_incomplete = true
+        result.stock_transport_incomplete = true
+      elseif matches then
+        crossings[#crossings+1] = event
+      end
+    end
   end
   local shipment_index, shipment_total, crossing_index = 1, 0, 1
   local function shipment_net(at)
@@ -387,7 +429,7 @@ local function add_stock_estimates(result, sources, from, to, old, new, scope, k
   local function advance(stop, net_per_tick, extrapolated)
     while crossings[crossing_index] and crossings[crossing_index].tick <= stop do
       local event = crossings[crossing_index]
-      if event.tick>tick and event.tick<=stop then
+      if event.tick>tick and event.tick>=result.start_tick then
         estimates[#estimates+1]={tick=event.tick,net=net+(event.tick-tick)*net_per_tick,
           extrapolated=extrapolated,boundary=true,event=event}
       end
@@ -454,13 +496,14 @@ local function add_stock_estimates(result, sources, from, to, old, new, scope, k
   for _, point in ipairs(unique) do if live or point.tick<to then
     result.stock[#result.stock + 1] = { tick = point.tick, measured = false, live = live or nil, joined = true,
       boundary=point.boundary,transport=point.event,extrapolated = point.extrapolated,
+      transport_incomplete = anchor and interval_incomplete,
       count = math.max(0, old + point.net + shipment_net(point.tick)) }
   end end
   return true
 end
 
 local function stock_events(result,scans,sidx,key,first,last)
-  if not result.stock_supported then return {} end
+  if key:sub(1, 5) ~= "item/" then return {} end
   local force=game.forces and ForceScope.force()
   if not (force and force.valid and game.surfaces) then return {} end
   local scopes={}
@@ -503,15 +546,16 @@ local function stock_events(result,scans,sidx,key,first,last)
   return events
 end
 
-local function stock_points(result, sources, scans, sidx, key)
+local function stock_points(result, sources, scans, sidx, key, is_fluid)
   local previous, old
   for _, scan in ipairs(scans) do
     if scan.tick > result.end_tick then break end
-    local count = stock_count(scan, sidx, key)
+    local count = stock_count(scan, sidx, key, is_fluid)
     if scan.tick >= result.start_tick then
       local joined
-      if count ~= nil and old ~= nil and scan.tick > previous.tick and (sidx or same_stock_scope(previous, scan)) then
-        joined = add_stock_estimates(result, sources, previous.tick, scan.tick, old, count, not sidx and previous.s or nil, key)
+      if count ~= nil and old ~= nil and scan.tick > previous.tick and (sidx or same_stock_scope(previous, scan, is_fluid)) then
+        local scope = not sidx and stock_scope(previous, is_fluid) or nil
+        joined = add_stock_estimates(result, sources, previous.tick, scan.tick, old, count, scope, key)
       end
       if count ~= nil then
         result.stock[#result.stock + 1] = { tick = scan.tick, count = count, measured = true, joined = joined, boundary=true }
@@ -520,7 +564,7 @@ local function stock_points(result, sources, scans, sidx, key)
     previous, old = scan, count
   end
   if previous and old ~= nil and previous.tick < result.end_tick then
-    local scope = not sidx and previous.s or nil
+    local scope = not sidx and stock_scope(previous, is_fluid) or nil
     add_stock_estimates(result, sources, previous.tick, result.end_tick, old, nil, scope, key)
   end
 end
@@ -543,7 +587,8 @@ end
 -- ticks, and missing rate buckets remain gaps in the chart.
 function H.build(sidx, period, key)
   local force_data = ForceScope.data()
-  local result, rate_start_tick = history_window(period, key:sub(1, 5) == "item/")
+  local is_fluid = key:sub(1, 6) == "fluid/"
+  local result, rate_start_tick = history_window(period, key:sub(1, 5) == "item/" or is_fluid)
   local now = result.end_tick
   local scans = result.stock_supported and force_data.stock_basis == "physical-storage-v2" and force_data.stock or {}
   local start_tick = result.start_tick
@@ -563,7 +608,7 @@ function H.build(sidx, period, key)
       material_totals(source, sidx, key, source.last > recipe_start and recipes or nil)
     end
   end
-  local lab_inputs = result.stock_supported and Graph.lab_inputs()
+  local lab_inputs = result.stock_supported and not is_fluid and Graph.lab_inputs()
   local lab_input = lab_inputs and lab_inputs[key]
   result.points, result.usage_totals, result.seconds = rate_points(result, sources, lab_input, result.start_tick)
   result.usage_keys = ranked_uses(result.usage_totals)
@@ -586,7 +631,7 @@ function H.build(sidx, period, key)
   end
   if has_other then result.usage_keys[#result.usage_keys + 1] = H.OTHER end
   result.stock_events=stock_events(result,scans,sidx,key,start_tick,now)
-  stock_points(result, sources, scans, sidx, key)
+  stock_points(result, sources, scans, sidx, key, is_fluid)
   return result
 end
 
@@ -601,13 +646,10 @@ local function cell_source_duration(source, sidx, since)
   return duration
 end
 
-local function cell_history_sources(cell, first, last, outputs, inputs, recipes)
-  local result, bins = {}, {}
-  local scope, since = Sampler.cell_history_scope(cell), cell.since or 0
-  if not scope or math.max(first, since) >= last then return result end
-  local surface = scope
-  if scope == 0 then surface = nil end
-  for _, source in ipairs(Sampler.history_sources(surface, math.max(first, since), last, false)) do
+local function cell_history_sources(sources, bins, cell, scope, outputs, inputs, recipes, exclusive)
+  local result = {}
+  local since = cell.since or 0
+  for _, source in ipairs(sources) do
     local left = math.max(source.first, since)
     if source.known and source.last > left then
       local bin = source.bin
@@ -616,7 +658,7 @@ local function cell_history_sources(cell, first, last, outputs, inputs, recipes)
         -- A coarse bin records only crafts after the cell was created. Weight
         -- its counts over that coverage, including runs outside the view.
         sample = {duration = cell_source_duration(source, scope, since)}
-        cell_material_totals(sample, bin, cell.id, outputs, inputs, recipes, true)
+        cell_material_totals(sample, bin, cell.id, outputs, inputs, recipes, exclusive)
         bins[bin] = sample
       end
       if sample.duration > 0 then
@@ -744,39 +786,152 @@ local function cell_crafts_material(cell, outputs, inputs, points)
   return false
 end
 
--- An individual production cell's recorded crafts, with no surface stock or
--- transport data. Shared crafts use the same exclusive attribution as Balance.
-function H.cell_history(period, key, cell)
+local function cell_stock_scans(force_data, result, cell)
+  local scans = {}
+  if force_data.stock_basis ~= "physical-storage-v2" then return scans end
+  local anchor, since = nil, cell.since or 0
+  for _, scan in ipairs(force_data.stock or {}) do
+    if scan.tick > result.end_tick then break end
+    if scan.tick >= since and scan.cells then
+      if scan.tick < result.start_tick then
+        anchor = scan
+      else
+        if anchor then scans[#scans + 1], anchor = anchor, nil end
+        scans[#scans + 1] = scan
+      end
+    end
+  end
+  if anchor then scans[1] = anchor end
+  return scans
+end
+
+local function cell_stock_events(result, cell, cells, first, key)
+  local stops = {}
+  local function collect(record)
+    for unit, stop in pairs(record.stops or {}) do stops[unit] = stop end
+    for _, id in ipairs(cells and cells.children and cells.children[record.id] or {}) do
+      if cells.records[id] then collect(cells.records[id]) end
+    end
+  end
+  collect(cell)
+  if not next(stops) then return end
+
+  local function cargo_count(cargo)
+    local count = 0
+    for _, item in ipairs(cargo) do
+      if item.kind .. "/" .. item.name == key then count = count + item.count end
+    end
+    return count
+  end
+  local rows, truncated = Rail.read_history(stops, first)
+  local events = {}
+  for _, row in ipairs(rows) do
+    if not row.pending and row.tick > first and row.tick <= result.end_tick then
+      local delta = cargo_count(row.unloaded) - cargo_count(row.loaded)
+      local stop = stops[row.stop]
+      local legacy_buffers = row.has_buffers == nil and next(stop and stop.buffers or {}) ~= nil
+      local missing_scope = row.has_buffers and (not row.surface_index or not row.buffer_sig or not row.buffer_rev)
+      if row.scope_mismatch or legacy_buffers or missing_scope or (row.has_buffers and delta ~= 0) then
+        events[#events + 1] = { tick = row.tick, arrival = row.arrival, delta = delta,
+          surface_index = row.surface_index, has_buffers = row.has_buffers, buffer_sig = row.buffer_sig,
+          buffer_rev = row.buffer_rev, scope_mismatch = row.scope_mismatch, key = "rail:" .. tostring(row.id or row.tick) }
+      end
+    end
+  end
+  table.sort(events, function(a, b)
+    if a.tick ~= b.tick then return a.tick < b.tick end
+    return a.key < b.key
+  end)
+  result.stock_events = events
+  if truncated then
+    result.stock_transport_truncated = true
+    result.stock_transport_incomplete = true
+  end
+end
+
+local function cell_stock_points(result, sources, scans, id, key, current)
+  local previous, old, anchor
+  local function estimate(tick, count, endpoint)
+    if not (old ~= nil and tick > previous.tick) then return end
+    if anchor.scope and anchor.rev and anchor.surface and endpoint
+      and anchor.scope == endpoint.scope and anchor.surface == endpoint.surface and anchor.rev == endpoint.rev then
+      anchor.end_start = endpoint.start
+      return add_stock_estimates(result, sources, previous.tick, tick, old, count, nil, key, anchor)
+    end
+    result.stock_transport_incomplete = true
+  end
+  for _, scan in ipairs(scans) do
+    local counts = scan.cells[id]
+    local endpoint = {start = scan.start or scan.tick, scope = scan.cell_scopes and scan.cell_scopes[id],
+      surface = scan.cell_surfaces and scan.cell_surfaces[id], rev = scan.cell_scope_revs and scan.cell_scope_revs[id]}
+    local count = counts and (counts[key] or 0)
+    if scan.tick >= result.start_tick then
+      if count ~= nil then
+        local joined = estimate(scan.tick, count, endpoint)
+        result.stock[#result.stock + 1] = { tick = scan.tick, count = count, measured = true, joined = joined, boundary = true }
+      elseif old ~= nil then
+        result.stock_transport_incomplete = true
+      end
+    end
+    previous, old, anchor = scan, count, endpoint
+  end
+  estimate(result.end_tick, nil, current)
+end
+
+-- Shared crafts use the same exclusive attribution as Balance. Linked stock
+-- combines the cell's recorded rates, physical scans, and completed train visits.
+function H.cell_history(period, key, cell, options)
   local result, rate_start_tick = history_window(period, false)
+  local exclusive = not (options and options.exclusive == false)
   local outputs, inputs = cell_material_amounts(Graph.get(), key)
   local recipes = candidate_recipes(key)
-  local sources = cell_history_sources(cell, result.start_tick, result.end_tick, outputs, inputs, recipes)
-  local points, usage_totals, seconds = rate_points(result, sources, nil, result.start_tick)
+  local poll_ticks, read_end = cell_poll(result)
+  local since = cell.since or 0
+  local first = math.max(result.start_tick, since)
+  local force_data = ForceScope.data()
+  local scans = cell_stock_scans(force_data, result, cell)
+  local stock_start_tick = scans[1] and math.max(since, scans[1].tick) or first
+  local source_first = math.min(first, stock_start_tick)
+  local plot_first = math.max(math.min(result.start_tick, rate_start_tick - (poll_ticks or 0)), since)
+  local plot_last = read_end or result.end_tick
+  local sources, detailed, stock_sources = {}, nil, nil
+  local bins = {}
+  local scope = Sampler.cell_history_scope(cell)
+  if scope and source_first < result.end_tick then
+    local surface = scope
+    if scope == 0 then surface = nil end
+    local alternate = plot_first < plot_last and (plot_first ~= first or plot_last ~= result.end_tick)
+      and {first = plot_first, last = plot_last} or nil
+    -- A scan can change which resolution covers the oldest stock interval.
+    -- Resolve that wider range independently to preserve the visible rate totals.
+    local stock_window = source_first < first and {first = source_first, last = result.end_tick} or nil
+    sources, detailed, stock_sources = Sampler.history_sources(surface, first, result.end_tick,
+      false, alternate, stock_window)
+    sources = cell_history_sources(sources, bins, cell, scope, outputs, inputs, recipes, exclusive)
+    if detailed then detailed = cell_history_sources(detailed, bins, cell, scope, outputs, inputs, recipes, exclusive) end
+    if stock_sources then stock_sources = cell_history_sources(stock_sources, bins, cell, scope, outputs, inputs, recipes, exclusive) end
+  end
+  result.points, result.usage_totals, result.seconds = rate_points(result, sources, nil, result.start_tick)
   if cell_power_material(cell, key) then
     result.power_material = true
-    if not cell_crafts_material(cell, outputs, inputs, points) then
+    if not cell_crafts_material(cell, outputs, inputs, result.points) then
       result.power_only = true
+      result.points, result.usage_totals, result.seconds = {}, nil, 0
       return result
     end
   end
-  result.points, result.usage_totals, result.seconds = points, usage_totals, seconds
   result.usage_keys = ranked_uses(result.usage_totals)
   local has_other = group_uses(result.points, result.usage_keys, result.usage_totals)
   local plot_points = result.points
-  local poll_ticks, read_end = cell_poll(result)
   if poll_ticks then
     -- Keep measured bucket totals for the summary and use the allocation only
     -- for the plot and its tooltips. Include the preceding pass at the left edge.
-    local detailed = cell_history_sources(cell, rate_start_tick - poll_ticks, read_end, outputs, inputs, recipes)
-    local spread = spread_cell_sources(detailed, poll_ticks, read_end)
+    local spread = spread_cell_sources(plot_first >= plot_last and {} or detailed or sources, poll_ticks, read_end)
     plot_points = rate_points(result, spread, nil, rate_start_tick)
     has_other = group_uses(plot_points, result.usage_keys) or has_other
-  elseif result.rolling_seconds and (cell.since or 0) < result.start_tick then
-    local lookback = cell_history_sources(cell, rate_start_tick, result.end_tick, outputs, inputs, recipes)
-    if lookback[1] and lookback[1].first < result.start_tick then
-      plot_points = rate_points(result, lookback, nil, rate_start_tick)
-      group_uses(plot_points, result.usage_keys)
-    end
+  elseif detailed and detailed[1] and detailed[1].first < result.start_tick then
+    plot_points = rate_points(result, detailed, nil, rate_start_tick)
+    group_uses(plot_points, result.usage_keys)
   end
   if result.rolling_seconds then
     has_other = add_rolling(result, plot_points) or has_other
@@ -784,6 +939,17 @@ function H.cell_history(period, key, cell)
     result.rolling_points = plot_points
   end
   if has_other then result.usage_keys[#result.usage_keys + 1] = H.OTHER end
+  local current_scope, links = Rail.cell_buffer_scope(cell, force_data.production_cells)
+  local current = force_data.cell_buffer_states and force_data.cell_buffer_states[cell.id]
+  if current and (current.scope ~= current_scope or current.surface ~= cell.surface_index or current.links ~= links) then
+    current = nil
+  end
+  if scans[1] then
+    local rail_start_tick = math.max(since, scans[1].start or scans[1].tick)
+    cell_stock_events(result, cell, force_data.production_cells, rail_start_tick, key)
+    cell_stock_points(result, stock_sources or sources, scans, cell.id, key, current)
+  end
+  result.stock_supported = #result.stock > 0 or current_scope ~= nil
   return result
 end
 

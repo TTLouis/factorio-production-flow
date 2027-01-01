@@ -737,7 +737,7 @@ end
 
 local function ordinary_draw(player, Electricity, id)
   local views = main_tab(player, "cells").ssk_cell_split.ssk_cell_views
-  assert(table.concat(views.tags.view_ids, ",") == "flow,power,map", "Gear assembly must offer Flow, Power and Map")
+  assert(table.concat(views.tags.view_ids, ",") == "flow,history,power,map", "Gear assembly must offer Flow, History, Power and Map")
   assert(views.tags.view_ids[views.selected_tab_index] == "flow")
   local toolbar = views.ssk_cell_chart.ssk_cell_toolbar
   check_cells_toolbar(toolbar, toolbar.ssk_cell_title)

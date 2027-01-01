@@ -97,6 +97,7 @@ local solar = entity("solar-panel", 5.5)
 local accumulator = entity("accumulator", 9.5)
 accumulator.energy, accumulator.electric_buffer_size = 2000, 5000
 local tank = entity("storage-tank", 12.5)
+tank.get_fluid_contents = function() return {} end
 local foreign = entity("burner-generator", 15.5)
 foreign.force = { name = "other" }
 assert(not drag {tank, foreign}, "A loose tank and foreign generator must not create a cell")
@@ -125,7 +126,7 @@ local center = CellsUI.area(plant)
 assert(center and center.x == 7.5, "The map must include the selected power entities")
 
 UI.show_cell(player, plant.id)
-assert(table.concat(views().tags.view_ids, ",") == "flow,power,map")
+assert(table.concat(views().tags.view_ids, ",") == "flow,history,power,map")
 assert(views().ssk_cell_power_tab.tooltip[1] == "production-flow.elec-cell-power-tab-tip")
 local function sidebar_label()
   local list = views().parent.ssk_cell_sidebar.ssk_cell_list_scroll.ssk_cell_list_line.ssk_cell_list
@@ -440,7 +441,7 @@ local toolbar = views().ssk_cell_chart.ssk_cell_toolbar
 local draw = toolbar.ssk_cell_title.ssk_cell_power_draw
 local divider = toolbar.ssk_cell_title.ssk_cell_power_draw_divider
 assert(production.electric_count == 1 and production.generator_count == 0 and production.reserve_count == 0)
-assert(table.concat(views().tags.view_ids, ",") == "flow,power,map" and Cells.has_power_tab(production))
+assert(table.concat(views().tags.view_ids, ",") == "flow,history,power,map" and Cells.has_power_tab(production))
 assert(toolbar.style.height == 36, "Estimated draw must fit on the existing Flow toolbar row")
 assert(draw.visible and draw.tooltip and LOC(draw.caption):find("132 kW", 1, true))
 assert(divider.visible and divider.direction == "vertical" and divider.type == "line")
@@ -503,11 +504,10 @@ drag({tank}, Selection.buffer_tool)
 production = save("Wires and steam")
 assert(production.stops[stop.unit_number].buffers[tank.unit_number] == tank and not production.power_members[tank.unit_number])
 UI.show_cell(player, production.id)
-assert(table.concat(views().tags.view_ids, ",") == "flow,power,map,train_stops,train_history")
+assert(table.concat(views().tags.view_ids, ",") == "flow,history,power,map,train_stops,train_history")
 assert(views().ssk_cell_train_stops.style.padding == 8 and views().ssk_cell_train_history.style.padding == 8)
 view_is("flow")
-views().selected_tab_index = 2
-handlers.on_gui_selected_tab_changed { player_index = player.index, element = views() }
+select_view("power")
 local hybrid_card = assert(power_cards_parent(power_body()).ssk_power_cards).ssk_power_generation
 local hybrid = hybrid_card.ssk_power_card_scroll.ssk_power_card_content
 assert(LOC(views().ssk_cell_power.ssk_cell_power_bar.ssk_cell_power_title.ssk_cell_power_type.caption) == "Hybrid")
@@ -592,20 +592,18 @@ local burner_cell = save("Burner furnace")
 assert(burner_cell.electric_count == 0 and burner_cell.generator_count == 0 and burner_cell.reserve_count == 0)
 assert(not Cells.has_power_tab(burner_cell) and not Cells.has_power_tab(nil))
 UI.show_cell(player, thermal.id)
-views().selected_tab_index = 2
-handlers.on_gui_selected_tab_changed { player_index = player.index, element = views() }
+select_view("power")
 UI.show_cell(player, burner_cell.id)
 view_is("flow")
-assert(table.concat(views().tags.view_ids, ",") == "flow,map")
+assert(table.concat(views().tags.view_ids, ",") == "flow,history,map")
 assert(not views().ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_power_draw.visible)
 UI.show_cell(player, production.id)
-views().selected_tab_index = 2
-handlers.on_gui_selected_tab_changed { player_index = player.index, element = views() }
+select_view("power")
 view_is("power")
 handlers.on_gui_click { player_index = player.index,
   element = { valid = true, tags = { ssk_ui = "cell_open", cell_id = 0 } } }
 view_is("flow")
-assert(table.concat(views().tags.view_ids, ",") == "flow,map,train_stops,train_history")
+assert(table.concat(views().tags.view_ids, ",") == "flow,history,map,train_stops,train_history")
 assert(not views().ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_power_draw.visible)
 assert(not views().ssk_cell_chart.ssk_cell_toolbar.ssk_cell_title.ssk_cell_power_draw_divider.visible)
 

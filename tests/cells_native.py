@@ -26,6 +26,7 @@ def main():
     parser.add_argument("--source", type=Path, default=ROOT / "mod/production-flow",
                         help="Path to the mod source to copy into the isolated stage")
     parser.add_argument("--space-age", action="store_true", help="Include a native Bioflux burner loop")
+    parser.add_argument("--history-only", action="store_true", help="Check and capture the Cells History subtab")
     parser.add_argument("--expect-legacy-both-status", action="store_true",
                         help="Expect Low activity for an empty input buffer at a Both stop")
     languages = sorted(path.name for path in (ROOT / "mod/production-flow/locale").iterdir() if path.is_dir())
@@ -69,7 +70,8 @@ data:extend {loader}
     text = control.read_text(encoding="utf-8")
     assert text.count(hook) == 1
     assert text.count(translation_hook) == 1
-    text = text.replace(hook, hook + "\n  CellTest.tick(UI)")
+    history_only = "true" if args.history_only else "false"
+    text = text.replace(hook, hook + f"\n  CellTest.tick(UI, {history_only})")
     text = text.replace(translation_hook, "CellTest.on_translated(e); " + translation_hook)
     control.write_text('local CellTest = require("scripts.cells_native")\n' + text, encoding="utf-8")
     enabled = {"base", "production-flow"}
@@ -157,6 +159,13 @@ data:extend {loader}
                                 "STATION RATES NATIVE PASS", "TRAIN RATES NATIVE PASS",
                                 "FLUID ARRIVAL UNLOAD DEPARTURE NATIVE PASS", "TRAIN DIRECTIONAL TARGET NATIVE PASS",
                                 "TRAIN HISTORY SHARED HANDOFF NATIVE PASS"))
+                if args.history_only:
+                    names = ["overview.png", "inside.png", "cell-history.png", "cell-history-grid.png",
+                             "cell-history-heat.png", "cell-history-linked.png", "cell-history-measured.png",
+                             "balance-cell-history-measured.png", "balance-tank-history.png",
+                             "balance-chest-history.png", "stock-history-help.png"]
+                    markers = ["CELL MEASURED PASS", "CELL HISTORY NATIVE PASS", "CELL STOCK HISTORY NATIVE PASS",
+                               "LOCALIZATION NATIVE PASS"]
                 screenshots = [stage / "script-output/cells" / name for name in names]
                 while time.monotonic() < deadline:
                     output = log.read_text(encoding="utf-8", errors="replace")
@@ -180,7 +189,7 @@ data:extend {loader}
         manifest["profile_unchanged"] = all(Path(path).is_file() and digest(Path(path)) == h for path, h in before.items())
         (stage / "evidence.json").write_text(json.dumps(manifest, indent=2))
         assert manifest["profile_unchanged"]
-    print("PRODUCTION CELLS NATIVE PASS")
+    print("CELL HISTORY CAPTURES PASS" if args.history_only else "PRODUCTION CELLS NATIVE PASS")
 
 
 if __name__ == "__main__":

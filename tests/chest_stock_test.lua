@@ -146,7 +146,7 @@ local saved_surfaces = game.surfaces
 local key = "fluid/steam"
 local function tank(unit, index, amount, force, kind)
   local entity = {unit_number=unit, valid=true, type=kind or "storage-tank", name="modded-tank",
-    surface_index=index, force=force or game.forces.player, amount=amount, visits=0}
+    surface_index=index, surface={index=index}, force=force or game.forces.player, amount=amount, visits=0}
   entity.get_fluid_contents = function()
     assert(entity.type == "storage-tank", "Read the fluid contents of an unsupported entity")
     reads, entity.visits = reads + 1, entity.visits + 1
@@ -261,7 +261,98 @@ assert(not Sm.stock_known(1, "fluid") and Sm.stock(1)["item/steel-plate"].count 
 scan(102, true)
 assert(Sm.stock(1, "fluid")["fluid/water"].count == 2000,
   "The first tank scan after a legacy batch must bypass its cooldown")
+
+local Cells = TREQ("scripts.cells")
+local item = "item/steel-plate"
+local function linked_cell(id, parent, surface_index, stops)
+  return {id=id, parent_id=parent, surface_index=surface_index, members={}, positions={}, stops=stops}
+end
+local function stop(unit, buffers, surface_index)
+  local entity = {valid=true, type="train-stop", unit_number=unit,
+    force=game.forces.player, surface={index=surface_index or 1}}
+  return {entity=entity, buffers=buffers, role="import"}
+end
+local old_budget = C.PER_TICK
+C.PER_TICK = 1
+storage = {}
+C.init()
+local linked_chest = chest(1301, "container", 1, {{name="steel-plate", count=6}, {name="steel-plate", count=3, quality="rare"}})
+local empty_chest = chest(1302, "container", 1, {})
+local linked_tank = tank(1303, 1, 12.5)
+local remote_buffer = tank(1304, 2, 40)
+local root, child, empty, remote, late_cell = 6, 2, 4, 9, 10
+local records = {
+  [root] = linked_cell(root, nil, 1, {[1401]=stop(1401, {[1301]=linked_chest})}),
+  [child] = linked_cell(child, root, 1, {[1402]=stop(1402, {[1301]=linked_chest, [1303]=linked_tank})}),
+  [empty] = linked_cell(empty, nil, 1, {[1403]=stop(1403, {[1302]=empty_chest})}),
+  [remote] = linked_cell(remote, nil, 2, {[1404]=stop(1404, {[1304]=remote_buffer}, 2)}),
+}
+storage.production_cells = {records=records, drafts={}}
+game.surfaces = {[1]=tank_surface(1, {}), [2]=tank_surface(2, {})}
+Cells.reindex()
+assert(storage.chest_stock.entities[1303] == linked_tank, "Register linked entities even without a build notification")
+assert(table.concat(storage.cell_buffer_units[1301], ",") == "2,6")
+assert(table.concat(storage.cell_buffer_units[1303], ",") == "2,6")
+assert(storage.cell_buffer_cells[root] and storage.cell_buffer_cells[child] and storage.cell_buffer_cells[empty])
+
+C.request(200)
+records[late_cell] = linked_cell(late_cell, nil, 1, {[1405]=stop(1405, {[1302]=empty_chest})})
+Cells.reindex()
+local before_reads = reads
+local completed = scan(200, true)
+local first_cells = storage.stock[1].cells
+assert(first_cells[root][item] == 9 and first_cells[child][item] == 9, "Count shared buffers once per cell")
+assert(first_cells[root][key] == 12.5 and first_cells[child][key] == 12.5, "Child-only tanks feed ancestors too")
+assert(first_cells[empty] and not next(first_cells[empty]) and not first_cells[late_cell])
+assert(reads - before_reads == 4 and linked_tank.visits == 1, "Scan linked and unlinked totals with one read per entity")
+
+local next_scan = completed + C.interval()
+C.request(next_scan)
+C.on_surface_deleted(2)
+Cells.on_surface_deleted(2)
+game.surfaces[2] = nil
+assert(not records[remote] and not first_cells[remote] and not storage.chest_stock.batch.cells[remote])
+C.purge_cells({[child]=true})
+assert(not first_cells[child] and not storage.chest_stock.batch.cells[child])
+scan(next_scan, true)
+local next_cells = storage.stock[2].cells
+assert(not next_cells[child] and not next_cells[remote] and next_cells[late_cell] and not next(next_cells[late_cell]))
+assert(next_cells[root][item] == 9 and next_cells[root][key] == 12.5)
+assert(storage.stock[2].cell_scopes[root] == "1301,1303")
+records[empty].ports = {inputs = {[item] = true}, outputs = {}}
+assert(B.cell_linked_stock(records[empty], item) == 0)
+records[empty].stops[1403].entity.valid = false
+assert(B.cell_linked_stock(records[empty], item) == nil)
+local after_destroy = storage.stock[2].tick + C.interval()
+scan(after_destroy, true)
+assert(not storage.stock[3].cells[empty] and not storage.stock[3].cell_scopes[empty],
+  "A destroyed stop must not attribute its surviving chest")
+assert(storage.chest_stock.entities[1302] == empty_chest, "The surviving chest still counts as physical stock")
+-- Lose a buffer after its successful read, before the rest of the batch finishes.
+local interrupted = storage.stock[3].tick + C.interval()
+C.tick(interrupted)
+assert(storage.chest_stock.batch.read_units[1301])
+linked_chest.force = {index = 99}
+local interrupted_tick = scan(interrupted + 1, true)
+local published = storage.stock[4]
+assert(published.s[1][item] == 9 and published.tanks[1][key] == 12.5)
+assert(not published.cells[root] and not published.cell_scopes[root]
+  and not published.cell_scope_revs[root] and not published.cell_surfaces[root])
+assert(published.cells[late_cell] and published.cell_scope_revs[late_cell] and published.cell_surfaces[late_cell] == 1)
+
+game.tick = interrupted_tick
+local History, Csv = TREQ("scripts.history"), TREQ("scripts.export_csv")
+local history = History.cell_history(36000, item, records[root])
+assert(#history.stock > 0, "Earlier complete measurements must survive")
+for _, point in ipairs(history.stock) do
+  assert(not point.measured or point.tick ~= interrupted_tick)
+end
+for _, row in ipairs(Csv.history({period=36000}, item, records[root]).rows) do
+  assert(row.record ~= "stock_measured" or row.end_tick ~= interrupted_tick)
+end
+C.PER_TICK = old_budget
 game.surfaces = saved_surfaces
 storage,game.tick=saved_storage,saved_tick
 print("CHEST AND TANK STOCK OK: shared budget, complete scans, stock migration, registry events, force/surface scope and trends")
 print("SCRIPT-CREATED TANK RECONCILIATION PASS")
+print("LINKED STORAGE SCAN PASS: inherited and deduplicated contents, empty buffers, scan-start membership and deletion")

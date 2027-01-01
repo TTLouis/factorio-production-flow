@@ -6,6 +6,7 @@ local Loc = require("scripts.locale")
 local Selection = require("shared.cell_selection")
 local Outlines = require("scripts.cell_outlines")
 local Sampler = require("scripts.sampler")
+local ChestStock = require("scripts.chest_stock")
 local Capacity = require("scripts.cell_capacity")
 local Model = require("scripts.model")
 local Picker = require("scripts.material_picker")
@@ -191,6 +192,22 @@ function Cells.revision()
   return cells and cells.revision or 0
 end
 
+local function reindex_buffers(records, ids)
+  ChestStock.refresh_cell_buffers(records, ids)
+  -- Reindex also runs during configuration changes and force merges. Retain
+  -- older readings after unlinking, but drop IDs whose records are gone.
+  local data, removed = ForceScope.data(), {}
+  local function find_removed(scan)
+    for id in pairs(scan.cells or {}) do
+      if not records[id] then removed[id] = true end
+    end
+  end
+  for _, scan in ipairs(data.stock or {}) do find_removed(scan) end
+  local batch = data.chest_stock and data.chest_stock.batch
+  if batch then find_removed(batch) end
+  if next(removed) then ChestStock.purge_cells(removed) end
+end
+
 -- storage.production_cells.slots[surface_index][position_key][cell_id] = unit_number
 -- storage.cell_units[unit_number] = { cell_id, ... } is read by the sampler to
 -- attribute measured crafts; ids are sorted so attribution order is stable.
@@ -250,6 +267,7 @@ function Cells.reindex()
   end
   Sampler.set_cell_membership(next(units) and units or nil, next(shared) and shared or nil)
   Rail.reindex(cells.records)
+  reindex_buffers(cells.records, ids)
 end
 
 local function includes_members(parent, child)

@@ -277,9 +277,9 @@ function Csv.cell_entries(us)
 end
 
 -- One row per recorded interval, then the stock readings and estimates.
-function Csv.history(us, key, cell)
+function Csv.history(us, key, cell, options)
   local h
-  if cell then h = History.cell_history(us.period, key, cell) else h = History.build(us.sidx, us.period, key) end
+  if cell then h = History.cell_history(us.period, key, cell, options) else h = History.build(us.sidx, us.period, key) end
   if h.power_only then return end
   local kind, id = key_parts(key)
   local data = table_of("record", "kind", "id", "name", "cell_name", "start_tick", "end_tick", "seconds_ago", "produced", "consumed", "net",
@@ -303,11 +303,27 @@ function Csv.history(us, key, cell)
       end
     end
   end
-  for _, point in ipairs(h.stock or {}) do
-    row(point.measured and "stock_measured" or "stock_estimated", nil, point.tick, { stock = point.count })
+  local stock = h.stock or {}
+  local fallback_incomplete = h.stock_transport_incomplete
+  if fallback_incomplete then
+    for _, point in ipairs(stock) do
+      if not point.measured and point.transport_incomplete ~= nil then
+        fallback_incomplete = false
+        break
+      end
+    end
   end
-  finish(data, us, h.seconds)
+  local has_incomplete_stock
+  for _, point in ipairs(stock) do
+    local incomplete = not point.measured
+      and (point.transport_incomplete or fallback_incomplete) or nil
+    has_incomplete_stock = has_incomplete_stock or incomplete
+    row(point.measured and "stock_measured" or "stock_estimated", nil, point.tick,
+      { stock = point.count, stock_transport_incomplete = incomplete })
+  end
+  finish(data, cell and { sidx = cell.surface_index, period = us.period } or us, h.seconds)
   if cell then data.columns[#data.columns + 1] = "rate_scope" end
+  if has_incomplete_stock then data.columns[#data.columns + 1] = "stock_transport_incomplete" end
   return data
 end
 

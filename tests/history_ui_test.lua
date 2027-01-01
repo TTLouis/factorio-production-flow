@@ -28,7 +28,7 @@ us.bal_history_from_zero = nil
 local fx = SK.balance_state(us)
 local saved_focus = fx.focus
 fx.focus = "item/iron-plate"
-local request, data_state, stock_transport_incomplete, receipt_fixture, usage_fixture
+local request, data_state, stock_transport_incomplete, receipt_fixture, usage_fixture, fluid_stock
 History.build = function(surface, period, key)
   request = { surface, period, key }
   local fluid = key:sub(1, 6) == "fluid/"
@@ -46,7 +46,7 @@ History.build = function(surface, period, key)
   if data_state == "flat" then
     return { start_tick = 0, end_tick = 6000, seconds = 15, bucket_seconds = 15,
       points = { { start_tick = 3000, end_tick = 3900, seconds = 15, made = 40, used = 40, net = 0, uses = {} } },
-      usage_keys = {}, stock = {}, stock_supported = not fluid }
+      usage_keys = {}, stock = {}, stock_supported = true }
   end
   if data_state == "stock-window-edges" then
     return { start_tick = 0, end_tick = 6000, seconds = 0, points = {}, usage_keys = {}, stock_supported = true,
@@ -61,9 +61,20 @@ History.build = function(surface, period, key)
         {tick = 6500, count = 33, measured = true},
       } }
   end
+  if data_state == "stock-close-labels" then
+    local last = period * 60
+    return { start_tick = 0, end_tick = last, seconds = 0, points = {}, usage_keys = {}, stock_supported = true,
+      stock = {
+        { tick = 0, count = 23700, measured = true },
+        { tick = last * 0.5, count = 3140000, measured = true },
+        { tick = last * 0.52, count = 25900, measured = true },
+        { tick = last - 60, count = 3210000, measured = true },
+        { tick = last - 30, count = 4680000, measured = true },
+      } }
+  end
   if data_state then
     return { start_tick = 0, end_tick = 6000, seconds = data_state == "idle" and 100 or 0,
-      bucket_seconds = 15, points = {}, usage_keys = {}, stock = {}, stock_supported = not fluid,
+      bucket_seconds = 15, points = {}, usage_keys = {}, stock = {}, stock_supported = true,
       import_receipts = not fluid and receipt_fixture or nil }
   end
   return {
@@ -80,15 +91,15 @@ History.build = function(surface, period, key)
     },
     usage_keys = usage_fixture or { "item/steel-plate", History.OTHER },
     usage_totals = { ["item/steel-plate"] = 255, ["item/iron-gear-wheel"] = 42.5, other = 42.5 },
-    stock_supported = not fluid,
+    stock_supported = true,
     stock_transport_incomplete = stock_transport_incomplete,
     import_receipts = not fluid and receipt_fixture or nil,
-    stock = not fluid and {
+    stock = fluid and (fluid_stock or {}) or {
       { tick = 3000, count = 30, measured = true },
       { tick = 3900, count = 20, measured = false, joined = true },
       { tick = 4800, count = 17, measured = true, joined = true },
       { tick = 5700, count = 15, measured = true },
-    } or {},
+    },
   }
 end
 
@@ -141,6 +152,7 @@ local sections = camera.parent.parent.children
 assert(sections[1].name == "ssk_history_rate_title" and sections[#sections].name == "ssk_history_stock_note"
   and camera.position[2] < net_camera.position[2] and net_camera.position[2] < stock_camera.position[2],
   "History must show Rate history, Net rate, then Chest stock")
+assert(LOC(named(history_panel, "ssk_history_stock_caption").caption) == "Chest stock")
 local compact_fraction = (stock_camera.style.height + net_camera.style.height + 84) / us.bal_height
 assert(math.abs(compact_fraction - 1 / 3) < 0.02, "stock and net should share a third of the inspector")
 local function check_usage_layout(shown)
@@ -339,7 +351,17 @@ data_state = nil
 assert(UI.on_click(event({ tags = { ssk_ui = "focus_item", key = "fluid/water" } })))
 local fluid_stock_state = named(root, "ssk_history_stock_state")
 assert(not stock_camera.parent.visible and fluid_stock_state.visible
-  and fluid_stock_state.caption[1] == "production-flow.history-chest-stock-history-is-available-for-items")
+  and fluid_stock_state.caption[1] == "production-flow.history-no-completed-tank-stock-scan")
+assert(LOC(named(root, "ssk_history_stock_caption").caption) == "Tank stock")
+fluid_stock = {{tick=3000, count=75.5, measured=true}, {tick=4200, count=80.75, live=true}}
+UI.refresh(player, true)
+assert(stock_camera.parent.visible and not fluid_stock_state.visible)
+assert(LOC(named(root, "ssk_history_stock_legend").caption):find("Estimated", 1, true))
+local fluid_target = assert(find(stock_camera.parent, function(e) return e.tags.stock_sample and e.tags.measured and e.visible end))
+local fluid_tip = LOC(fluid_target.tooltip)
+assert(fluid_tip:find("75.5 fluid", 1, true) and not fluid_tip:find("items", 1, true))
+assert(LOC(named(root, "ssk_history_stock_note").caption):find("80.8 fluid", 1, true))
+fluid_stock = nil
 select_inspector(1)
 assert(us.bal_mode == "flow" and named(inspector_tabs, "ssk_balance_flow_panel").ssk_sp)
 assert(fx.focus == "fluid/water" and named(root, "ssk_bal_items") == items)
@@ -467,6 +489,38 @@ local function check_stock_window_edges()
 end
 
 check_stock_window_edges()
+
+local function check_close_stock_labels()
+  local saved = us.period
+  data_state = "stock-close-labels"
+  for _, period in ipairs({60, 600}) do
+    us.period = period
+    UI.refresh(player, true)
+    local view = named(root, "ssk_history_stock_camera")
+    local origin_x = view.position[1] - view.style.width / 64
+    local origin_y = view.position[2] - view.style.height / 64
+    local labels, order = {}, {}
+    for _, object in ipairs(objects()) do
+      if object.k == "text" then
+        local x, y = (object.a.target[1] - origin_x) * 32, (object.a.target[2] - origin_y) * 32
+        if x >= 52 and y >= 0 and y < view.style.height - 21 then
+          local caption = LOC(object.a.text)
+          labels[caption] = {x = x, y = y, alignment = object.a.alignment}
+          order[#order + 1] = caption
+        end
+      end
+    end
+    assert(table.concat(order, ", ") == "4.68M, 3.14M, 23.7k",
+      "Prioritize the newest label and keep labels off nearby taller bars for the " .. period .. "s window")
+    assert(labels["4.68M"].x == view.style.width - 26 and labels["4.68M"].alignment == "right"
+      and labels["4.68M"].y >= 10)
+    assert(labels["23.7k"].x == 54 and labels["23.7k"].alignment == "left")
+  end
+  us.period, data_state = saved, nil
+  UI.refresh(player, true)
+end
+
+check_close_stock_labels()
 old = objects()
 UI.close(player)
 assert(not old[1].valid and #objects() == 0, "closing History clears its render objects")
@@ -474,23 +528,43 @@ assert(not old[1].valid and #objects() == 0, "closing History clears its render 
 local function check_cell_entry_jump()
   local Balance = TREQ("scripts.balance")
   local CellsUI = TREQ("scripts.cells_ui")
+  local Flow = TREQ("scripts.cell_flow")
+  local Capacity = TREQ("scripts.cell_capacity")
   local key, first, second = "item/iron-plate", 901, 902
   local saved_plate = rawget(prototypes.item, "iron-plate")
   local material_name = "Iron plate"
   prototypes.item["iron-plate"] = setmetatable({localised_name = {"", material_name}},
     {__index = prototypes.item["iron-plate"]})
   local surface = player.surface
+  local saved_rail = storage.cell_rail
   local saved_entries, saved_cells, saved_favourites = Balance.cell_entries, storage.production_cells, storage.cell_favourites
-  local saved_cell_history, saved_fill = History.cell_history, SK.fill
-  local state = {tab_id = "balance", bal_mode = "history", bal_filter = "all", surface = surface.name, period = 600}
+  local saved_cell_history, saved_fill, saved_flow, saved_capacity = History.cell_history, SK.fill, Flow.build, Capacity.rates
+  local saved_tick, saved_bin, saved_graph = game.tick, storage.last_bin_id, storage.graph
+  local saved_stock, saved_buffer_cells, saved_linked_stock = storage.stock, storage.cell_buffer_cells, Balance.cell_linked_stock
+  storage.stock, storage.cell_buffer_cells = {}, {[first]=true}
+  local state = {tab_id = "balance", bal_mode = "history", bal_filter = "all", surface = surface.name, period = 600,
+    renderer = "gui"}
   storage.ui[player.index], storage.cell_favourites = state, nil
   local function record(id, name)
     return {id = id, name = name, surface_index = surface.index, display_item = key, members = {}, positions = {},
       ports = {inputs = {}, outputs = {[key] = true}}}
   end
   local records = {[first] = record(first, "First smelter"), [second] = record(second, "Second smelter")}
-  local second_stock = 55
-  storage.production_cells = {records = records, drafts = {}, next_id = second + 1}
+  local input, intermediate, additional, child = "item/iron-ore", "item/iron-gear-wheel", "fluid/water", 903
+  records[second].ports.inputs[input], records[second].ports.inputs[key] = true, true
+  records[second].ports.outputs[additional] = true
+  records[second].display_item = additional
+  records[second].members[10] = {valid = true, type = "assembling-machine", get_recipe = function() return {name = "history-fixture"} end}
+  records[child] = record(child, "Subdivision")
+  records[child].parent_id, records[child].display_item = first, nil
+  storage.graph.recipes["history-fixture"] = { ingredients = {{key = key}}, products = {{key = intermediate}} }
+  local second_stock, live_reads = 55, 0
+  local cell_stock = {}
+  Balance.cell_linked_stock = function(record, material)
+    live_reads = live_reads + 1
+    if record.id == second and material == key then return second_stock end
+  end
+  storage.production_cells = {records = records, drafts = {}, next_id = child + 1, children = {[first] = {child}}}
   Balance.cell_entries = function(sidx, period, measured)
     assert(sidx == surface.index and period == 600 and measured == (not state.bal_cell_full_speed))
     return {
@@ -499,14 +573,14 @@ local function check_cell_entry_jump()
       {key = key, cell_id = second, cell_name = "Second smelter", prod = 3, input_count = 1, stock = second_stock},
     }
   end
-  local cell_calls, cell_request, flow_request = 0
-  History.cell_history = function(period, material, record)
-    assert(period == 600 and material == key and records[record.id] == record and record.surface_index == surface.index)
-    cell_calls, cell_request = cell_calls + 1, record
+  local cell_calls, cell_request, flow_request, cell_material, exclusive = 0
+  History.cell_history = function(period, material, record, options)
+    assert(period == 600 and records[record.id] == record and record.surface_index == surface.index)
+    cell_calls, cell_request, cell_material, exclusive = cell_calls + 1, record, material, options and options.exclusive
     local made = record.id == first and 17 or 29
     return { start_tick = 0, end_tick = 6000, seconds = 15, bucket_seconds = 15, usage_keys = {}, usage_totals = {},
       points = {{start_tick = 3000, end_tick = 3900, seconds = 15, made = made, used = 1, net = made - 1, uses = {}}},
-      stock = {}, stock_supported = false }
+      stock = cell_stock[record.id] or {}, stock_supported = storage.cell_buffer_cells[record.id] == true }
   end
   SK.fill = function(p, panel, chart, width, height, full, auto, source, ...)
     if panel.name == "ssk_balance_flow_panel" then flow_request = {chart.sidx, chart.period, chart.focus, source} end
@@ -569,6 +643,33 @@ local function check_cell_entry_jump()
     assert(prompt.visible and LOC(prompt.caption) == "Surface · " .. material_name)
     assert(flow_request[1] == surface.index and flow_request[2] == 600 and flow_request[3] == key and not flow_request[4])
   end
+  local function expect_linked_storage(panel, id, amount)
+    local measured = cell_stock[id] ~= nil
+    local linked = storage.cell_buffer_cells[id] or amount ~= nil
+    local legend = named(panel, "ssk_history_stock_legend")
+    assert(legend.visible == measured and not named(panel, "ssk_history_import_legend").visible)
+    assert(LOC(named(panel, "ssk_history_stock_caption").caption) == "Linked stock")
+    local stock, plot = named(panel, "ssk_history_stock_state"), named(panel, "ssk_history_stock_plot")
+    local note = named(panel, "ssk_history_stock_note")
+    assert(note.visible and stock.visible == not measured and plot.visible == measured)
+    if measured then
+      local legend_text = LOC(legend.caption)
+      assert(legend_text:find("[color=#b5cbde]■[/color] Measured", 1, true)
+        and legend_text:find("[color=#436a7e]■[/color] Estimated", 1, true))
+      local _, now_count = legend_text:gsub("Now:", "")
+      assert(now_count == (amount and 1 or 0) and (not amount or legend_text:find("Now: " .. amount, 1, true)))
+      assert(note.caption[1] == "production-flow.history-linked-stock-measured-note"
+        and LOC(note.caption):find("recorded cell rates and linked train visits", 1, true))
+      assert(not LOC(note.caption):find("Now:", 1, true))
+      local tip = LOC(note.tooltip)
+      assert(tip:find("Belt, bot, and pipe transfers outside linked train stops", 1, true)
+        and tip:find("Each scan resets the baseline", 1, true) and LOC(legend.tooltip) == tip)
+    else
+      assert(LOC(stock.caption) == (linked and "Now: " .. (amount or "—") or "No linked buffers"))
+      assert(note.caption[1] == "production-flow.history-linked-stock-" .. (linked and "next-scan" or "link-buffers"))
+    end
+    assert(note.parent == stock.parent and note.get_index_in_parent() == stock.get_index_in_parent() + 1)
+  end
   local function expect_cell_history(id)
     local tabs = expect_two_tabs()
     assert(state.bal_mode == "history" and tabs.selected_tab_index == 2)
@@ -583,16 +684,7 @@ local function check_cell_entry_jump()
     local made = id == first and 17 or 29
     assert(LOC(named(panel, "ssk_history_summary").caption) == LOC({"production-flow.history-made-s-used-s-net-s",
       tostring(made), "1", "+", tostring(made - 1)}))
-    assert(not named(panel, "ssk_history_stock_legend").visible and not named(panel, "ssk_history_import_legend").visible,
-      "Cell history must omit the surface stock graph and receipts")
-    assert(LOC(named(panel, "ssk_history_stock_caption").caption) == "Linked stock")
-    local stock = named(panel, "ssk_history_stock_state")
-    local amount = id == first and "0 / 120" or tostring(second_stock or "—")
-    assert(stock.visible and LOC(stock.caption) == "Current linked stock  " .. amount)
-    local note = named(panel, "ssk_history_stock_note")
-    assert(note.visible and LOC(note.caption) == "Linked stock history is unavailable.")
-    assert(note.parent == stock.parent and note.get_index_in_parent() == stock.get_index_in_parent() + 1,
-      "The linked stock history note must appear on the line below the current quantity")
+    expect_linked_storage(panel, id, id == first and "0 / 120" or second_stock and tostring(second_stock))
   end
   local function expect_surface_history()
     local tabs = expect_two_tabs()
@@ -657,6 +749,18 @@ local function check_cell_entry_jump()
   change_inspector(2)
   expect_cell_history(second)
 
+  local function expect_auto_refresh(reason)
+    local before = cell_calls
+    UI.refresh(player, true)
+    assert(cell_calls == before + 1, reason)
+    UI.refresh(player, true)
+    assert(cell_calls == before + 1, "An unchanged auto refresh must skip rebuilding")
+  end
+  storage.cell_rail = {serial = 1}
+  expect_auto_refresh("A completed train visit must refresh Balance Cell History")
+  storage.production_cells.revision = 1
+  expect_auto_refresh("A cell edit must refresh Balance Cell History")
+
   local legacy_tabs = inspector_tabs()
   local legacy_tab = legacy_tabs.add {type = "tab", name = "ssk_balance_cell_history_tab"}
   local legacy_panel = legacy_tabs.add {type = "frame", name = "ssk_balance_cell_history_panel"}
@@ -678,6 +782,15 @@ local function check_cell_entry_jump()
   UI.refresh(player, true)
   expect_cell_history(second)
   second_stock = 55
+  UI.refresh(player, true)
+  expect_cell_history(second)
+  local balance_calls = cell_calls
+  cell_stock[second] = {{tick=3600, count=25, measured=true, boundary=true},
+    {tick=6000, count=31, live=true, joined=true}}
+  storage.stock[1] = {tick=game.tick, s={}}
+  UI.refresh(player, true)
+  assert(cell_calls == balance_calls + 1, "A new stock scan must invalidate the Balance inspector")
+  expect_cell_history(second)
   local filter = action("bal_filter")
   filter.selected_index = 4
   local calls_before = cell_calls
@@ -702,14 +815,97 @@ local function check_cell_entry_jump()
   assert(UI.on_click(event(action("bal_cell_entry", second))))
   request, flow_request = nil, nil
   expect_cell_history(second)
+  Flow.build = function() error("Opening Cells History must not build Flow") end
+  Capacity.rates = function() error("Opening Cells History must not calculate capacity") end
+  game.tick, storage.last_bin_id = 1200, 19
   assert(UI.on_click(event(jump_button())))
   local tabs = window.ssk_inner.ssk_tabs
   assert(state.tab_id == "cells" and tabs.tags.ssk_tab_ids[tabs.selected_tab_index] == "cells")
-  assert(state.cells.selected == second and state.cells.view == nil and not player.gui.screen.ssk_cells)
+  assert(state.cells.selected == second and state.cells.view == "history" and not player.gui.screen.ssk_cells)
   assert(state.surface == surface.name and state.sidx == surface.index)
+  local cell_views = named(tabs.content_cells, "ssk_cell_views")
+  local panel = cell_views.ssk_cell_history
+  local function dropdown() return named(panel, "ssk_cell_history_material") end
+  local function rate_plot() return named(panel, "ssk_history_rate_plot").ssk_history_gui_plot end
+  assert(cell_views.ssk_cell_history_tab.enabled and cell_views.tags.view_ids[cell_views.selected_tab_index] == "history")
+  assert(cell_request == records[second] and cell_material == key and exclusive == false)
+  assert(CellsUI.selected_history_material(state.cells) == key)
+  assert(table.concat(dropdown().tags.materials, ",") == table.concat({additional, key, input, intermediate}, ","))
+  assert(dropdown().type == "drop-down" and dropdown().selected_index == 2)
+  expect_linked_storage(panel, second, "55")
+  storage.cell_rail.serial = 2
+  expect_auto_refresh("A completed train visit must refresh Cells History")
+  storage.production_cells.revision = 2
+  expect_auto_refresh("A cell edit must refresh Cells History")
+  local reads_before = live_reads
+  second_stock = 56
+  for _ = 1, 3 do UI.refresh(player, true) end
+  assert(live_reads == reads_before, "Fresh Cells History must skip live inventory reads")
+  expect_linked_storage(panel, second, "55")
+  storage.cell_rail.serial = storage.cell_rail.serial + 1
+  UI.refresh(player, true)
+  assert(live_reads == reads_before + 1, "A completed train visit must read live stock once")
+  expect_linked_storage(panel, second, "56")
+  cell_stock[second], second_stock = nil, nil
+  UI.refresh(player, false)
+  expect_linked_storage(panel, second)
+  second_stock = 56
+  cell_stock[second] = {{tick=3600, count=24, measured=true, boundary=true}}
+  storage.stock[2] = {tick=game.tick + 1, s={}}
+  UI.refresh(player, true)
+  expect_linked_storage(panel, second, "56")
+  cell_stock[second] = nil
+  assert(not find(panel, function(e) return e.name == "ssk_material_slot" end))
+  state.cells.mode, state.cells.chart.live = "capacity", false
+  assert(window.ssk_window_bar.ssk_period_picker.enabled and window.ssk_window_bar.ssk_history.visible)
+  dropdown().selected_index = 4
+  assert(UI.on_selection(event(dropdown())) and cell_material == intermediate)
+  assert(state.cells.history.materials[second] == intermediate)
+  local plot = assert(rate_plot())
+  calls_before = cell_calls
+  UI.refresh(player, true)
+  assert(cell_calls == calls_before and rate_plot() == plot)
+  game.tick, storage.last_bin_id = 1260, 20
+  UI.refresh(player, true)
+  assert(cell_calls == calls_before and rate_plot() == plot, "An early fine bin must not redraw a coarse chart")
+  game.tick, storage.last_bin_id = 1620, 26
+  UI.refresh(player, true)
+  assert(cell_calls == calls_before + 1 and not plot.valid, "Throttle expiry must redraw even within one bucket")
+  plot, calls_before = rate_plot(), cell_calls
+  game.tick, storage.last_bin_id = 1800, 29
+  UI.refresh(player, true)
+  assert(cell_calls == calls_before + 1 and not plot.valid, "A new bucket must redraw before the throttle expires")
+  calls_before = cell_calls
+  UI.refresh(player)
+  assert(cell_calls == calls_before + 1, "An explicit refresh must redraw an unchanged chart")
+  local function check_history_option(name, field)
+    local option = named(panel, name)
+    option.state = not option.state
+    local expected = option.state
+    assert(UI.on_checked(event(option)) and state[field] == expected)
+  end
+  check_history_option("ssk_history_usage", "bal_usage_breakdown")
+  check_history_option("ssk_history_from_zero", "bal_history_from_zero")
   local scroll = named(tabs.content_cells, "ssk_cell_list_scroll")
   local selected = scroll.ssk_cell_list_line.ssk_cell_list.selected_index
   assert(state.cells.nav_rows[selected].id == second and scroll.last_scroll_target == scroll.ssk_cell_list_line.ssk_cell_list_actions.children[selected])
+  CellsUI.navigate(state.cells, child)
+  UI.refresh(player)
+  assert(cell_views.ssk_cell_history_tab.enabled and cell_request == records[child] and cell_material == key)
+  assert(panel.ssk_cell_history_bar.ssk_cell_trail.children[3].tags.cell_id == first)
+  CellsUI.navigate(state.cells, second)
+  UI.refresh(player)
+  assert(cell_material == intermediate and state.cells.history.materials[child] == key)
+  records[second].members[10].get_recipe = function() return nil end
+  UI.refresh(player, true)
+  assert(cell_material == additional and CellsUI.selected_history_material(state.cells) == additional,
+    "Removing the active recipe must select the cell's configured display material")
+  Flow.build, Capacity.rates = saved_flow, saved_capacity
+  CellsUI.navigate(state.cells, nil)
+  calls_before = cell_calls
+  UI.refresh(player)
+  assert(not cell_views.ssk_cell_history_tab.enabled and not state.cells.view and cell_views.selected_tab_index == 1)
+  assert(cell_calls == calls_before and not CellsUI.selected_history_material(state.cells) and not storage.history_hover[player.index])
   tabs.selected_tab_index = 1
   assert(UI.on_tab_changed(event(tabs)) and jump_button().tags.cell_id == second)
   expect_cell_history(second)
@@ -755,11 +951,21 @@ local function check_cell_entry_jump()
   local title = heading().ssk_material_name
   assert(not jump_button() and title and not LOC(title.caption):find("smelter #", 1, true),
     "The cell identity must not carry over to the regular Balance heading")
+  state.bal_cell_entries = true
+  SK.balance_state(state).focus = key
+  UI.refresh(player)
+  assert(UI.on_click(event(action("bal_cell_entry", second))))
+  assert(UI.on_click(event(assert(jump_button()))))
+  assert(state.tab_id == "cells" and state.cells.selected == second and state.cells.view == nil)
   UI.close(player)
   prototypes.item["iron-plate"] = saved_plate
+  storage.cell_rail = saved_rail
   storage.ui[player.index], storage.production_cells, storage.cell_favourites = us, saved_cells, saved_favourites
   Balance.cell_entries = saved_entries
+  game.tick, storage.last_bin_id = saved_tick, saved_bin
+  saved_graph.recipes["history-fixture"] = nil
   History.cell_history, SK.fill = saved_cell_history, saved_fill
+  storage.stock, storage.cell_buffer_cells, Balance.cell_linked_stock = saved_stock, saved_buffer_cells, saved_linked_stock
 end
 
 check_cell_entry_jump()

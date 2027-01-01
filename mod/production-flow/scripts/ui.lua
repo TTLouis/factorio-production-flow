@@ -506,7 +506,9 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
     and balance_entry_record(us.sidx, selected_cell, fx.focus) or nil
   -- Export follows the rendered entry even when a filter hides the saved selection.
   us.bal_history_cell_id = showing_history and entry and entry.id or nil
-  us.bal_history_power_only = nil
+  if not (showing_history and entry and not grid and not PowerFlow.port(fx.focus)) then
+    us.bal_history_power_only = nil
+  end
   local cell_scope = entries or us.bal_cell_capacity == true
   local tooltip_scope = grid and "grid" or entry and "entry" or cell_scope and "cells" or "surface"
   local tags = modes.tags
@@ -546,10 +548,10 @@ function fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph
   end
   if PowerFlow.port(fx.focus) then fx.focus, fx.sel = nil, nil end
   if showing_history then
-    local options = entry and { cell = entry, stock = linked_stock } or entries and { surface_scope = true } or nil
+    local options = { cell = entry, stock = linked_stock, surface_scope = entries and not entry, only_auto = entry and only_auto }
     local history = HistoryUI.fill(player, modes.ssk_history_panel, us, fx.focus, us.bal_chart_w, inspector_height,
       SK.toolbar_height(fx), options)
-    us.bal_history_power_only = history and history.power_only or nil
+    if history then us.bal_history_power_only = history.power_only or nil end
     MaterialPicker.update_balance_jump(balance_heading(modes, "history"), fx.focus, jump, name, true)
     return
   end
@@ -641,7 +643,8 @@ local function update_header(player,us)
   if not bar then return end
   local scoped = us.tab_id ~= "transfers" or us.transport_history~=nil or (SERockets.available() and not Transfers.available())
   local rail_view = us.tab_id == "cells" and CellsUI.rail_view(us.cells)
-  local periodic = us.tab_id ~= "cells" or rail_view or CellsUI.mode(us.cells or {}) == "measured"
+  local cell_history = us.tab_id == "cells" and us.cells and us.cells.view == "history"
+  local periodic = us.tab_id ~= "cells" or rail_view or cell_history or CellsUI.mode(us.cells or {}) == "measured"
   bar.ssk_period_label.visible = true
   bar.ssk_period_picker.visible = true
   bar.ssk_period_picker.enabled = periodic
@@ -652,7 +655,9 @@ local function update_header(player,us)
   local label=bar.ssk_history
   if not scoped then label.visible = false; return end
   if us.tab_id=="transfers" or rail_view or not periodic then label.visible=false;return end
-  local seconds=Sampler.coverage(us.sidx,us.period)
+  local cells = cell_history and ForceScope.data().production_cells
+  local record = cells and cells.records[us.cells.selected]
+  local seconds=Sampler.coverage(record and record.surface_index or us.sidx,us.period)
   local target=us.period
   label.visible=seconds<target
   label.caption=Loc("ui-recorded", Sampler.duration(seconds), Sampler.duration(target))
@@ -687,6 +692,12 @@ local function chart_settings_open(us)
     if s.settings_open then return true end
   end
   return us.bal_settings_open == true
+end
+
+local function sync_export(player, us)
+  local frame = window(player)
+  if us.bal_jump or chart_settings_open(us) then ExportUI.close(frame, player)
+  else ExportUI.sync(frame, us, player) end
 end
 
 -- full = rebuild the Sankey tab from scratch (otherwise its scroll position is kept)
@@ -733,16 +744,14 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
     full = not (id == "sankey" and SK.chart_matches(player, c.ssk_chart, us))
     if not full then due = SK.chart_due(player, us) or "current" end
   end
-  update_header(player,us)
+  if id ~= "cells" then update_header(player, us) end
   RateCard.refresh(player, us, full or due ~= nil, not only_auto)
   -- Balance resolves its visible grid or material before the flyout reads it.
   if id == "balance" then
     fill.balance(player, c, us, only_auto, keep_balance_rows, refresh_graph)
   end
   -- Chart settings use the same corner of the window.
-  local frame = window(player)
-  if us.bal_jump or chart_settings_open(us) then ExportUI.close(frame, player)
-  else ExportUI.sync(frame, us, player) end
+  if id ~= "cells" then sync_export(player, us) end
   if id == "balance" then return end
   if id == "cells" then
     us.cells = us.cells or {}
@@ -750,12 +759,16 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
     local previous_view = us.cells.view
     CellsUI.sanitize_view(us.cells)
     us.cells.period, us.cells.sidx = us.period, us.sidx
+    us.cells.renderer = us.renderer
+    us.cells.bal_usage_breakdown, us.cells.bal_history_from_zero = us.bal_usage_breakdown, us.bal_history_from_zero
     local stale_overview = only_auto and CellsUI.overview_needs_refresh(player, c, us.cells)
-    if not stale_overview and only_auto and previous_view == us.cells.view and not CellsUI.stale_views(c)
-      and us.cells.view ~= "rate" and us.cells.view ~= "power" and not CellsUI.rail_view(us.cells)
+    local skip = not stale_overview and only_auto and previous_view == us.cells.view and not CellsUI.stale_views(c)
+      and us.cells.view ~= "rate" and us.cells.view ~= "power" and us.cells.view ~= "history" and not CellsUI.rail_view(us.cells)
       and (CellsUI.mode(us.cells) ~= "measured" or (us.cells.view ~= "map"
-        and (us.cells.chart.live == false or us.cells.chart.oversized))) then return end
-    CellsUI.fill(player, c, us.cells, us.canvas_w, tab_pane_height(us), full, only_auto and not stale_overview)
+        and (us.cells.chart.live == false or us.cells.chart.oversized)))
+    if not skip then CellsUI.fill(player, c, us.cells, us.canvas_w, tab_pane_height(us), full, only_auto and not stale_overview) end
+    update_header(player, us)
+    sync_export(player, us)
     return
   end
   if id == "focus" then
@@ -1382,7 +1395,15 @@ local function jump_to_balance_cell(player, us, button)
     if tab == "cells" then
       us.cells = us.cells or {}
       CellsUI.navigate(us.cells, id)
-      us.cells.view = nil
+      us.cells.view = us.bal_mode == "history" and "history" or nil
+      us.cells.defaulted_power = nil
+      us.cells.power_selection = id
+      if us.cells.view and (CellsUI.is_history_material(key) or PowerFlow.port(key)) then
+        local history = us.cells.history or {}
+        history.materials = history.materials or {}
+        history.materials[id] = key
+        us.cells.history = history
+      end
       tabs.selected_tab_index = index
       UI.on_tab_changed{element = tabs, player_index = player.index}
       local cell_tab = content(player, "cells")
@@ -1952,6 +1973,17 @@ function UI.on_selection(e)
     return true
   end
   local us = ustate(e.player_index)
+  if tags.ssk_ui == "cell_history_material" and us.tab_id == "cells" then
+    local state = us.cells
+    local history = state and state.history
+    local key = tags.materials and tags.materials[el.selected_index]
+    if state and state.view == "history" and state.selected and history and history.cell_id == state.selected
+      and key and history.available[key] then
+      history.materials[state.selected] = key
+      UI.refresh(game.get_player(e.player_index))
+    end
+    return true
+  end
   if us.tab_id=="transfers" and us.transport_history then
     local handled=TransportHistoryUI.on_selection(e,us)
     if handled then
@@ -2064,7 +2096,8 @@ function UI.on_checked(e)
   end
   local tags = e.element.tags
   local history_option = tags and tags.ssk_ui
-  if u0.tab_id == "balance" and u0.bal_mode == "history"
+  if ((u0.tab_id == "balance" and u0.bal_mode == "history")
+      or (u0.tab_id == "cells" and u0.cells and u0.cells.view == "history"))
     and (history_option == "history_usage" or history_option == "history_zero") then
     if history_option == "history_usage" then u0.bal_usage_breakdown = e.element.state
     else u0.bal_history_from_zero = e.element.state end
@@ -2166,6 +2199,7 @@ function UI.on_tab_changed(e)
   if f.name == "ssk_cell_views" and us.tab_id == "cells" then
     local view_id = (f.tags.view_ids or {})[f.selected_tab_index]
     close_chart_settings(us)
+    HistoryUI.clear_hover(e.player_index)
     us.cells.view = view_id ~= "flow" and view_id or nil
     UI.refresh(player)
     return true

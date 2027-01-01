@@ -1,4 +1,5 @@
 local ForceScope = require("scripts.force_scope")
+local Rail = require("scripts.cell_rail")
 -- Physical storage and cargo buffers. Bounded reads; publish complete scans only.
 local C = {}
 C.TYPES = {"container", "logistic-container", "temporary-container", "cargo-landing-pad", "space-platform-hub", "rocket-silo", "cargo-pod", "storage-tank"}
@@ -36,9 +37,89 @@ function C.add(e)
   local team = ForceScope.data().force
   if team and e.force ~= team then return end
   local s, u = state(), e.unit_number
-  if not u or s.entities[u] then return end
+  if not s or not u or s.entities[u] then return end
   s.entities[u] = e
   s.list[#s.list+1] = u
+end
+
+function C.refresh_cell_buffers(records, ids)
+  Rail.refresh_buffer_revisions()
+  local data = ForceScope.data()
+  local stops = data.cell_rail and data.cell_rail.stops or {}
+  local units, cells, by_cell, scopes, fingerprints = {}, {}, {}, {}, {}
+  if not ids then
+    ids = {}
+    for id in pairs(records) do ids[#ids + 1] = id end
+    table.sort(ids)
+  end
+  for _, id in ipairs(ids) do
+    local record = records[id]
+    for unit in pairs(record.stops or {}) do
+      local stop = stops[unit]
+      if stop and stop.cell == id then
+        local owner = id
+        while owner and records[owner] do
+          local revisions = fingerprints[owner] or {}
+          fingerprints[owner] = revisions
+          revisions[stop.buffer_rev] = true
+          owner = records[owner].parent_id
+        end
+      end
+    end
+    for unit, entity in pairs(Rail.linked_buffers(record, {})) do
+      local owners = units[unit] or {}
+      units[unit] = owners
+      C.add(entity)
+      local owner = id
+      while owner and records[owner] and not owners[owner] do
+        owners[owner], cells[owner] = true, true
+        by_cell[owner] = by_cell[owner] or {}
+        by_cell[owner][unit] = true
+        owner = records[owner].parent_id
+      end
+    end
+  end
+  for unit, owners in pairs(units) do
+    local sorted = {}
+    for id in pairs(owners) do sorted[#sorted + 1] = id end
+    table.sort(sorted)
+    units[unit] = sorted
+  end
+  for id, buffers in pairs(by_cell) do scopes[id] = Rail.buffer_signature(buffers) end
+  local previous = data.cell_buffer_states or {}
+  local states = {}
+  for _, id in ipairs(ids) do
+    local record, old = records[id], previous[id]
+    local links = Rail.buffer_signature(fingerprints[id] or {})
+    local scope, surface, parent = scopes[id], record.surface_index, record.parent_id
+    local rev = old and old.rev
+    if not old or old.scope ~= scope or old.surface ~= surface or old.links ~= links or old.parent ~= parent then
+      data.cell_buffer_revision = (data.cell_buffer_revision or 0) + 1
+      rev = data.cell_buffer_revision
+    end
+    states[id] = {scope=scope, surface=surface, links=links, parent=parent, rev=rev}
+  end
+  data.cell_buffer_states = states
+  data.cell_buffer_units, data.cell_buffer_cells, data.cell_buffer_scopes = units, cells, scopes
+end
+
+function C.purge_cells(removed)
+  local function purge(scan)
+    if not scan.cells then return end
+    for id in pairs(removed) do
+      scan.cells[id] = nil
+      if scan.cell_scopes then scan.cell_scopes[id] = nil end
+      if scan.cell_scope_revs then scan.cell_scope_revs[id] = nil end
+      if scan.cell_surfaces then scan.cell_surfaces[id] = nil end
+      if scan.expected_cells then scan.expected_cells[id] = nil end
+    end
+  end
+  for _, scan in ipairs(ForceScope.data().stock or {}) do purge(scan) end
+  local s = state()
+  if s and s.batch then
+    purge(s.batch)
+    if not s.batch.cells then s.batch.cell_buffers = nil end
+  end
 end
 
 function C.rescan()
@@ -118,18 +199,45 @@ function C.request(tick)
     if surface.valid ~= false then discover[#discover + 1] = surface.index end
   end
   table.sort(discover)
-  s.batch = {start=tick, discover=discover, dcursor=1, cursor=1, limit=#s.list, s={}, tanks={}, reads=0}
+  local data = ForceScope.data()
+  if data.production_cells then C.refresh_cell_buffers(data.production_cells.records) end
+  local batch = {start=tick, discover=discover, dcursor=1, cursor=1, limit=#s.list, s={}, tanks={}, reads=0,
+    cells={}, expected_cells={}, expected_units={}, read_units={}, cell_buffers=data.cell_buffer_units}
+  local player_force = ForceScope.force()
+  for id, cell in pairs(data.cell_buffer_states or {}) do
+    if cell.scope then
+      batch.expected_cells[id] = {scope=cell.scope, surface=cell.surface, rev=cell.rev, units={}}
+      batch.cells[id] = {}
+    end
+  end
+  for unit, owners in pairs(batch.cell_buffers or {}) do
+    local entity = s.entities[unit]
+    batch.expected_units[unit] = {surface=entity.surface_index or entity.surface.index, force=player_force.index}
+    for _, id in ipairs(owners) do batch.expected_cells[id].units[unit] = true end
+  end
+  s.batch = batch
 end
 
-local function read_entity(batch, entity)
+local function add_cell_amount(cells, cids, key, amount)
+  for _, id in ipairs(cids) do
+    local totals = cells[id]
+    if totals then totals[key] = (totals[key] or 0) + amount end
+  end
+end
+
+local function read_entity(batch, entity, cids)
   local kind = entity.type
   if kind == "storage-tank" then
     if not batch.tanks then return end
     local index = entity.surface_index or entity.surface.index
     local totals = batch.tanks[index] or {}; batch.tanks[index] = totals
-    for name, amount in pairs(entity.get_fluid_contents()) do
+    local contents = entity.get_fluid_contents()
+    for name, amount in pairs(contents) do
       local key = "fluid/" .. name
       totals[key] = (totals[key] or 0) + amount
+    end
+    if cids then
+      for name, amount in pairs(contents) do add_cell_amount(batch.cells, cids, "fluid/" .. name, amount) end
     end
     return true
   end
@@ -143,11 +251,45 @@ local function read_entity(batch, entity)
   if inventory and inventory.valid then
     local index = entity.surface_index or entity.surface.index
     local totals = batch.s[index] or {}; batch.s[index] = totals
-    for _, item in pairs(inventory.get_contents()) do
+    local contents = inventory.get_contents()
+    for _, item in pairs(contents) do
       local key = "item/" .. item.name
       totals[key] = (totals[key] or 0) + item.count
     end
+    -- Only revisit the returned contents for linked entities. The ordinary
+    -- per-stack loop stays unchanged and each inventory is read once.
+    if cids then
+      for _, item in pairs(contents) do add_cell_amount(batch.cells, cids, "item/" .. item.name, item.count) end
+    end
     return true
+  end
+end
+
+local function matches_buffer(entity, expected, force)
+  return entity and entity.valid and entity.force == force and force.index == expected.force
+    and (entity.surface_index or entity.surface.index) == expected.surface
+end
+
+local function publish_cells(batch, entities, data, force, scan)
+  if not batch.expected_cells then return end
+  if data.production_cells then C.refresh_cell_buffers(data.production_cells.records) end
+  scan.cells, scan.cell_scopes, scan.cell_scope_revs, scan.cell_surfaces = {}, {}, {}, {}
+  for id, expected in pairs(batch.expected_cells) do
+    local live = data.production_cells and data.cell_buffer_states[id]
+    local complete = live and live.surface == expected.surface and live.scope == expected.scope
+      and live.rev == expected.rev
+    if complete then
+      for unit in pairs(expected.units) do
+        if not batch.read_units[unit] or not matches_buffer(entities[unit], batch.expected_units[unit], force) then
+          complete = false
+          break
+        end
+      end
+    end
+    if complete then
+      scan.cells[id], scan.cell_scopes[id] = batch.cells[id], expected.scope
+      scan.cell_scope_revs[id], scan.cell_surfaces[id] = expected.rev, expected.surface
+    end
   end
 end
 
@@ -175,6 +317,7 @@ function C.tick(tick)
     -- single-surface maps still read their first batch in the same tick.
     if b.discover or total > 1 then return end
   end
+  local cell_buffers = b.cell_buffers
   for _=1,C.PER_TICK do
     if b.cursor > b.limit then break end
     local u = s.list[b.cursor]
@@ -189,7 +332,12 @@ function C.tick(tick)
       b.limit = b.limit-1
     else
       if e.force == player_force then
-        if read_entity(b, e) then b.reads = b.reads + 1 end
+        local expected = b.expected_units and b.expected_units[u]
+        local linked = expected and matches_buffer(e, expected, player_force)
+        if read_entity(b, e, linked and cell_buffers[u] or nil) then
+          b.reads = b.reads + 1
+          if linked then b.read_units[u] = true end
+        end
       elseif storage.force_production then
         local owner = ForceScope.team(e.force)
         if owner and not owner.chest_stock.entities[u] then ForceScope.run(e.force, C.add, e) end
@@ -199,7 +347,9 @@ function C.tick(tick)
   end
   if b.cursor > b.limit then
     local h = force_data.stock
-    h[#h+1] = {tick=tick, start=b.start, s=b.s, tanks=b.tanks}
+    local scan = {tick=tick, start=b.start, s=b.s, tanks=b.tanks}
+    publish_cells(b, s.entities, force_data, player_force, scan)
+    h[#h+1] = scan
     while #h>7 do table.remove(h,1) end
     s.last = {ticks=tick-b.start+1, reads=b.reads, tick=tick}
     s.next_tick, s.batch = tick+C.interval(), nil

@@ -803,10 +803,11 @@ end
 ---------------------------------------------------------------------------
 -- queries
 ---------------------------------------------------------------------------
-local function source_bins(bins, size, sidx, start_tick, end_tick, stats_only, coarse_totals)
-  local sources = {}
+local function source_bins(bins, size, sidx, start_tick, end_tick, stats_only, coarse_totals, alternate, extra)
+  local sources, other, additional = {}, alternate and {}, extra and {}
   local width = size * BIN_TICKS
   local complete_tick = math.floor(end_tick / BIN_TICKS) * BIN_TICKS
+  local scan_end = math.max(end_tick, alternate and alternate.last or end_tick, extra and extra.last or end_tick)
   for _, bin in pairs(bins) do
     local base = bin.id * width
     local limit = base + width
@@ -815,13 +816,16 @@ local function source_bins(bins, size, sidx, start_tick, end_tick, stats_only, c
     if size > 1 and not bin.last and bin.secs < size then
       -- Legacy closed partial buckets started recording late in the interval.
       -- Use an active legacy bucket for totals only if its whole prefix exists.
-      if limit <= end_tick then
+      if limit <= scan_end then
         first = last - bin.secs * BIN_TICKS
       elseif coarse_totals and base + bin.secs * BIN_TICKS == complete_tick then
         last = complete_tick
       end
     end
-    if first < end_tick and last <= end_tick and last > start_tick then
+    local in_window = first < end_tick and last <= end_tick and last > start_tick
+    local in_other = alternate and first < alternate.last and last <= alternate.last and last > alternate.first
+    local in_extra = extra and first < extra.last and last <= extra.last and last > extra.first
+    if in_window or in_other or in_extra then
       local runs = bin.coverage and bin.coverage[sidx or 0]
       local known = runs ~= nil or (not bin.coverage and
         (sidx and bin.stat[sidx] ~= nil or not sidx and next(bin.stat) ~= nil))
@@ -835,14 +839,18 @@ local function source_bins(bins, size, sidx, start_tick, end_tick, stats_only, c
         scope_gap = from > first or to < last or #runs > 2
         first, last = from, to
       end
-      if last > start_tick then
-        sources[#sources + 1] = { base = base, limit = limit, first = first, last = last,
-          bin = bin, known = known, runs = runs, scope_gap = scope_gap }
-      end
+      local source = { base = base, limit = limit, first = first, last = last,
+        bin = bin, known = known, runs = runs, scope_gap = scope_gap }
+      if in_window and last > start_tick then sources[#sources + 1] = source end
+      if in_other and last > alternate.first then other[#other + 1] = source end
+      if in_extra and last > extra.first then additional[#additional + 1] = source end
     end
   end
-  table.sort(sources, function(a, b) return a.base < b.base end)
-  return sources
+  local function by_base(a, b) return a.base < b.base end
+  table.sort(sources, by_base)
+  if other then table.sort(other, by_base) end
+  if additional then table.sort(additional, by_base) end
+  return sources, other, additional
 end
 
 local function source_ticks(source, start_tick)
@@ -886,21 +894,25 @@ local function merge_sources(fine, coarse, start_tick, coarse_totals)
   return result
 end
 
-local function select_sources(sidx, start_tick, end_tick, stats_only, coarse_totals, fine_only)
+local function select_sources(sidx, start_tick, end_tick, stats_only, coarse_totals, fine_only, alternate, extra)
   local force_data = ForceScope.data()
-  local sources = source_bins(force_data.bins or {}, 1, sidx, start_tick, end_tick, stats_only, coarse_totals)
+  local sources, other, additional = source_bins(force_data.bins or {}, 1, sidx, start_tick, end_tick,
+    stats_only, coarse_totals, alternate, extra)
   if not fine_only then
     for _, ring in ipairs(force_data.rings or {}) do
-      local coarse = source_bins(ring.bins, ring.secs, sidx, start_tick, end_tick, stats_only, coarse_totals)
+      local coarse, other_coarse, extra_coarse = source_bins(ring.bins, ring.secs, sidx, start_tick, end_tick,
+        stats_only, coarse_totals, alternate, extra)
       sources = merge_sources(sources, coarse, start_tick, coarse_totals)
+      if other then other = merge_sources(other, other_coarse, alternate.first, coarse_totals) end
+      if additional then additional = merge_sources(additional, extra_coarse, extra.first, coarse_totals) end
     end
   end
-  return sources
+  return sources, other, additional
 end
 
-function Sm.history_sources(sidx, start_tick, end_tick, stats_only)
+local function history_runs(sources, start_tick)
   local result = {}
-  for _, source in ipairs(select_sources(sidx, start_tick, end_tick, stats_only)) do
+  for _, source in ipairs(sources) do
     local runs = source.runs
     if runs and #runs > 2 then
       local duration = source_ticks(source, -math.huge)
@@ -915,6 +927,14 @@ function Sm.history_sources(sidx, start_tick, end_tick, stats_only)
     end
   end
   return result
+end
+
+-- History windows share one bin scan. Resolve their ring overlaps separately
+-- because their boundaries can favour different resolutions.
+function Sm.history_sources(sidx, start_tick, end_tick, stats_only, alternate, extra)
+  local sources, other, additional = select_sources(sidx, start_tick, end_tick, stats_only, nil, nil, alternate, extra)
+  return history_runs(sources, start_tick), other and history_runs(other, alternate.first),
+    additional and history_runs(additional, extra.first)
 end
 
 local function rate_sources(sidx, period, tick)

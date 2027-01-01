@@ -654,7 +654,6 @@ end
 local function linked_buffer_stock(records, totals, all_records, root_id, seen)
   local stock, maxima, by_cell, roots = {}, {}, {}, {}
   seen = seen or {}
-  local force = ForceScope.force()
   for _, id in ipairs(sorted_keys(records)) do
     local record = records[id]
     local surface, stops = record.surface_index, record.stops
@@ -688,8 +687,7 @@ local function linked_buffer_stock(records, totals, all_records, root_id, seen)
       if Rail.live_stop(stop, surface) then
         for _, buffer in ipairs(sorted_keys(stop.buffers)) do
           local entity = stop.buffers[buffer]
-          local kind = entity.valid and entity.unit_number and entity.force == force
-            and entity.surface.index == surface and buffer_kind(entity)
+          local kind = Rail.live_buffer(entity, surface) and buffer_kind(entity)
           if not kind then
             for key in pairs(candidates) do observe(key) end
           elseif not seen[entity.unit_number] then
@@ -718,6 +716,21 @@ local function linked_buffer_stock(records, totals, all_records, root_id, seen)
     end
   end
   return stock, maxima, by_cell
+end
+
+function B.cell_linked_stock(record, key)
+  local cells = ForceScope.data().production_cells
+  local linked = {}
+  local function collect(cell)
+    if cell.stops and next(cell.stops) then linked[cell.id] = cell end
+    for _, id in ipairs(cells.children and cells.children[cell.id] or {}) do collect(cells.records[id]) end
+  end
+  if not cells then return end
+  collect(record)
+  if not next(linked) then return end
+  local stock, maxima = linked_buffer_stock(linked, {[key] = true}, cells.records, record.id)
+  local maximum = maxima[key]
+  return stock[key], maximum and not maximum.unknown and maximum.maximum or nil
 end
 
 local function low_activity_status(empty, full, low)

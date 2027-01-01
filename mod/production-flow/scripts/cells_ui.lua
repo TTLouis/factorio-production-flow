@@ -10,6 +10,10 @@ local RateUI = require("scripts.cell_rate_ui")
 local RailUI = require("scripts.cell_rail_ui")
 local Electricity = require("scripts.electricity")
 local ElectricityBalance = require("scripts.electricity_balance")
+local ElectricityCharts = require("scripts.electricity_charts")
+local HistoryUI = require("scripts.history_ui")
+local BalanceUI = require("scripts.balance_ui")
+local PowerFlow = require("scripts.cell_power_flow")
 local Layout = require("scripts.transfer_history_layout")
 
 local UI = {}
@@ -21,6 +25,7 @@ local POWER_COLUMN_GAP, POWER_STACK_GAP, POWER_WIDE_MIN = 8, 8, 820
 local POWER_STACK_PADDING = 4
 local MAP_BAR = 40
 local FLOW_TITLE_HEIGHT = 36
+local HISTORY_TOOLBAR_HEIGHT = 56
 local SIDEBAR_WIDTH, ACTION_SIZE, SPLIT_GAP = 260, 28, 8
 local WIDE_SIDEBAR_MIN_CONTENT = 820
 UI.ZOOM_MIN, UI.ZOOM_MAX = 0.05, 2
@@ -516,6 +521,138 @@ local function fill_trail(trail, state, cell_name)
   trail.visible = #ids > 0
 end
 
+local function build_history(panel)
+  local bar = panel.add { type = "frame", name = "ssk_cell_history_bar", style = "subheader_frame", direction = "horizontal" }
+  bar.style.height, bar.style.bottom_margin = FLOW_TITLE_HEIGHT, 4
+  bar.style.horizontally_stretchable, bar.style.vertical_align = true, "center"
+  bar.style.top_padding, bar.style.bottom_padding = 0, 0
+  local trail = bar.add { type = "flow", name = "ssk_cell_trail", direction = "horizontal" }
+  trail.style.vertical_align, trail.style.horizontal_spacing = "center", 6
+  trail.style.left_padding = 8
+  local heading = bar.add { type = "label", name = "ssk_cell_heading", style = "subheader_caption_label" }
+  heading.style.single_line, heading.style.horizontally_squashable = true, true
+  bar.add { type = "empty-widget" }.style.horizontally_stretchable = true
+  map_button(bar, "utility/map", Loc("cells-jump"), { ssk_ui = "cell_jump" })
+  cell_actions(bar, "ssk_cell_history_edit", "ssk_cell_history_delete")
+  panel.add { type = "flow", name = "ssk_cell_history_body", direction = "vertical" }
+end
+
+function UI.is_history_material(key)
+  if type(key) ~= "string" then return false end
+  local kind, name = key:match("^(%a+)/(.+)$")
+  return (kind == "item" or kind == "fluid") and prototypes[kind] and prototypes[kind][name] ~= nil
+end
+
+local function history_materials(record)
+  local keys, seen = {}, {}
+  local function append(group)
+    local sorted = {}
+    for key in pairs(group or {}) do
+      if not seen[key] and UI.is_history_material(key) then
+        seen[key], sorted[#sorted + 1] = true, key
+      end
+    end
+    table.sort(sorted)
+    for _, key in ipairs(sorted) do keys[#keys + 1] = key end
+  end
+  local ports = record.ports or {}
+  append(ports.outputs)
+  append(ports.inputs)
+  local recipes, active, materials = storage.graph and storage.graph.recipes or {}, {}, {}
+  for _, member in pairs(record.members or {}) do
+    local name = Sampler.current_recipe(member)
+    local recipe = name and recipes[name]
+    if recipe and not active[name] then
+      active[name] = true
+      for _, ingredient in ipairs(recipe.ingredients or {}) do materials[ingredient.key] = true end
+      for _, product in ipairs(recipe.products or {}) do materials[product.key] = true end
+    end
+  end
+  append(materials)
+  return keys, seen
+end
+
+function UI.selected_history_material(state)
+  local history = state and state.history
+  if not (history and history.available and state.view == "history" and state.selected
+      and state.selected == history.cell_id) then return end
+  local key = history.materials[state.selected]
+  if key and history.available[key] and UI.is_history_material(key) and Flow.records()[state.selected] then return key end
+end
+
+local function fill_history(player, panel, state, record, cell_name, editable, width, height, only_auto)
+  local bar = panel.ssk_cell_history_bar
+  fill_trail(bar.ssk_cell_trail, state, cell_name)
+  bar.ssk_cell_heading.caption = cell_name(record.id)
+  bar.ssk_cell_heading.style.left_padding = bar.ssk_cell_trail.visible and 0 or 8
+  bar.ssk_cell_history_edit_subdivide.enabled, bar.ssk_cell_history_delete.enabled = editable, editable
+
+  local body = panel.ssk_cell_history_body
+  local history = state.history or {}
+  history.materials = history.materials or {}
+  state.history = history
+  local keys, available = history_materials(record)
+  local surface, force = game.surfaces[record.surface_index], ForceScope.force()
+  local grid, count
+  if surface then grid, count = ElectricityBalance.primary_cell_grid(record, surface, force) end
+  local ports = record.ports or {}
+  local function has_port(key) return (ports.outputs or {})[key] or (ports.inputs or {})[key] end
+  if grid or has_port(PowerFlow.electricity) then
+    keys[#keys + 1], available[PowerFlow.electricity] = PowerFlow.electricity, true
+  end
+  if has_port(PowerFlow.heat) then keys[#keys + 1], available[PowerFlow.heat] = PowerFlow.heat, true end
+  local selected = history.materials[record.id]
+  if not available[selected] then selected = available[record.display_item] and record.display_item or keys[1] end
+  local changed = history.cell_id ~= record.id
+  history.cell_id, history.available, history.materials[record.id] = record.id, available, selected
+  local material_selected = UI.is_history_material(selected)
+  if changed or body.tags.material ~= material_selected then
+    HistoryUI.clear_hover(player.index)
+    body.clear()
+    body.tags = { material = material_selected }
+  end
+  local scope = { sidx = record.surface_index, period = state.period, renderer = state.renderer, bal_height = height,
+    bal_usage_breakdown = state.bal_usage_breakdown, bal_history_from_zero = state.bal_history_from_zero }
+  local entries = {}
+  for i, key in ipairs(keys) do
+    local caption = key == PowerFlow.electricity and Loc("elec-flow-electricity")
+      or key == PowerFlow.heat and Loc("elec-flow-heat") or material_name(key)
+    entries[i] = { key = key, caption = caption }
+  end
+  if material_selected then
+    HistoryUI.fill(player, body, scope, selected, width, height, HISTORY_TOOLBAR_HEIGHT,
+      { cell = record, exclusive = false, stock_fn = function() return BalanceUI.cell_history_stock(record, selected) end,
+        cell_materials = entries, only_auto = only_auto })
+    return
+  end
+
+  local picker = body.ssk_cell_history_power_picker
+  if #entries > 1 then
+    picker = picker or body.add { type = "drop-down", name = "ssk_cell_history_power_picker", index = 1,
+      tooltip = Loc("cells-history-material"), tags = { ssk_ui = "cell_history_material" } }
+    picker.style.width = math.min(width, 300)
+    HistoryUI.sync_cell_materials(picker, entries, selected)
+  elseif picker then
+    picker.destroy()
+    picker = nil
+  end
+  local info = body.ssk_cell_history_info
+    or body.add { type = "label", name = "ssk_cell_history_info", style = "info_label" }
+  info.style.single_line, info.style.maximal_width, info.style.padding = false, width, { 4, 12 }
+  local plot = body.ssk_cell_grid_history
+  if grid and selected ~= PowerFlow.heat then
+    info.caption = count > 1 and Loc("elec-bal-cell-primary-grid", grid.row_caption, count) or Loc("elec-bal-cell-grid-history")
+    plot = plot or body.add { type = "flow", name = "ssk_cell_grid_history", direction = "vertical" }
+    scope.bal_height = height - (picker and 64 or 32)
+    scope.observed_force, scope.hide_grid_jump = force, true
+    ElectricityCharts.fill_history(player, plot, scope, grid, width, scope.bal_height, HISTORY_TOOLBAR_HEIGHT, only_auto)
+  else
+    if plot then HistoryUI.clear_hover(player.index); plot.destroy() end
+    info.caption = Loc(selected == PowerFlow.heat and "elec-bal-heat-no-history"
+      or Cells.has_power_tab(record) and "elec-bal-cell-disconnected" or "cells-history-empty")
+  end
+end
+
 local function fill_power(panel, state, record, cell_name, editable, width, height, grids, internal_only)
   local title = panel.ssk_cell_power_bar.ssk_cell_power_title
   local trail, heading = title.ssk_cell_trail, title.ssk_cell_heading
@@ -585,7 +722,8 @@ function UI.sanitize_view(state)
   local view = state.view
   if view == "inputs" or view == "outputs" then
     state.view = "train_history"
-  elseif view ~= "map" and view ~= "power" and not UI.rail_view(state) and not (UI.SHOW_RATE_CALCULATOR and view == "rate") then
+  elseif view ~= "map" and view ~= "power" and view ~= "history"
+    and not UI.rail_view(state) and not (UI.SHOW_RATE_CALCULATOR and view == "rate") then
     state.view = nil
   end
 end
@@ -594,7 +732,7 @@ function UI.stale_views(container)
   local split = container.ssk_cell_split
   if not split then return end
   local views = split.ssk_cell_views
-  if split.tags.ssk_cell_rate_enabled ~= UI.SHOW_RATE_CALCULATOR or not views then return true end
+  if split.tags.ssk_cell_rate_enabled ~= UI.SHOW_RATE_CALCULATOR or not views or not views.ssk_cell_history_tab then return true end
   local power = views.ssk_cell_power
   local power_bar = power and power.ssk_cell_power_bar
   local power_title = power_bar and power_bar.ssk_cell_power_title
@@ -613,7 +751,7 @@ function UI.stale_views(container)
 end
 
 function UI.view_ids(has_rail, has_power)
-  local ids = {"flow"}
+  local ids = {"flow", "history"}
   if has_power then ids[#ids + 1] = "power" end
   if UI.SHOW_RATE_CALCULATOR then ids[#ids + 1] = "rate" end
   ids[#ids + 1] = "map"
@@ -828,6 +966,9 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
     state.power_selection = selection
   end
   if not has_power and state.view == "power" then state.view, state.defaulted_power = nil, nil end
+  if state.view == "history" and not record then state.view = nil end
+  local showing_history = state.view == "history"
+  if not showing_history then HistoryUI.clear_hover(player.index) end
   if UI.rail_view(state) and not next((RailUI.scope(records, ids, state.selected))) then state.view = nil end
   local overview_ids = not record and ids or parent and child_ids
   local scope = overview_ids and not state.view and not state.tutorial_preview and overview_scope(player, state, width, height)
@@ -856,7 +997,7 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
   end
   local staged = scope and not game.tick_paused and large_overview(overview_ids, records, parent)
   local stage
-  if staged or ready then
+  if staged or ready or showing_history then
     -- Saved boundaries suffice for the immediate list. Legacy boundaries and
     -- missing-member badges are resolved with the overview's machine batches.
     local ports = {}
@@ -919,6 +1060,12 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
     local right = views.add { type = "frame", name = "ssk_cell_chart", style = "inside_deep_frame", direction = "vertical" }
     views.add_tab(flow_tab, right)
     local panels = {right}
+    local history_tab = views.add { type = "tab", name = "ssk_cell_history_tab", caption = Loc("help-history"),
+      tooltip = Loc("cells-history-tab") }
+    local history_panel = views.add { type = "frame", name = "ssk_cell_history", style = "inside_deep_frame", direction = "vertical" }
+    views.add_tab(history_tab, history_panel)
+    panels[#panels + 1] = history_panel
+    build_history(history_panel)
     if has_power then
       local power_tab = views.add { type = "tab", name = "ssk_cell_power_tab", caption = Loc("elec-cell-power-tab"),
         tooltip = Loc("elec-cell-power-tab-tip") }
@@ -1005,7 +1152,7 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
     local row = state.overview_rows and state.overview_rows[record.id]
     local icon
     if row then icon = row.sprite
-    elseif not staged or record.display_item then
+    elseif record.display_item or (not staged and (not showing_history or record.display_item ~= nil)) then
       icon = Cells.display_item(record, record.display_item == nil and Cells.members(record) or nil)
     end
     if icon then return "[img=" .. icon .. "] " end
@@ -1104,6 +1251,8 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
   state.nav_rows = nav
   state.ids = ids
   local views = split.ssk_cell_views
+  views.ssk_cell_history_tab.enabled = record ~= nil
+  views.ssk_cell_history_tab.tooltip = Loc(record ~= nil and "cells-history-tab" or "cells-history-select-cell")
   local view
   if state.view == "map" then
     view = UI.map_view(state, records, ids)
@@ -1133,6 +1282,14 @@ function UI.fill(player, container, state, width, height, full, only_auto, ready
     camera.surface_index, camera.position, camera.zoom = view.surface, { view.x, view.y }, view.zoom
   end
   -- The chart is rebuilt when Flow is shown again.
+  if showing_history then
+    local panel = views.ssk_cell_history
+    panel.style.width, panel.style.height = view_width, view_height
+    fill_history(player, panel, state, record, cell_name, editable, content_width,
+      math.max(100, content_height - FLOW_TITLE_HEIGHT - 4), only_auto)
+    state.rendered_selection = false
+    return
+  end
   if UI.rail_view(state) then
     local panel = state.view == "train_stops" and views.ssk_cell_train_stops or views.ssk_cell_train_history
     state.rail = state.rail or {}

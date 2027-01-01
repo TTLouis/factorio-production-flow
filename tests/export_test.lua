@@ -1522,7 +1522,8 @@ return function(handlers)
 
   do
     local Balance, History = TREQ("scripts.balance"), TREQ("scripts.history")
-    local old_entries, old_history, old_cells = Balance.cell_entries, History.cell_history, storage.production_cells
+    local old_entries, old_history, old_build, old_cells = Balance.cell_entries, History.cell_history, History.build, storage.production_cells
+    local scan_tick = game.tick - 60
     local key, id = "item/iron-plate", 997
     local cell = { id = id, name = "History smelter", surface_index = player.surface.index, members = {},
       ports = { inputs = {}, outputs = { [key] = true } } }
@@ -1530,22 +1531,65 @@ return function(handlers)
     Balance.cell_entries = function()
       return { { key = key, cell_id = id, cell_name = cell.name, prod = 29, activity_status = "limited" } }
     end
-    History.cell_history = function(period, material, record)
+    local transport_qualification
+    History.cell_history = function(period, material, record, options)
       assert(period == 600 and material == key and record == cell)
-      local point = { start_tick = game.tick - 900, end_tick = game.tick, seconds = 15, made = 29, used = 1, net = 28, uses = {} }
+      local made = options and options.exclusive == false and 32 or 29
+      local point = { start_tick = game.tick - 900, end_tick = game.tick, seconds = 15, made = made, used = 1, net = made - 1, uses = {} }
+      local stock = {{tick = scan_tick, count = 44, measured = true},
+        {tick = game.tick, count = 46, measured = false, live = true}}
+      if transport_qualification == "interval" then
+        stock[2].transport_incomplete = true
+        table.insert(stock, 2, {tick = scan_tick + 30, count = 45, transport_incomplete = false})
+      end
       return { start_tick = point.start_tick, end_tick = point.end_tick, seconds = 15, bucket_seconds = 15,
-        points = { point }, stock = {}, usage_keys = {}, usage_totals = {} }
+        points = { point }, stock = stock, stock_transport_incomplete = transport_qualification ~= nil,
+        usage_keys = {}, usage_totals = {} }
     end
     local state = open("balance", { bal_mode = "history", bal_cell_entries = true })
     assert(state.bal_entry_cell_id == id)
     local cell_rows = export_csv("history")
-    assert(#cell_rows == 1 and cell_rows[1].cell_name == cell.name and tonumber(cell_rows[1].produced) == 29)
+    assert(#cell_rows == 3 and cell_rows[1].cell_name == cell.name and tonumber(cell_rows[1].produced) == 29)
+    assert(cell_rows[2].record == "stock_measured" and cell_rows[2].cell_name == cell.name and tonumber(cell_rows[2].stock) == 44)
+    assert(cell_rows[3].record == "stock_estimated" and cell_rows[3].cell_name == cell.name and tonumber(cell_rows[3].stock) == 46)
     state.bal_entries_filter = "starved"
     UI.refresh(player)
     assert(state.bal_entry_cell_id == id, "The filter keeps the saved selection")
     local surface_rows = export_csv("history")
     assert(surface_rows[1].cell_name == "" and tonumber(surface_rows[1].produced) ~= 29)
-    Balance.cell_entries, History.cell_history, storage.production_cells = old_entries, old_history, old_cells
+    state.tab_id, state.cells = "cells", {view = "history"}
+    TREQ("scripts.cells_ui").navigate(state.cells, id)
+    UI.open(player)
+    local cell_export, clean_header = export_csv("history")
+    assert(table.concat(clean_header, ",") == "record,kind,id,name,cell_name,start_tick,end_tick,seconds_ago,"
+      .. "produced,consumed,net,unit,stock,use_id,use_rate,surface_name,period_seconds,recorded_seconds,rate_scope")
+    assert(#cell_export == 3 and cell_export[1].cell_name == cell.name and cell_export[1].id == "iron-plate"
+      and tonumber(cell_export[1].produced) == 32 and tonumber(cell_export[1].net) == 31)
+    assert(cell_export[2].record == "stock_measured" and tonumber(cell_export[2].end_tick) == scan_tick)
+    assert(cell_export[3].record == "stock_estimated" and cell_export[3].end_tick == cell_export[1].end_tick
+      and tonumber(cell_export[3].seconds_ago) == 0 and tonumber(cell_export[3].stock) == 46)
+    transport_qualification = "interval"
+    local qualified, qualified_header = export_csv("history")
+    assert(table.concat(qualified_header, ",") == table.concat(clean_header, ",") .. ",stock_transport_incomplete")
+    assert(#qualified == 4 and qualified[1].stock_transport_incomplete == ""
+      and qualified[2].record == "stock_measured" and qualified[2].stock_transport_incomplete == ""
+      and qualified[3].record == "stock_estimated" and qualified[3].stock_transport_incomplete == ""
+      and qualified[4].record == "stock_estimated" and qualified[4].stock_transport_incomplete == "1")
+    transport_qualification = "legacy"
+    local legacy = export_csv("history")
+    assert(legacy[2].stock_transport_incomplete == "" and legacy[3].stock_transport_incomplete == "1")
+    History.build = function(surface, period, material)
+      if material ~= "fluid/water" then return old_build(surface, period, material) end
+      return { start_tick = scan_tick, end_tick = game.tick, seconds = 0, points = {}, usage_keys = {},
+        stock_supported = true, stock = {{tick = scan_tick, count = 123.5, measured = true},
+          {tick = game.tick, count = 125.5, live = true}} }
+    end
+    open("balance", { pick = "fluid/water", bal_mode = "history", bal_cell_entries = false })
+    local water_export = export_csv("history")
+    assert(#water_export == 2 and water_export[1].record == "stock_measured" and water_export[2].record == "stock_estimated")
+    assert(water_export[1].kind == "fluid" and water_export[1].id == "water" and water_export[1].cell_name == ""
+      and tonumber(water_export[1].stock) == 123.5 and tonumber(water_export[2].stock) == 125.5)
+    Balance.cell_entries, History.cell_history, History.build, storage.production_cells = old_entries, old_history, old_build, old_cells
   end
 
   open("focus"); click(bar_button())

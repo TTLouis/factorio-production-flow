@@ -22,6 +22,8 @@ local Sankey = require("scripts.sankey_ui")
 local Balance = require("scripts.balance")
 local BalanceUI = require("scripts.balance_ui")
 local History = require("scripts.history")
+local ChestStock = require("scripts.chest_stock")
+local HelpUI = require("scripts.help_ui")
 local NativeLocale = require("scripts.test_locale_native")
 local expected_names, name_requests = {}, {}
 -- The construction checks assert full-speed rates; measured rates are checked
@@ -718,7 +720,7 @@ end
 local function show_train_rates(player, side, key, full_rate, other)
   local views = cells_tab(player).ssk_cell_views
   local ids = views.tags.view_ids
-  assert(table.concat(ids, ",") == "flow,power,map,train_stops,train_history")
+  assert(table.concat(ids, ",") == "flow,history,power,map,train_stops,train_history")
   assert(#views.tabs == #ids and not views.ssk_cell_inputs and not views.ssk_cell_outputs)
   assert(storage.ui[player.index].cells.view == "train_history" and views.tags.view_ids[views.selected_tab_index] == "train_history")
   local panel = views.ssk_cell_train_history
@@ -1854,7 +1856,7 @@ local function tick_train_rates(player, UI)
       log("STATION RATES NATIVE PASS")
     elseif view == "cells_flow" then
       local pane = cells_tab(player).ssk_cell_views
-      assert(#pane.tabs == 5 and table.concat(pane.tags.view_ids, ",") == "flow,power,map,train_stops,train_history")
+      assert(#pane.tabs == 6 and table.concat(pane.tags.view_ids, ",") == "flow,history,power,map,train_stops,train_history")
       assert(us.cells.view == nil and pane.selected_tab_index == 1 and not pane.ssk_cell_rate)
       log("CELLS SUBTAB FALLBACK NATIVE PASS")
     end
@@ -1893,7 +1895,7 @@ local function tick_train_rates(player, UI)
   end
 end
 
-function T.tick(UI)
+function T.tick(UI, history_only)
   local player = game.connected_players[1]
   if not player or game.tick < 30 then return end
   NativeLocale.start(player)
@@ -1906,6 +1908,11 @@ function T.tick(UI)
   if not NativeLocale.ready() or not expected_names["electronic-circuit"] or not expected_names["iron-gear-wheel"] then return end
   local stage = storage.cell_test_phase
   local function window() return assert(player.gui.screen.ssk_cells) end
+  local stock_history = ChestStock.refresh_cell_buffers ~= nil
+  local circuits, water = "item/electronic-circuit", "fluid/water"
+  local function history_plots()
+    return cells_tab(player).ssk_cell_views.ssk_cell_history.ssk_cell_history_body.ssk_history_scroll.ssk_history_body
+  end
   if stage == nil then
     local surface = player.surface
     local function spawn(name, x, force)
@@ -2233,6 +2240,7 @@ function T.tick(UI)
     assert(not titlebar.ssk_cell_scope and titlebar.ssk_cell_title.ssk_zoom, "Flow header has zoom and no explanatory subtitle")
     assert(find(split.ssk_cell_views.ssk_cell_chart, "key", "recipe/cell-2"), "Overview must render a single cell node")
     assert(split.ssk_cell_views.ssk_cell_map_tab.enabled, "All shows every cell on the map")
+    if history_only then assert(not split.ssk_cell_views.ssk_cell_history_tab.enabled) end
     assert(find(split.ssk_cell_views.ssk_cell_chart, "side", "inputs") and find(split.ssk_cell_views.ssk_cell_chart, "side", "outputs"),
       "The cell renderer must draw both bar halves")
     storage.cell_test_phase = "capture-overview"
@@ -2289,7 +2297,184 @@ function T.tick(UI)
     storage.cell_test_phase = "capture-inside"
   elseif stage == "capture-inside" then
     screenshot(player, "inside")
-    storage.cell_test_phase = "wide"
+    storage.cell_test_phase = history_only and "open-cell-history" or "wide"
+  elseif stage == "open-cell-history" then
+    local views = cells_tab(player).ssk_cell_views
+    assert(views.ssk_cell_history_tab.enabled)
+    assert(player.display_scale == 1)
+    select_view(views, "history")
+    script.get_event_handler(defines.events.on_gui_selected_tab_changed){player_index = player.index, element = views}
+    local period = player.gui.screen.ssk_main.ssk_window_bar.ssk_period_picker
+    assert(period.enabled)
+    period.selected_index = 1
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = period}
+    assert(storage.ui[player.index].period == 60 and period.selected_index == 1)
+    local body = views.ssk_cell_history.ssk_cell_history_body
+    local header = body.ssk_history_toolbar.ssk_history_controls.ssk_history_header
+    local selector = header.ssk_cell_history_material
+    for index, key in ipairs(selector.tags.materials) do
+      if key == "item/electronic-circuit" then selector.selected_index = index; break end
+    end
+    script.get_event_handler(defines.events.on_gui_selection_state_changed){player_index = player.index, element = selector}
+    assert(CellsUI.selected_history_material(storage.ui[player.index].cells) == circuits)
+    local plots = body.ssk_history_scroll.ssk_history_body
+    assert(plots.ssk_history_rate_plot.visible and plots.ssk_history_net_section.visible)
+    if stock_history then
+      assert(plots.ssk_history_stock_state.caption[1] == "production-flow.history-no-linked-buffers"
+        and not plots.ssk_history_stock_plot.visible)
+    end
+    local rate = assert(plots.ssk_history_rate_plot.ssk_history_gui_plot)
+    UI.refresh(player, true)
+    assert(rate.valid and plots.ssk_history_rate_plot.ssk_history_gui_plot == rate)
+    storage.cell_test_phase = "capture-cell-history"
+  elseif stage == "capture-cell-history" then
+    screenshot(player, "cell-history")
+    storage.cell_test_phase = "link-cell-history-buffer"
+  elseif stage == "link-cell-history-buffer" then
+    local surface, force = player.surface, player.force
+    local stop = assert(surface.create_entity{name="train-stop", position={13, 8}, force=force})
+    local chest = assert(surface.create_entity{name="steel-chest", position={12, 11}, force=force, raise_built=true})
+    local tank = assert(surface.create_entity{name="storage-tank", position={16, 12}, force=force, raise_built=true})
+    assert(chest.insert{name="electronic-circuit", count=400} == 400)
+    assert(tank.insert_fluid{name="water", amount=4300.5} == 4300.5)
+    local record = storage.production_cells.records[1]
+    record.stops = {[stop.unit_number] = {entity=stop, name="Circuit buffers", role="export",
+      buffers={[chest.unit_number]=chest, [tank.unit_number]=tank}}}
+    Cells.reindex()
+    storage.cell_history_fixture = {chest=chest}
+    UI.refresh(player, true)
+    if stock_history then
+      local plots = history_plots()
+      assert(plots.ssk_history_stock_state.caption[1] == "production-flow.balance-cell-stock-now")
+      assert(plots.ssk_history_stock_note.caption[1] == "production-flow.history-linked-stock-next-scan")
+      assert(not plots.ssk_history_stock_plot.visible, "Live linked stock should show before the first linked scan")
+    end
+    storage.cell_test_phase = "capture-linked-cell-history"
+  elseif stage == "capture-linked-cell-history" then
+    screenshot(player, "cell-history-linked")
+    storage.chest_stock.next_tick = game.tick + 1
+    storage.cell_test_phase = "measure-cell-history"
+  elseif stage == "measure-cell-history" then
+    local scan = storage.stock[#storage.stock]
+    local fixture = storage.cell_history_fixture
+    if not scan or not scan.tanks[player.surface.index] or not scan.tanks[player.surface.index][water] then return end
+    if stock_history then
+      assert(scan.cells[1][circuits] == 400 and scan.cells[1][water] == 4300.5)
+      UI.refresh(player, true)
+      assert(history_plots().ssk_history_stock_plot.visible, "The completed stock scan should invalidate Cells History")
+    end
+    assert(fixture.chest.insert{name="electronic-circuit", count=200} == 200)
+    storage.chest_stock.next_tick = game.tick + 240
+    fixture.first_scan = scan.tick
+    storage.cell_test_phase = "measure-cell-history-again"
+  elseif stage == "measure-cell-history-again" then
+    local scan = storage.stock[#storage.stock]
+    if scan.tick <= storage.cell_history_fixture.first_scan then return end
+    if stock_history then
+      assert(scan.cells[1][circuits] == 600 and scan.cells[1][water] == 4300.5)
+      UI.refresh(player, true)
+      assert(history_plots().ssk_history_stock_plot.visible and not history_plots().ssk_history_stock_state.visible)
+    end
+    storage.cell_test_phase = "capture-measured-cell-history"
+  elseif stage == "capture-measured-cell-history" then
+    screenshot(player, "cell-history-measured")
+    storage.cell_test_phase = "open-balance-cell-history"
+  elseif stage == "open-balance-cell-history" then
+    local us = storage.ui[player.index]
+    us.tab_id, us.bal_mode, us.bal_cell_entries, us.bal_entries_filter = "balance", "history", true, "all"
+    us.bal_entry_cell_id, us.bal_entry_material = 1, circuits
+    Sankey.balance_state(us).focus = circuits
+    UI.open(player)
+    local _, inspector = balance_review(player)
+    local plots = inspector.ssk_history_panel.ssk_history_scroll.ssk_history_body
+    assert(us.bal_history_cell_id == 1)
+    assert(plots.ssk_history_stock_title.ssk_history_stock_caption.caption[1] == "production-flow.balance-cell-linked-stock")
+    assert(plots.ssk_history_stock_plot.visible == stock_history)
+    storage.cell_test_phase = "capture-balance-cell-history"
+  elseif stage == "capture-balance-cell-history" then
+    screenshot(player, "balance-cell-history-measured")
+    storage.cell_test_phase = "open-balance-tank-history"
+  elseif stage == "open-balance-tank-history" then
+    local us = storage.ui[player.index]
+    us.bal_cell_entries, us.bal_filter = false, "all"
+    Sankey.balance_state(us).focus = water
+    UI.open(player)
+    local _, inspector = balance_review(player)
+    local plots = inspector.ssk_history_panel.ssk_history_scroll.ssk_history_body
+    assert(plots.ssk_history_stock_plot.visible == stock_history)
+    if stock_history then
+      assert(plots.ssk_history_stock_title.ssk_history_stock_caption.caption[1] == "production-flow.history-tank-stock")
+      local targets = plots.ssk_history_stock_plot.ssk_history_tooltips
+      local checked
+      for _, target in ipairs(targets.children) do
+        if target.tags.measured then
+          assert(target.tooltip[1] == "production-flow.history-fluid")
+          checked = true
+        end
+      end
+      assert(checked, "Native tank stock must have fluid tooltips")
+    end
+    storage.cell_test_phase = "capture-balance-tank-history"
+  elseif stage == "capture-balance-tank-history" then
+    screenshot(player, "balance-tank-history")
+    storage.cell_test_phase = "open-balance-chest-history"
+  elseif stage == "open-balance-chest-history" then
+    local us = storage.ui[player.index]
+    Sankey.balance_state(us).focus = circuits
+    UI.refresh(player)
+    local _, inspector = balance_review(player)
+    local plots = inspector.ssk_history_panel.ssk_history_scroll.ssk_history_body
+    assert(plots.ssk_history_stock_plot.visible)
+    assert(plots.ssk_history_stock_title.ssk_history_stock_caption.caption[1] ==
+      (stock_history and "production-flow.history-chest-stock" or "production-flow.help-chest-stock"))
+    storage.cell_test_phase = "capture-balance-chest-history"
+  elseif stage == "capture-balance-chest-history" then
+    screenshot(player, "balance-chest-history")
+    storage.cell_test_phase = "open-stock-history-help"
+  elseif stage == "open-stock-history-help" then
+    local tabs = HelpUI.open(player).ssk_help_inner.ssk_help_tabs
+    tabs.selected_tab_index = 2
+    local scroll = tabs.tabs[2].content
+    scroll.scroll_to_element(scroll.children[1].children[#scroll.children[1].children])
+    storage.cell_test_phase = "capture-stock-history-help"
+  elseif stage == "capture-stock-history-help" then
+    screenshot(player, "stock-history-help")
+    storage.cell_test_phase = "close-stock-history-help"
+  elseif stage == "close-stock-history-help" then
+    HelpUI.close(player)
+    storage.ui[player.index].cells.view = "history"
+    storage.cell_test_phase = "open-grid-history"
+  elseif stage == "open-grid-history" then
+    local solar = assert(player.surface.create_entity{name = "solar-panel", position = {7, 12},
+      force = player.force, raise_built = true})
+    local id = storage.production_cells.next_id
+    storage.production_cells.records[id] = { id = id, name = "Solar array", surface_index = player.surface.index,
+      generator_count = 1, members = {}, power_members = { [solar.unit_number] = solar },
+      ports = { inputs = {}, outputs = { ["electricity/power"] = true } } }
+    storage.production_cells.next_id = id + 1
+    UI.show_cell(player, id)
+    local views = cells_tab(player).ssk_cell_views
+    local body = views.ssk_cell_history.ssk_cell_history_body
+    assert(current_view(views) == "history" and body.ssk_cell_grid_history)
+    assert(body.ssk_cell_history_info.caption[1] == "production-flow.elec-bal-cell-grid-history")
+    storage.cell_test_phase = "capture-grid-history"
+  elseif stage == "capture-grid-history" then
+    screenshot(player, "cell-history-grid")
+    storage.cell_test_phase = "open-heat-history"
+  elseif stage == "open-heat-history" then
+    local id = storage.production_cells.next_id
+    storage.production_cells.records[id] = { id = id, name = "Heat plant", surface_index = player.surface.index,
+      members = {}, ports = { inputs = {}, outputs = { ["electricity/heat"] = true } } }
+    storage.production_cells.next_id = id + 1
+    UI.show_cell(player, id)
+    local body = cells_tab(player).ssk_cell_views.ssk_cell_history.ssk_cell_history_body
+    assert(not body.ssk_cell_grid_history and body.ssk_cell_history_info.caption[1] == "production-flow.elec-bal-heat-no-history")
+    storage.cell_test_phase = "capture-heat-history"
+  elseif stage == "capture-heat-history" then
+    screenshot(player, "cell-history-heat")
+    log("CELL STOCK HISTORY NATIVE PASS feature=" .. tostring(stock_history) .. " scale=" .. player.display_scale)
+    log("CELL HISTORY NATIVE PASS")
+    storage.cell_test_phase = "done"
   elseif stage == "wide" then
     -- A chart wider than its tab must scroll inside the frame, not push it out of the window.
     local content = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells

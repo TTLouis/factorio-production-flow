@@ -673,4 +673,12 @@ function Balance.cell_connections(record, cache, resolve_units)
   return Balance.cell_grids(record, nil, nil, cache, resolve_units)
 end
 
+function Balance.primary_cell_grid(record, surface, force)
+  local grids = Balance.cell_grids(record, surface, force)
+  for _, grid in ipairs(grids) do
+    if not grid.internal then return grid, #grids end
+  end
+  return grids[1], #grids
+end
+
 return Balance

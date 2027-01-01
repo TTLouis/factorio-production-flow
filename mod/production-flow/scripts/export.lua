@@ -173,6 +173,8 @@ function Export.options(us)
     add("balance", TABLE, Loc("export-balance-table"))
   elseif us.tab_id == "transfers" then
     add("transfers", TABLE, Loc("export-transfer-data"))
+  elseif us.tab_id == "cells" and us.cells and us.cells.view == "history" then
+    add("history", TABLE, Loc("export-history-data"), CellsUI.selected_history_material(us.cells) ~= nil, Loc("export-no-data"))
   elseif us.tab_id == "cells" and CellsUI.rail_view(us.cells or {}) then
     add("trains", TABLE, Loc("export-train-data"))
   else
@@ -649,6 +651,12 @@ end
 local function table_data(player, us, source)
   if source == "balance" then return Csv.balance(player, us) end
   if source == "history" then
+    if us.tab_id == "cells" and us.cells and us.cells.view == "history" then
+      local key = CellsUI.selected_history_material(us.cells)
+      local cells = ForceScope.data().production_cells
+      local record = key and cells and cells.records[us.cells.selected]
+      return record and Csv.history(us, key, record, { exclusive = false })
+    end
     local id = us.bal_cell_entries and us.bal_history_cell_id
     local cells = id and ForceScope.data().production_cells
     local record = cells and cells.records[id] or nil

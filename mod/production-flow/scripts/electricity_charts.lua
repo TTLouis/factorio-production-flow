@@ -533,7 +533,8 @@ function Charts.fill_history(player, panel, us, grid, width, height, toolbar_hei
   local period = us.period or 600
   local stats, precision, empty = statistics(grid, period)
   local scope = stats and scope_key(player, us, grid)
-  local jump = ElectricityBalance.jump_state(grid, us.sidx, us.observed_force or player.force, us.jump_landmark_only)
+  local jump = not us.hide_grid_jump
+    and ElectricityBalance.jump_state(grid, us.sidx, us.observed_force or player.force, us.jump_landmark_only) or nil
   local old = panel.tags.ssk_electricity_history
   local now = game.tick
   local zero, usage = us.bal_history_from_zero == true, us.bal_usage_breakdown ~= false

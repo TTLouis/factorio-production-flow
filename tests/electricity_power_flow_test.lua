@@ -1038,6 +1038,9 @@ do
   assert(body().ssk_history_rate_state.visible
     and body().ssk_history_rate_state.caption[1] == "production-flow.balance-cell-history-power-unavailable")
   assert(not body().ssk_history_net_section.visible and not history_option().enabled)
+  UI.refresh(player, true)
+  assert(state.bal_history_power_only and not history_option().enabled,
+    "Skipped auto refresh must preserve the power-only export guard")
   assert(not Csv.history(state, key, condenser_cell) and not Export.run(player, state, "history", "csv"))
 
   local function expect_crafting_history(produced)
@@ -1104,7 +1107,45 @@ select_power("bal_cell_entry", Power.electricity)
 local jump = cell_history.ssk_cell_power_header.ssk_material_heading.ssk_jump_to_cells
 assert(jump.tags.cell_id == 1 and jump.enabled)
 click(jump)
-assert(state.tab_id == "cells" and state.cells.selected == 1)
+assert(state.tab_id == "cells" and state.cells.selected == 1 and state.cells.view == "history")
+local function cell_history_body()
+  local panel = player.gui.screen.ssk_main.ssk_inner.ssk_tabs.content_cells.ssk_cell_split.ssk_cell_views.ssk_cell_history
+  return panel.ssk_cell_history_body
+end
+assert(cell_history_body().ssk_cell_grid_history.tags.ssk_electricity_history.scope:find("/0/0", 1, true),
+  "Jumping from Balance Electricity History must open the external grid")
+local function choose_history(picker, key)
+  for index, choice in ipairs(picker.tags.materials) do
+    if choice == key then
+      picker.selected_index = index
+      assert(UI.on_selection {player_index = player.index, element = picker})
+      return
+    end
+  end
+  error("Missing History selection " .. key)
+end
+choose_history(cell_history_body().ssk_cell_history_power_picker, steam_key)
+assert(not cell_history_body().ssk_cell_grid_history)
+local picker = cell_history_body().ssk_history_toolbar.ssk_history_controls.ssk_history_header.ssk_cell_history_material
+choose_history(picker, Power.electricity)
+assert(cell_history_body().ssk_cell_grid_history)
+local power_only = record(members(turbine, solar, wind, accumulator))
+power_only.id, power_only.ports = 7, {inputs = {}, outputs = {[Power.electricity] = true}}
+storage.production_cells.records[7] = power_only
+UI.show_cell(player, power_only.id)
+local grid_history = assert(cell_history_body().ssk_cell_grid_history)
+assert(grid_history.tags.ssk_electricity_history.scope:find("/0/0", 1, true), "Cells History must select the external grid")
+assert(cell_history_body().ssk_cell_history_info.caption[1] == "production-flow.elec-bal-cell-primary-grid")
+local thermal = record(members(reactor))
+thermal.id, thermal.ports = 8, {inputs = {}, outputs = {[Power.heat] = true}}
+storage.production_cells.records[8] = thermal
+UI.show_cell(player, thermal.id)
+assert(not cell_history_body().ssk_cell_grid_history
+  and cell_history_body().ssk_cell_history_info.caption[1] == "production-flow.elec-bal-heat-no-history")
+storage.production_cells.records[standalone.id] = standalone
+UI.show_cell(player, standalone.id)
+assert(not cell_history_body().ssk_cell_grid_history
+  and cell_history_body().ssk_cell_history_info.caption[1] == "production-flow.elec-bal-cell-disconnected")
 production.power_members = members(solar)
 production.generator_count, production.electric_count = 1, 1
 machine.electric_networks = {internal_sub}

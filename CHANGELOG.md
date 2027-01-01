@@ -6,6 +6,18 @@ Release history is maintained in the [Factorio changelog](mod/production-flow/ch
 Run `python tools/changelog.py --write` after editing it.
 See [validation and engineering notes](docs/validation.md) for historical test details.
 
+## 0.5.27 — 2027-01-01
+
+### Features
+
+- Open the new History tab in Cells to chart a selected cell's item and fluid production and consumption, or view its connected electricity grid's history. Balance cell history links open Cells with the matching cell and material selected when available.
+- Track fluid stock in storage tanks in Balance History and stock in linked station buffer chests and tanks in Cells and Balance cell History. Charts distinguish completed scans from estimates. Linked stock estimates use recorded cell production and consumption and cargo changes at linked train stops.
+- Export item and fluid History from Cells as CSV or JSON, with stock readings and estimates where available.
+
+### Optimizations
+
+- Reuse sampler data across overlapping History windows and skip automatic cell History redraws when the displayed data is unchanged.
+
 ## 0.5.26 — 2026-12-31
 
 ### Optimizations

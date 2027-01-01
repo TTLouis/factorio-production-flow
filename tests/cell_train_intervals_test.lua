@@ -15,7 +15,7 @@ local rail = {
     return result
   end,
 }
-package.loaded["scripts.cell_rail"] = rail
+package.loaded["scripts.cell_rail"] = setmetatable(rail, {__index = native_rail})
 defines = { inventory = { cargo_wagon = 1 }, wire_connector_id = {circuit_red = 2, circuit_green = 3} }
 prototypes = { item = { plate = {stack_size = 100}, ore = {stack_size = 50} }, fluid = { oil = {} } }
 
