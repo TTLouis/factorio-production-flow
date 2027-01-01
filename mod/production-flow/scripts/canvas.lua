@@ -237,14 +237,24 @@ function C.resume(player, W, H, layer)
   return painter(player.index, game.get_surface(C.SURFACE), W, H, false, layer)
 end
 
--- camera element sized to the drawing, top-left at layout (0, 0)
-function C.camera_spec(player, P, top, height)
+-- The camera's top-left stays at layout (0, top) after rounding its GUI size.
+local function camera_position(info, top, zoom, w, h)
+  return { info.ox + w / zoom * PX / 2, info.oy + (top + h / zoom / 2) * PX }
+end
+
+function C.camera_spec(player, P, top, height, zoom, cam_w, cam_h)
+  zoom = zoom or 1
   return {
     type = "camera",
-    position = { P.ox + P.W * PX / 2, P.oy + ((top or 0) + (height or P.H) / 2) * PX },
-    surface_index = P.surface.index,
-    zoom = player.display_scale,
+    position = camera_position(P, top or 0, zoom, cam_w or P.W, cam_h or height or P.H),
+    surface_index = P.surface_index or P.surface.index,
+    zoom = player.display_scale * zoom,
   }
+end
+
+function C.update_camera(cam, player, info, zoom, w, h)
+  cam.zoom = player.display_scale * zoom
+  cam.position = camera_position(info, 0, zoom, w, h)
 end
 
 return C

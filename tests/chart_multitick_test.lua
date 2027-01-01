@@ -80,6 +80,12 @@ return function(handlers, new_root)
   local old_ribbons, old_map = player.mod_settings[ribbon_setting], player.mod_settings[map_setting]
   local old_renderer, old_state = startup.value, storage.ui[player.index]
   local old_connected, old_valid = player.connected, player.valid
+  local old_zoom, old_limits, old_set_limits = player.zoom, player.zoom_limits, player.set_zoom_limits
+  local normal_limits = {closest={zoom=3}, furthest={zoom=0.2}, furthest_game_view=0.5}
+  player.zoom, player.zoom_limits = 1, normal_limits
+  player.set_zoom_limits = function(_, limits) player.zoom_limits = limits end
+  local wheel_in = assert(handlers["ssk-sankey-zoom-in"])
+  local wheel_out = assert(handlers["ssk-sankey-zoom-out"])
   local model, model_reads, routes = fixture("draw-batch", 44, 1), 0, 0
   local window_size = { width = 1600, height = 860 }
   for key, setting in pairs(player.mod_settings) do second.mod_settings[key] = setting end
@@ -120,12 +126,12 @@ return function(handlers, new_root)
     return observe_layout(workspace, layout_lanes, layout, state, w, h, workspace)
   end
 
-  local function open(p, prefix, layout)
+  local function open(p, prefix, layout, chart_zoom)
     local state = {
       tab_id = "sankey", view = "detail", lines = "metro", layout = layout or "clean",
       preset = "all", live = true, show_labels = true, split_raw = false, period = 60,
       readability_defaults = true, plain_names_default = true, period_default_10m = true,
-      sel = "item/" .. prefix .. "-output-1", center_pending = true,
+      sel = "item/" .. prefix .. "-output-1", center_pending = true, chart_zoom = chart_zoom,
     }
     storage.ui[p.index] = state
     UI.open(p, window_size)
@@ -148,6 +154,37 @@ return function(handlers, new_root)
     local chart = panel(p)
     local side = chart.ssk_body.ssk_sidebar or chart
     return assert(side.ssk_selected_material).ssk_selected_scroll
+  end
+  local function wheel(element, direction, accepted)
+    local handler = direction > 0 and wheel_in or wheel_out
+    handler{element=element, player_index=player.index}
+    if accepted then
+      assert(storage.chart_wheel_zoom[player.index].tick == game.tick, "Chart zoom must guard world zoom")
+      assert(player.zoom_limits.closest.zoom == 1 and player.zoom_limits.furthest.zoom == 1)
+    else
+      assert(not storage.chart_wheel_zoom and player.zoom_limits == normal_limits, "Other targets must release world zoom")
+    end
+  end
+  local function check_wheel_targets(container, pane, chart, finish)
+    local plus = assert(find(container, function(e) return e.tags.ssk_sk == "zoom_in" end))
+    local minus = assert(find(container, function(e) return e.tags.ssk_sk == "zoom_out" end))
+    local fit = assert(find(container, function(e) return e.tags.ssk_sk == "zoom_fit" end))
+    local caption = assert(plus.parent.ssk_zoom)
+    assert_same(caption.tooltip, {"production-flow.sankey-zoom-wheel-tip"}, "Zoom hint")
+    local field = chart.view == "focus" and "zoom" or "render_zoom"
+    local reads = model_reads
+    for _, pair in ipairs({{caption, plus}, {minus, fit}, {pane, pane}}) do
+      local previous = chart[field]
+      wheel(pair[1] == pane and pane.ssk_canvas or pair[1], 1, true)
+      assert(chart[field] > previous, "Wheel up must zoom in")
+      if finish then finish() end
+      previous = chart[field]
+      wheel(pair[2], -1, true)
+      assert(chart[field] < previous, "Wheel down must zoom out")
+      if finish then finish() end
+      assert_same(caption.caption, SK.zoom_caption(chart), "Wheel zoom caption")
+    end
+    assert(model_reads == reads, "Wheel zoom must use the existing chart model")
   end
   local function objects(p)
     return storage.canvas[p.index] and storage.canvas[p.index].objs or {}
@@ -396,132 +433,153 @@ return function(handlers, new_root)
     if layout == "clean" then check_background_refresh(player, renderer) end
   end
 
-  for _, renderer in ipairs({ "gui", "camera" }) do
+  for _, renderer in ipairs({ "gui", "camera", "camera-original-tint" }) do
+    local camera = renderer ~= "gui"
     startup.value = renderer
     model = fixture("draw-zoom", 44, 1)
     local state = open(player, "draw-zoom")
     drain(player)
-    local pane, map, detail = SK.scroll_pane(panel(player)), overview(player), details(player)
+    local canvas, pane, map, detail = plot(player), SK.scroll_pane(panel(player)), overview(player), details(player)
     local card, outline = detail.ssk_rate_card_body, map.ssk_viewport_outline
     local dot, band = map.ssk_overview_nodes.children[1], map.ssk_overview_paths.children[1]
-    local original_paths = storage.sk_render[player.index].paths
+    local st = storage.sk_render[player.index]
+    local original_paths, ribbons = st.paths, st.ribbons
+    local layer = storage.canvas[player.index]
+    local original_objects = {table.unpack(objects(player))}
+    local selected_visual = assert(st.node_visuals[state.sel])
+    local shapes, icon, bar = selected_visual.shapes, selected_visual.icon, selected_visual.sprites[1]
+    local ribbon = ribbons[1]
+    local original_width = ribbon.elem and ribbon.elem.style.width
+    local hover_first = st.hover_targets[1].hits[1].elem
+    local function visible_hover_count()
+      local count = 0
+      for _, target in ipairs(st.hover_targets) do
+        for _, hit in ipairs(target.hits) do
+          if is_visible(hit.elem) then count = count + 1 end
+          assert(hit.elem.parent.visible == hit.reset.visible)
+        end
+      end
+      return count
+    end
+    local hover_count = visible_hover_count()
+    local drawn = 0
+    local render_api = {}
+    for _, method in ipairs({"draw_rectangle", "draw_polygon"}) do
+      local draw = rendering[method]
+      render_api[method] = draw
+      rendering[method] = function(...)
+        drawn = drawn + 1
+        return draw(...)
+      end
+    end
     local observation = { calls = 0, progress_ticks = {} }
     layout_observation = observation
     local model_before, routes_before = model_reads, routes
-    local function click_zoom(action)
+    local function click_zoom(action, wheel_target)
       local control = assert(find(panel(player), function(e) return e.tags.ssk_sk == action end))
       local caption = control.parent.ssk_zoom
-      assert(UI.on_click{element=control, player_index=player.index})
-      assert_same(caption.caption, SK.zoom_caption(state), "Immediate zoom caption")
-      local job = assert(storage.sk_draws.jobs[player.index])
-      assert(job.zoom_only and job.buffered and not SK.draw_blocks_input(player.index))
-      assert_serializable(job, {}, "pending zoom")
-      return job
-    end
-    local function retained_side()
-      assert(overview(player) == map and map.ssk_viewport_outline == outline and dot.valid and band.valid,
-        "Zoom must reuse the minimap, its sprites, and its outline")
-      assert(details(player) == detail and detail.ssk_rate_card_body == card and card.valid,
-        "Zoom must reuse the selected material card")
-    end
-    local ticks = {}
-    for i, action in ipairs({ "zoom_in", "zoom_out", "zoom_fit" }) do
-      local previous, previous_objects = plot(player), objects(player)
-      local started = game.tick
-      local job = click_zoom(action)
-      assert(i == 3 and state.render_zoom < 1 or state.render_zoom == (i == 1 and 1.1 or 1),
-        "The target zoom must change on the click")
-      assert(plot(player) == previous and is_visible(previous) and not is_visible(job.canvas))
-      if i == 1 and renderer == "camera" then
-        local saved_require = require
-        require = TREQ
-        local reloaded = dofile("scripts/sankey_ui.lua")
-        require = saved_require
-        tick(reloaded.step_draws)
-        assert(job.plot.progress > 0 and plot(player) == previous,
-          "A fresh module must resume a saved zoom using the published paths")
+      if wheel_target then
+        wheel(wheel_target, action == "zoom_in" and 1 or -1, true)
+      else
+        assert(UI.on_click{element=control, player_index=player.index})
       end
-      if i > 1 then
-        -- Earlier charts have thousands of retired widgets. Paint should advance on the next tick anyway.
-        assert(SK.retiring(player.index))
-        tick()
-        assert(job.plot.progress > 0 and plot(player) == previous and SK.retiring(player.index),
-          "Retired widgets blocked an interactive paint slice")
+      local job = storage.sk_draws and storage.sk_draws.jobs[player.index]
+      assert_same(caption.caption, SK.zoom_caption(state, job ~= nil), "Zoom caption")
+      if job then
+        assert(job.zoom_only and job.rescale and job.canvas == canvas and not SK.draw_blocks_input(player.index))
+        assert_serializable(job, {}, "pending zoom")
       end
-      drain(player, nil, function()
-        retained_side()
-        assert(plot(player) == previous and is_visible(previous))
-        if renderer == "camera" then assert(previous_objects[1].valid and objects(player) == previous_objects) end
-      end)
-      ticks[i] = game.tick - started
-      local st = storage.sk_render[player.index]
-      retained_side()
-      assert(st.completed_canvas == plot(player) and plot(player) ~= previous and SK.scroll_pane(panel(player)) == pane)
-      assert(st.display_zoom == state.render_zoom and st.viewport.zoom == state.render_zoom)
-      assert(i ~= 3 or st.viewport.x == 0 and st.viewport.y == 0, "Fit must reset the viewport")
-      assert(#st.paths == #original_paths and st.paths[1].pieces == original_paths[1].pieces,
-        "Zoom must retain the unscaled paths used by hover and selection")
-      assert((renderer == "camera") == (#objects(player) > 0))
-      local node = assert(find(plot(player), function(e) return e.tags.key == state.sel and e.raise_hover_events end))
-      assert(UI.on_hover({element=node, player_index=player.index}, true) and storage.sk_hover[player.index] == node)
-      UI.on_hover({element=node, player_index=player.index}, false)
-      assert_serializable(st, {}, "completed zoom")
-      assert(ticks[i] < 100, "Large-chart zoom took " .. ticks[i] .. " ticks")
+      return job, caption
     end
-    local visible = plot(player)
-    local superseded = click_zoom("zoom_in")
-    tick()
-    assert(superseded.plot.progress > 0)
-    local superseded_layer = superseded.plot.camera
-    local superseded_object = superseded_layer and superseded_layer.objs[1]
-    local retired_slot = superseded_layer and superseded_layer.slot
-    local destroyed, visibility_writes = 0, 0
-    for _, object in ipairs(superseded_layer and superseded_layer.objs or {}) do
-      local destroy = object.destroy
-      object.destroy = function()
-        destroyed = destroyed + 1
-        destroy()
+    local function retained()
+      assert(overview(player) == map and map.ssk_viewport_outline == outline and dot.valid and band.valid)
+      assert(details(player) == detail and detail.ssk_rate_card_body == card and card.valid)
+      assert(plot(player) == canvas and canvas.valid and SK.scroll_pane(panel(player)) == pane)
+      assert(st.ribbons == ribbons and st.paths == original_paths and selected_visual.shapes == shapes)
+      assert(storage.canvas[player.index] == layer and #objects(player) == #original_objects)
+      for i, object in ipairs(original_objects) do assert(object.valid and objects(player)[i] == object) end
+      assert(not SK.retiring(player.index), "Retained zoom should not retire layers or widgets in the background")
+      assert(drawn == 0, "Retained zoom created LuaRendering objects")
+    end
+    local function completed(caption)
+      assert(st.completed_canvas == canvas and st.display_zoom == state.render_zoom and st.viewport.zoom == state.render_zoom)
+      assert_same(caption.caption, SK.zoom_caption(state), "Completed zoom caption")
+      if camera then
+        local cam, info, zoom = st.camera_elem, st.camera_info, st.display_zoom
+        local w, h = math.ceil(info.content_w * zoom), math.ceil(info.content_h * zoom)
+        assert(cam.zoom == player.display_scale * zoom and cam.style.width == w and cam.style.height == h)
+        assert(cam.position[1] == info.ox + w / zoom / 64 and cam.position[2] == info.oy + h / zoom / 64)
+        assert(st.bg_elem.style.width == canvas.style.width and st.bg_elem.style.height == canvas.style.height)
+      else
+        local q = Geometry.scaled_piece(ribbon.piece, st.display_zoom)
+        local w, h = Geometry.sprite_size(q, player.display_scale)
+        assert(ribbon.elem.valid and ribbon.elem.style.width == w and ribbon.elem.style.height == h)
+        assert(ribbon.elem.style.top_margin == 0 and ribbon.elem.parent.style.height == h)
+        assert(ribbon.elem.parent.style.top_margin == q.y and ribbon.reset.style.top_margin == -q.y)
+        assert(bar.element.valid)
       end
-      setmetatable(object, {__newindex = function(target, field, value)
-        if field == "visible" then visibility_writes = visibility_writes + 1 end
-        rawset(target, field, value)
-      end})
+      retained()
     end
-    local zoom = state.render_zoom
-    local latest = click_zoom("zoom_in")
-    assert(state.render_zoom > zoom and plot(player) == visible and is_visible(visible) and not is_visible(superseded.canvas))
-    assert(not superseded_object or superseded_object.visible ~= false, "Retirement must not hide render objects synchronously")
-    if superseded_object then
-      assert(superseded.plot.camera.slot ~= storage.canvas[player.index].slot)
+    local job, caption = click_zoom("zoom_in")
+    assert(state.render_zoom == 1.1 and job and SK.draw_pending(player.index),
+      "A large detailed chart must queue its retained rescale")
+    if camera then assert(st.camera_elem.zoom == player.display_scale, "Camera zoom must wait for the rescale to publish") end
+    local saved_require = require
+    require = TREQ
+    local reloaded = dofile("scripts/sankey_ui.lua")
+    require = saved_require
+    tick(reloaded.step_draws)
+    assert(job.work.progress > 0 and plot(player) == canvas, "A fresh module must resume rescaling")
+    drain(player, nil, retained)
+    completed(caption)
+    assert(selected_visual.icon == icon and (camera or ribbon.elem.style.width ~= original_width))
+
+    job, caption = click_zoom("zoom_out")
+    if job then drain(player, nil, retained) end
+    completed(caption)
+    assert(st.display_zoom == 1)
+
+    job, caption = click_zoom("zoom_fit")
+    if job then drain(player, nil, retained) end
+    completed(caption)
+    assert(st.display_zoom < 0.8 and st.viewport.x == 0 and st.viewport.y == 0)
+    assert(not icon.valid and not selected_visual.icon and selected_visual.selected_label.valid)
+    assert(visible_hover_count() < hover_count and hover_first.valid,
+      "Zoomed-out curves should use fewer visible hover targets and keep the existing pool")
+    local hit_geometry = dofile("../../tests/development/gui_interaction_checks.lua").inspect(canvas, player.display_scale)
+    assert(hit_geometry.oversized_wrappers == 0 and hit_geometry.ribbons == hit_geometry.hover_enabled)
+
+    if camera then
+      local zoom = assert(find(panel(player), function(e) return e.tags.ssk_sk == "zoom_in" end))
+      SK.on_click({element=zoom, player_index=player.index}, state)
+      assert(reloaded.zoom_chart(player, state, caption), "Saved camera geometry must be independently zoomable")
+      local superseded = assert(storage.sk_draws.jobs[player.index])
+      tick(reloaded.step_draws)
+      zoom = assert(find(panel(player), function(e) return e.tags.ssk_sk == "zoom_out" end))
+      SK.on_click({element=zoom, player_index=player.index}, state)
+      assert(reloaded.zoom_chart(player, state, caption) and storage.sk_draws.jobs[player.index] ~= superseded,
+        "A second zoom must replace the pending Camera rescale after reload")
+      drain(player, reloaded.step_draws, retained)
+      completed(caption)
+    else
+      local superseded = assert(click_zoom("zoom_in", pane))
+      tick()
+      local latest, latest_caption = click_zoom("zoom_in", caption)
+      assert(latest and latest ~= superseded and latest.layout == superseded.layout)
+      assert(math.abs(latest.zoom - superseded.zoom - 0.1) < 1e-9, "Rapid notches must build on the pending zoom")
+      drain(player, nil, retained)
+      completed(latest_caption)
+      assert_same(latest_caption.caption, SK.zoom_caption(state), "Superseded zoom caption")
+      local interrupted, interrupted_caption = click_zoom("zoom_in")
+      assert(interrupted)
+      SK.cancel_draw(player.index)
+      assert(st.redraw and not SK.draw_pending(player.index) and not SK.retiring(player.index))
+      assert_same(interrupted_caption.caption, SK.zoom_caption(state, false, st.display_zoom), "Canceled zoom caption")
     end
-    assert(visibility_writes == 0 and destroyed == 0)
-    local function check_retirement_tick(at)
-      destroyed = 0
-      handlers.on_tick{tick=at}
-      assert(destroyed <= 72 and visibility_writes == 0)
-      if latest.plot.camera and latest.plot.camera.slot and superseded_layer.slot then
-        assert(latest.plot.camera.slot ~= retired_slot and latest.plot.camera.oy ~= superseded_layer.oy)
-      end
-    end
-    local latest_zoom = state.render_zoom
-    assert(latest.layout == superseded.layout, "Rapid zoom must reuse the completed geometry")
-    drain(player, check_retirement_tick, retained_side)
-    assert(plot(player) == latest.canvas and storage.sk_render[player.index].display_zoom == latest_zoom)
-    for _ = 1, 600 do
-      if not SK.retiring(player.index) then break end
-      tick(check_retirement_tick)
-    end
-    if retired_slot then
-      assert(not storage.canvas_slots[player.index][retired_slot])
-      local layer = Canvas.back_layer(player.index)
-      Canvas.begin(player, 10, 10, layer)
-      assert(layer.slot <= retired_slot, "Allocation must reuse the lowest free slot after draining")
-      Canvas.clear(player.index, nil, layer)
-    end
-    assert(not SK.retiring(player.index) and not superseded.canvas.valid and (not superseded_object or not superseded_object.valid),
-      "Superseded zoom layers must retire after the latest chart publishes")
     assert(model_reads == model_before and routes == routes_before and observation.calls == 0,
       "Zoom must skip model reads, layout, and routing")
+    assert_serializable(st, {}, "completed zoom")
+    for method, draw in pairs(render_api) do rendering[method] = draw end
     layout_observation = nil
     if renderer == "camera" then
       local index = player.index
@@ -531,33 +589,34 @@ return function(handlers, new_root)
       local parked = Canvas.back_layer()
       local painter = Canvas.begin(player, 100, 100, parked)
       for i = 1, 144 do painter.rect(i % 100, 0, 1, 1, {r=1, g=1, b=1, a=1}) end
-      storage.sk_parked = {[index]={render=storage.sk_render[index], camera=parked}}
 
-      local function partially_paint_zoom()
-        local job = click_zoom("zoom_in")
-        for _ = 1, 100 do
+      local function partially_paint_refresh(rate)
+        model = fixture("draw-zoom", 44, rate)
+        UI.refresh(player, false, false, nil, true)
+        local job = assert(storage.sk_draws.jobs[index])
+        assert(job.buffered and not job.zoom_only and job.plot.camera)
+        for _ = 1, 150 do
           if #job.plot.camera.objs > 72 then break end
           tick(UI.step_chart_draws)
-          assert(SK.zoom_draw_pending(index), "Fixture needs more than 72 camera objects before zoom completes")
+          assert(SK.draw_pending(index), "Fixture needs more than 72 camera objects before refresh completes")
         end
+        assert(#job.plot.camera.objs > 72)
         return job
       end
-      local backlog = partially_paint_zoom().plot.camera
-      local interrupted = partially_paint_zoom()
+      local first_refresh = partially_paint_refresh(2)
+      local interrupted = partially_paint_refresh(3)
+      storage.sk_parked = {[index]={render=storage.sk_render[index], camera=parked}}
       game.tick_paused = false
       UI.on_display_changed(player)
       for _ = 1, 9 do tick(UI.step_chart_draws) end
       assert(player.gui.screen.ssk_main == old_frame and storage.ui_resize_pending[index] == game.tick + 1)
-      assert(storage.sk_draws.jobs[index] == interrupted and SK.retiring(index)
-        and storage.sk_parked[index].camera == parked)
-      assert(#interrupted.plot.camera.objs > 72 and #backlog.objs > 0 and #published.objs > 72,
-        "Resize fixture needs a large draw, a published camera, and a camera backlog")
+      assert(storage.sk_draws.jobs[index] == interrupted and storage.sk_parked[index].camera == parked)
 
-      local retired_layers = {published, parked, backlog, interrupted.plot.camera}
+      local retired_layers = {published, parked, first_refresh.plot.camera, interrupted.plot.camera}
       local retired_slots, old_objects = {}, {}
-      local destroyed, visible_writes, shared_tick = 0, 0, false
+      local destroyed, visible_writes = 0, 0
       for _, layer in ipairs(retired_layers) do
-        retired_slots[layer] = assert(layer.slot)
+        retired_slots[layer] = layer.slot
         for _, object in ipairs(layer.objs) do
           old_objects[#old_objects + 1] = object
           local destroy = object.destroy
@@ -587,7 +646,6 @@ return function(handlers, new_root)
             assert(storage.canvas_slots[index][retired_slots[layer]], "A retiring layer must reserve its slot")
             if active.slot ~= nil then
               assert(active.slot ~= layer.slot and active.oy ~= layer.oy, "New chart overlaps a retiring layer")
-              shared_tick = true
             end
           end
         end
@@ -602,7 +660,7 @@ return function(handlers, new_root)
         if not SK.draw_pending(index) and not SK.retiring(index) then break end
         tick(resize_tick)
       end
-      assert(shared_tick and not SK.draw_pending(index) and not SK.retiring(index))
+      assert(not SK.draw_pending(index) and not SK.retiring(index))
       assert(storage.sk_render[index].completed_canvas == plot(player) and #objects(player) > 0)
       for _, object in ipairs(old_objects) do assert(not object.valid, "Resize leaked a camera object") end
       for _, layer in ipairs(retired_layers) do assert(layer.slot == nil, "Resize leaked a camera slot") end
@@ -612,7 +670,89 @@ return function(handlers, new_root)
       player.display_resolution, game.tick_paused = resolution, paused
       UI.close(player, true)
     end
-    print(string.format("LARGE CHART ZOOM %s: in %d, out %d, fit %d ticks", renderer, ticks[1], ticks[2], ticks[3]))
+    print("LARGE CHART ZOOM " .. renderer .. ": retained plot, paths, selection and render objects")
+  end
+
+  do
+    -- Open below the detail threshold so both kinds of widgets must be created at 80%.
+    startup.value = "gui"
+    model = fixture("draw-zoom-create", 44, 1)
+    local state = open(player, "draw-zoom-create", nil, 0.7)
+    drain(player)
+    local canvas = plot(player)
+    local add = canvas.add
+    local wraps, hover_wraps, overlay_wraps = 0, 0, 0
+    canvas.add = function(spec)
+      if spec.tags and spec.tags.ssk_wrap then
+        wraps = wraps + 1
+        if spec.index then hover_wraps = hover_wraps + 1 else overlay_wraps = overlay_wraps + 1 end
+      end
+      return add(spec)
+    end
+    local function check_creation_budget()
+      assert(wraps * 3 <= 480, "Rescale must budget all three widget additions per wrapper")
+      wraps = 0
+    end
+    local button = assert(find(panel(player), function(e) return e.tags.ssk_sk == "zoom_in" end))
+    assert(UI.on_click{element=button, player_index=player.index} and SK.zoom_draw_pending(player.index))
+    check_creation_budget()
+    drain(player, function(at)
+      UI.step_chart_draws(at)
+      check_creation_budget()
+    end)
+    canvas.add = add
+    assert(plot(player) == canvas and state.render_zoom == 0.8)
+    assert(overlay_wraps > 160 and hover_wraps > 160, "The threshold crossing must create both kinds of wrappers")
+    UI.close(player, true)
+  end
+
+  do
+    startup.value = "camera"
+    player.mod_settings[ribbon_setting] = {value = false}
+    model = fixture("draw-zoom-default-camera", 44, 1)
+    local state = open(player, "draw-zoom-default-camera")
+    drain(player)
+    local st = storage.sk_render[player.index]
+    local button = assert(find(panel(player), function(e) return e.tags.ssk_sk == "zoom_in" end))
+    assert(#st.hover_targets == 0 and UI.on_click{element=button, player_index=player.index})
+    assert(not SK.draw_pending(player.index) and st.display_zoom == 1.1 and st.camera_elem.zoom == player.display_scale * 1.1)
+    assert_same(button.parent.ssk_zoom.caption, SK.zoom_caption(state), "Default Camera completes on the click tick")
+    local chart, before = panel(player), model_reads
+    check_wheel_targets(chart, SK.scroll_pane(chart), state)
+    wheel(button.parent, 1, true)
+    local thumb = assert(player.gui.screen.ssk_scroll_thumb_y or player.gui.screen.ssk_scroll_thumb_x)
+    wheel(thumb.grip, -1, true)
+    wheel(details(player), 1, false)
+    local dropdown = assert(find(chart, function(e) return e.type == "drop-down" end))
+    wheel(button, 1, true)
+    wheel(dropdown, -1, false)
+    wheel(button, -1, true)
+    local export = player.gui.screen.ssk_main.add{type="frame", name="ssk_export"}
+    wheel(SK.scroll_pane(chart), 1, false)
+    export.destroy()
+    wheel(button, 1, true)
+    wheel(nil, -1, false)
+    wheel(button, -1, true)
+    tick()
+    assert(not storage.chart_wheel_zoom and player.zoom_limits == normal_limits)
+    assert(model_reads == before)
+    UI.close(player, true)
+    player.mod_settings[ribbon_setting] = {value = true}
+  end
+
+  do
+    model = fixture("wheel-limits", 1, 1)
+    for _, limit in ipairs({{2.5, 1}, {0.02, -1}}) do
+      local state = open(player, "wheel-limits", nil, limit[1])
+      local before = model_reads
+      local zoom_chart = SK.zoom_chart
+      SK.zoom_chart = function() error("A clamped notch must not request a redraw") end
+      wheel(plot(player), limit[2], true)
+      SK.zoom_chart = zoom_chart
+      assert(state.render_zoom == limit[1] and not state.zoom_pending and not SK.draw_pending(player.index))
+      assert(model_reads == before)
+      UI.close(player, true)
+    end
   end
 
   do
@@ -629,6 +769,88 @@ return function(handlers, new_root)
       "Multiplayer must use the same schedule regardless of module cache availability")
     drain(player)
     game.is_multiplayer = multiplayer
+  end
+
+  do
+    local function focus_zoom(tab, renderer)
+      startup.value = renderer
+      model = fixture("focus-zoom", 4, 1)
+      local state = open(player, "focus-zoom")
+      local neighborhood = tab == "balance"
+      local fx = neighborhood and SK.balance_state(state) or SK.focus_state(state)
+      fx.focus = "item/focus-zoom-output-1"
+      local tabs = player.gui.screen.ssk_main.ssk_inner.ssk_tabs
+      for i, id in ipairs(tabs.tags.ssk_tab_ids) do if id == tab then tabs.selected_tab_index = i end end
+      assert(UI.on_tab_changed{element=tabs, player_index=player.index})
+      local flow = tabs["content_" .. tab]
+      local function click(action)
+        local button = assert(find(flow, function(e) return e.tags.ssk_sk == action end))
+        assert(UI.on_click{element=button, player_index=player.index})
+        assert_same(button.parent.ssk_zoom.caption, SK.zoom_caption(fx), "Focus zoom caption")
+      end
+      local key = player.index .. ":focus"
+      local initial = assert(storage.sk_render[key])
+      local scale, before = fx.layout_snapshot.scale, model_reads
+      local old_build = View.build
+      local calls = 0
+      View.build = function(...) calls = calls + 1; return old_build(...) end
+      click("zoom_in")
+      local zoomed = storage.sk_render[key]
+      assert(zoomed ~= initial and model_reads == before and calls == 0 and fx.zoom == 1.25)
+      assert(fx.layout_snapshot.scale > scale and not SK.draw_pending(player.index))
+      assert_serializable(zoomed, {}, "Focus render")
+      click("zoom_out")
+      assert(model_reads == before and calls == 0 and fx.zoom == 1)
+      click("zoom_fit")
+      assert(model_reads == before and calls == 0 and fx.zoom == 1)
+      local chart = neighborhood and assert(find(flow, function(e) return e.name == "ssk_balance_flow_panel" end))
+        or flow.ssk_chart
+      local pane = SK.scroll_pane(chart)
+      check_wheel_targets(chart, pane, fx)
+      assert(calls == 0)
+      for _, limit in ipairs({{8, 1}, {0.25, -1}}) do
+        local zoom, zoom_chart = fx.zoom, SK.zoom_chart
+        fx.zoom = limit[1]
+        SK.zoom_chart = function() error("A clamped Focus notch must not request a redraw") end
+        wheel(pane, limit[2], true)
+        SK.zoom_chart, fx.zoom = zoom_chart, zoom
+      end
+      if neighborhood then
+        wheel(flow.ssk_balance_split.ssk_balance_table, 1, false)
+        wheel(pane, 1, true)
+        wheel(chart.parent.ssk_balance_history_tab, 1, false)
+        wheel(pane, -1, true)
+        state.bal_mode = "history"
+        wheel(pane, 1, false)
+        state.bal_mode = "flow"
+      end
+
+      -- An in-place scope change must force the next gesture to read new data.
+      if neighborhood then fx.input_depth = 2
+      else fx.earlier_focus_materials = {["item/focus-zoom-input-1"]=true} end
+      wheel(pane, 1, true)
+      assert(model_reads > before and calls > 0)
+      View.build = old_build
+
+      before = model_reads
+      SK.select_focus(fx, "item/focus-zoom-output-2")
+      click("zoom_in")
+      assert(model_reads > before and storage.sk_render[key].node_visuals[fx.focus])
+
+      local multiplayer = game.is_multiplayer
+      game.is_multiplayer = function() return true end
+      before = model_reads
+      click("zoom_out")
+      assert(model_reads > before, "Multiplayer must not rely on the local Focus cache")
+      game.is_multiplayer = multiplayer
+      UI.close(player, true)
+    end
+
+    for _, renderer in ipairs({"gui", "camera"}) do
+      focus_zoom("focus", renderer)
+      focus_zoom("balance", renderer)
+    end
+    print("FOCUS ZOOM PASS: layout-only Full Focus and Balance zoom, scope invalidation and multiplayer fallback")
   end
 
   do
@@ -694,7 +916,10 @@ return function(handlers, new_root)
         assert(storage.sk_draws.jobs[player.index] == zoom_job, "Automatic Cells refresh must let interactive zoom finish")
       end
       finish_cells()
-      assert(pane.ssk_canvas ~= visible and is_visible(pane.ssk_canvas))
+      assert(pane.ssk_canvas == visible and is_visible(visible))
+      check_wheel_targets(cell_content, pane, state.cells.chart, finish_cells)
+      assert(graph_builds == count)
+      wheel(cell_content.ssk_cell_split.ssk_cell_sidebar.ssk_cell_list_scroll, -1, false)
     end
     UI.close(player, true)
     game.tick_paused = paused
@@ -723,9 +948,11 @@ return function(handlers, new_root)
     local action = assert(find(flow, function(e) return e.tags.ssk_sk == "zoom_in" end))
     assert(UI.on_click{element=action, player_index=player.index})
     local st = assert(storage.sk_render[player.index .. ":electricity"])
-    assert(reads == count and count > 0 and routes == route_count and st.completed_canvas ~= before,
+    assert(reads == count and count > 0 and routes == route_count and st.completed_canvas == before,
       "Electricity Flow zoom must reuse the measured grid and unscaled routes")
     assert_same(action.parent.ssk_zoom.caption, SK.zoom_caption(state.bal_elec_fx), "Electricity zoom caption")
+    check_wheel_targets(flow, SK.scroll_pane(plot), state.bal_elec_fx)
+    assert(reads == count and routes == route_count)
     assert_serializable(st, {}, "electricity zoom")
     defines.flow_precision_index = precision
     UI.close(player, true)
@@ -949,6 +1176,7 @@ return function(handlers, new_root)
   View.layout_focus, View.layout = old_focus_layout, old_lane_layout
   startup.value, storage.ui[player.index] = old_renderer, old_state
   player.connected, player.valid = old_connected, old_valid
+  player.zoom, player.zoom_limits, player.set_zoom_limits = old_zoom, old_limits, old_set_limits
   player.mod_settings[ribbon_setting], player.mod_settings[map_setting] = old_ribbons, old_map
   game.players[second.index], storage.ui[second.index] = old_second, old_second_state
   game.get_player, game.connected_players, game.tick = old_get_player, old_roster, old_tick

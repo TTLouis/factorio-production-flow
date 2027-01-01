@@ -142,7 +142,7 @@ def raw_text_errors(source, name="source"):
         if "^" in value:
             continue
         if name == "data.lua" and (value in ("PAGEUP", "PAGEDOWN") or
-                                   re.fullmatch(r"SHIFT \+ mouse-wheel-(?:up|down)", value)):
+                                   re.fullmatch(r"(?:SHIFT|CONTROL) \+ mouse-wheel-(?:up|down)", value)):
             continue
         if name.endswith("export_csv.lua") and value == "W":
             continue  # Stable CSV unit code.

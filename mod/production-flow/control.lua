@@ -362,6 +362,8 @@ on_player_event(require("shared.cell_selection").click, Cells.on_click_anywhere)
 for _, wheel in ipairs({{"up",0,-48},{"down",0,48},{"left",-48,0},{"right",48,0}}) do
   on_player_event("ssk-sankey-scroll-"..wheel[1], function(e) UI.on_chart_wheel(e,wheel[2],wheel[3]) end)
 end
+on_player_event("ssk-sankey-zoom-in", function(e) UI.on_chart_zoom_wheel(e, 1) end)
+on_player_event("ssk-sankey-zoom-out", function(e) UI.on_chart_zoom_wheel(e, -1) end)
 on_player_event("ssk-sankey-page-left", function(e) UI.on_chart_page(e,-1) end)
 on_player_event("ssk-sankey-page-right", function(e) UI.on_chart_page(e,1) end)
 on_player_event(defines.events.on_player_cursor_stack_changed, function(e)

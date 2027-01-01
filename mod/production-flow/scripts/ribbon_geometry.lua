@@ -199,8 +199,10 @@ end
 
 -- Approximate the rendered shape with narrow GUI rectangles. A whole curve's
 -- bounding box would intercept nearby ribbons across the space between them.
-function G.hover_regions(pieces, visit)
+function G.hover_regions(pieces, visit, zoom)
+  local compact = (zoom or 1) < 0.8
   local function area(left, top, right, bottom)
+    if compact and right - left < 1 then return end
     local y = math.max(0, top - math.max(0, (4 - (bottom - top)) / 2))
     local x, yy, w, h = G.box(left, y, right - left, math.max(4, bottom - top))
     if w > 0 and h > 0 then visit(x, yy, w, h) end
@@ -209,7 +211,8 @@ function G.hover_regions(pieces, visit)
     if p.kind == "bar" then
       area(p.x, p.y, p.x + p.w, p.y + p.h)
     elseif p.kind == "curve" then
-      local steps = math.max(2, math.min(12, math.ceil(math.max(p.w, p.h) / 40)))
+      local steps = compact and math.max(1, math.min(4, math.ceil(math.max(p.w, p.h) / 80)))
+        or math.max(2, math.min(12, math.ceil(math.max(p.w, p.h) / 40)))
       local x, y, thickness = p.x, p.ya, p.t0
       for i = 1, steps do
         local u = i / steps
@@ -221,7 +224,7 @@ function G.hover_regions(pieces, visit)
         x, y, thickness = next_x, next_y, next_t
       end
     else
-      local points = G.arc_points(p, 4)
+      local points = G.arc_points(p, compact and (math.max(p.w, p.h) < 24 and 1 or 2) or 4)
       for i = 1, #points - 2, 2 do
         local a, b, c, d = points[i], points[i + 1], points[i + 2], points[i + 3]
         area(math.min(a[1], b[1], c[1], d[1]), math.min(a[2], b[2], c[2], d[2]),

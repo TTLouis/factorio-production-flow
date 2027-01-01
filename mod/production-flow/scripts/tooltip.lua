@@ -15,7 +15,7 @@ function Tooltip.lines(parts)
   return { "", table.unpack(parts) }
 end
 
-function Tooltip.ribbon(canvas, pieces, caption, tags, prefix, add_hit)
+function Tooltip.ribbon(canvas, pieces, caption, tags, prefix, add_hit, zoom)
   local index = 0
   Geometry.hover_regions(pieces, function(x, y, width, height)
     index = index + 1
@@ -42,7 +42,7 @@ function Tooltip.ribbon(canvas, pieces, caption, tags, prefix, add_hit)
     reset.style.width, reset.style.height = 0, 0
     reset.style.left_margin, reset.style.bottom_margin = 0, 0
     reset.style.top_margin = -y
-  end)
+  end, zoom)
 end
 
 return Tooltip

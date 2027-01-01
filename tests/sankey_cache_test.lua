@@ -239,7 +239,7 @@ return function(handlers, nth, new_root)
     local zoom = assert(find(panel(), function(e) return e.tags.ssk_sk == "zoom_in" end))
     handlers.on_gui_click{ element = zoom, player_index = index }
     step(2)
-    assert(SK.draw_pending(index))
+    assert(SK.zoom_draw_pending(index), "The detailed chart fixture must need more than one zoom slice")
     switch("balance"); switch("sankey")
     assert(not loading() and plot() == canvas and SK.draw_pending(index), "A canceled zoom must not be lost")
     finish()
@@ -498,6 +498,83 @@ return function(handlers, nth, new_root)
     assert_gone("player removed")
     assert(not storage.ui[index] and not storage.sk_render[index] and not (storage.canvas and storage.canvas[index]))
   end
+
+  local previous_valid, previous_connected = p.valid, p.connected
+  p.valid, p.connected = true, true
+  for _, renderer in ipairs({"gui", "camera"}) do
+    local scale, paused = p.display_scale, game.tick_paused
+    p.display_resolution, p.display_scale, game.tick_paused = {width=1920, height=1080}, 1, false
+    local us = start(renderer)
+    local frame, canvas, render = screen.ssk_main, plot(), storage.sk_render[index]
+    local side = panel().ssk_body.ssk_sidebar
+    local map = side.ssk_overview.ssk_overview_map
+    local band, outline = map.ssk_overview_paths.children[1], map.ssk_viewport_outline
+    local layer, old_zoom = storage.canvas[index], render.display_zoom
+    local function zoom(action)
+      local button = assert(find(panel(), function(e) return e.tags.ssk_sk == action end))
+      local before = reads
+      assert(UI.on_click{element=button, player_index=index})
+      finish()
+      assert(reads == before and plot() == canvas and storage.sk_render[index] == render)
+    end
+    local function resize(w, h, new_scale)
+      local before = reads
+      p.display_resolution, p.display_scale = {width=w, height=h}, new_scale
+      UI.on_display_changed(p)
+      step(10)
+      finish()
+      return reads - before
+    end
+
+    assert(resize(2200, 1250, 1.25) == 0)
+    assert(screen.ssk_main == frame and plot() == canvas and storage.sk_render[index] == render)
+    assert(render.scale == 1.25 and render.display_zoom == old_zoom)
+    assert(side.ssk_overview.ssk_overview_map == map and map.ssk_viewport_outline == outline and band.valid)
+    if render.camera_elem then
+      assert(storage.canvas[index] == layer and render.camera_elem.zoom == 1.25 * old_zoom)
+    end
+    assert(resize(2700, 1500, 1.5) == 0 and render.scale == 1.5 and plot() == canvas)
+    zoom("zoom_in")
+    zoom("zoom_fit")
+    old_zoom = render.display_zoom
+    assert(resize(1400, 814, 1) == 0 and screen.ssk_main == frame and plot() == canvas)
+    assert(us.chart_fit and render.display_zoom ~= old_zoom and not us.fit_pending)
+
+    switch("balance")
+    local parked = assert(storage.sk_parked[index])
+    assert(parked.render == render)
+    old_zoom = render.display_zoom
+    resize(1480, 850, 1)
+    assert(screen.ssk_main == frame and storage.sk_parked[index] == parked and canvas.valid)
+    assert(us.fit_pending and render.display_zoom == old_zoom and not SK.draw_pending(index),
+      "A parked chart with detailed ribbons must defer its Fit rescale")
+    local before = reads
+    switch("sankey")
+    assert(SK.zoom_draw_pending(index), "Returning to Full Sankey must queue the pending Fit rescale")
+    finish()
+    assert(plot() == canvas and reads == before and storage.sk_render[index] == render)
+    assert(render.display_zoom ~= old_zoom and render.viewport.zoom == render.display_zoom and not us.fit_pending)
+    zoom("zoom_in")
+
+    UI.close(p)
+    UI.open(p)
+    assert(screen.ssk_main == frame and plot() == canvas)
+    zoom("zoom_out")
+    switch("focus")
+    local fx = SK.focus_state(us)
+    local focus = assert(storage.sk_render[index .. ":focus"])
+    local focus_canvas, zoom_before_resize = focus.completed_canvas, fx.zoom
+    assert(resize(1460, 830, 1) == 0 and screen.ssk_main == frame)
+    assert(focus.completed_canvas == focus_canvas and focus_canvas.valid and fx.zoom == zoom_before_resize)
+    assert(storage.sk_parked[index].render == render)
+    switch("sankey")
+    assert(resize(1200, 780, 1) > 0)
+    assert(not frame.valid and plot() ~= canvas, "Crossing the compact toolbar breakpoint must rebuild")
+    UI.close(p, true)
+    p.display_resolution, p.display_scale, game.tick_paused = old.resolution, scale, paused
+  end
+
+  p.valid, p.connected = previous_valid, previous_connected
 
   -- An expired window is not special to its player: a second one keeps its own minute.
   local second = { index = 2, valid = true, connected = true, print = p.print, force = p.force, surface = p.surface,

@@ -81,6 +81,27 @@ local function release_chart_zoom(player)
   if not next(guards) then storage.chart_wheel_zoom = nil end
 end
 
+local function hold_chart_zoom(player)
+  -- Non-consuming custom wheel inputs arrive before the game's zoom action.
+  -- Hold the current zoom until that action has passed, without blocking wheel
+  -- bindings elsewhere or changing the chart's clipping and drag surfaces.
+  local index, controller = player.index, player.controller_type
+  local guards = storage.chart_wheel_zoom
+  local guard = guards and guards[index]
+  if guard and guard.controller ~= controller then
+    release_chart_zoom(player)
+    guard = nil
+  end
+  if not guard then
+    local zoom, limits = player.zoom, player.zoom_limits
+    guard = {controller=controller, limits=limits}
+    storage.chart_wheel_zoom = storage.chart_wheel_zoom or {}
+    storage.chart_wheel_zoom[index] = guard
+    player.zoom_limits = {closest={zoom=zoom}, furthest={zoom=zoom}, furthest_game_view=limits.furthest_game_view}
+  end
+  guard.tick = game.tick
+end
+
 function UI.release_chart_zoom(tick)
   local guards = storage.chart_wheel_zoom
   if not guards then return end
@@ -742,7 +763,13 @@ function UI.refresh(player, only_auto, full, keep_balance_rows, refresh_graph)
   if id == "sankey" then SK.restore_chart(player.index) end
   if full == "show" and id ~= "cells" then
     full = not (id == "sankey" and SK.chart_matches(player, c.ssk_chart, us))
-    if not full then due = SK.chart_due(player, us) or "current" end
+    if not full then
+      due = SK.chart_due(player, us)
+      if not due and us.fit_pending then
+        due = SK.zoom_chart(player, us, SK.zoom_label(c.ssk_chart)) and "current" or "redraw"
+      end
+      due = due or "current"
+    end
   end
   if id ~= "cells" then update_header(player, us) end
   RateCard.refresh(player, us, full or due ~= nil, not only_auto)
@@ -1290,25 +1317,82 @@ function UI.on_chart_wheel(e, dx, dy)
     return
   end
 
-  -- Non-consuming custom wheel inputs arrive before the game's zoom action.
-  -- Hold the current zoom until that action has passed, without blocking wheel
-  -- bindings elsewhere or changing the chart's clipping and drag surfaces.
-  local index, controller = player.index, player.controller_type
-  local guards = storage.chart_wheel_zoom
-  local guard = guards and guards[index]
-  if guard and guard.controller ~= controller then
-    release_chart_zoom(player)
-    guard = nil
-  end
-  if not guard then
-    local zoom, limits = player.zoom, player.zoom_limits
-    guard = {controller=controller, limits=limits}
-    storage.chart_wheel_zoom = storage.chart_wheel_zoom or {}
-    storage.chart_wheel_zoom[index] = guard
-    player.zoom_limits = {closest={zoom=zoom}, furthest={zoom=zoom}, furthest_game_view=limits.furthest_game_view}
-  end
-  guard.tick = game.tick
+  hold_chart_zoom(player)
   pan_chart(player, chart, us, viewport.x + dx, viewport.y + dy)
+end
+
+local function chart_zoom_target(player, us, element)
+  if not (element and element.valid and element.visible ~= false) then return end
+  local tab = us.tab_id
+  local full = tab == "sankey" or tab == "focus"
+  local c = content(player, tab)
+  if not c then return end
+  local plot, caption, controls
+  if full then
+    if tab == "focus" and not (us.fx and us.fx.focus) then return end
+    plot = c.ssk_chart
+  elseif tab == "balance" and us.bal_mode ~= "history" then
+    local split = c.ssk_balance_split
+    local modes = split and split.ssk_balance_focus.ssk_balance_inspector_tabs
+    local panel = modes and modes.ssk_balance_flow_panel
+    if not panel then return end
+    if us.bal_cell_power_selected then
+      plot = panel.ssk_cell_power_plot
+      controls = panel.ssk_cell_power_header and panel.ssk_cell_power_header.ssk_cell_power_actions
+    elseif us.bal_electricity_selected then
+      plot = panel.ssk_electricity_plot
+      controls = panel.ssk_electricity_toolbar and panel.ssk_electricity_toolbar.ssk_electricity_actions
+    elseif us.bal_fx and us.bal_fx.focus then
+      plot = panel
+    end
+  elseif tab == "cells" and not (us.cells and us.cells.view) then
+    plot = CellsUI.plot(c)
+    controls = plot and plot.parent.parent.ssk_cell_toolbar.ssk_cell_title
+  end
+  if not plot then return end
+  caption = controls and controls.ssk_zoom or SK.zoom_label(plot)
+  if not caption then return end
+  local sizing = caption.parent
+  if element == caption or (full and element == sizing) then return caption end
+  if element.parent == sizing then
+    local action = element.tags.ssk_sk
+    if action == "zoom_in" or action == "zoom_out" or action == "zoom_fit" then return caption end
+  end
+
+  local pane = SK.scroll_pane(plot)
+  local viewport = full and plot.ssk_body and plot.ssk_body.ssk_viewport
+  local thumb_x = viewport and player.gui.screen[THUMBS.x]
+  local thumb_y = viewport and player.gui.screen[THUMBS.y]
+  while element and element.valid and element.visible ~= false do
+    local kind = element.type
+    if kind == "drop-down" or kind == "textfield" or kind == "text-box" or element.name == "ssk_settings" then return end
+    if element == pane or element == viewport or element == thumb_x or element == thumb_y
+      or (controls and element == plot) then return caption end
+    element = element.parent
+  end
+end
+
+function UI.on_chart_zoom_wheel(e, direction)
+  local player = game.get_player(e.player_index)
+  if not player then return end
+  if not UI.is_open(player) or SK.draw_blocks_input(player.index) or ExportUI.is_open(window(player)) then
+    release_chart_zoom(player)
+    return
+  end
+  local us = ustate(player.index)
+  local caption = chart_zoom_target(player, us, e.element)
+  if not caption then
+    release_chart_zoom(player)
+    return
+  end
+  hold_chart_zoom(player)
+  local chart = chart_state(us)
+  if not SK.step_zoom(chart, direction, true) then return end
+  if SK.zoom_chart(player, chart, caption) then
+    sync_scroll_thumbs(player)
+  else
+    refresh_material(player, chart, chart.focus, false, true)
+  end
 end
 
 function UI.on_chart_page(e, direction)
@@ -2374,12 +2458,92 @@ function UI.auto_refresh(phase, slots)
   end
 end
 
+local function resize_window(player)
+  local force = ForceScope.view(player)
+  if force ~= ForceScope.force() then return ForceScope.run(force, resize_window, player) end
+  local f = window(player)
+  if not f then return false end
+  local index = player.index
+  local us = ustate(index)
+  local key = window_key(player)
+  local display_prefix = "^[^|]+|[^|]+|[^|]+|"
+  if not us.window_key or us.window_key:gsub(display_prefix, "") ~= key:gsub(display_prefix, "")
+    or SK.draw_pending(index) and not SK.zoom_draw_pending(index) then return false end
+  local W, H = UI.dimensions(player.display_resolution, player.display_scale)
+  local compact = player.mod_settings["ssk-allow-small-window"]
+  if W < MIN_SAFE_WINDOW_WIDTH or (W < MIN_WINDOW_WIDTH and not (compact and compact.value)) then return false end
+  local old_w, width = us.canvas_w, W - WINDOW_SIDE_CHROME
+  local id = us.tab_id
+  local state = id == "focus" and SK.focus_state(us) or us
+  if (id == "sankey" or id == "focus") and SK.resize_crosses_breakpoint(state, old_w, width) then return false end
+
+  -- Restart an interactive pass against the new viewport, including any sprites
+  -- already rescaled by that pass. Full draws still go through window retirement.
+  if SK.zoom_draw_pending(index) then SK.cancel_draw(index, nil, true) end
+  ExportUI.close(f, player)
+  ElectricityCharts.close_jump(us)
+  close_balance_settings(player, us)
+  SK.close_balance_overflow(player)
+  close_chart_settings(us)
+  SK.end_hover(index)
+
+  f.style.width, f.style.height = W, H
+  f.force_auto_center()
+  local bar = f.ssk_window_bar
+  if bar.ssk_force_picker then bar.ssk_force_picker.style.width = math.min(150, math.floor(W * 0.13)) end
+  bar.ssk_surface_picker.style.width = math.min(240, math.floor(W * 0.22))
+  us.canvas_w, us.canvas_h, us.window_key = width, math.max(100, H - 240), key
+  local tabs = f.ssk_inner.ssk_tabs
+  if id ~= "cells" then
+    local cells = content(player, "cells")
+    CellsUI.cancel_overview(index)
+    SK.retire_cell_chart(index, CellsUI.plot(cells))
+  end
+  for _, tab in ipairs(tabs.tags.ssk_tab_ids) do
+    local flow = content(player, tab)
+    flow.style.maximal_width = width + 2 * TAB_PAD_X
+    if tab ~= id and tab ~= "sankey" then flow.clear() end
+  end
+  local parked = storage.sk_parked and storage.sk_parked[index]
+  if parked then
+    local flow = content(player, "sankey")
+    SK.close_flyouts(flow.ssk_chart)
+    if SK.resize_crosses_breakpoint(us, old_w, width)
+      or not SK.resize_chart(player, flow.ssk_chart, us, width, math.max(100, tab_pane_height(us) - SK.toolbar_height(us)), parked) then
+      SK.drop_parked(index, true)
+      flow.clear()
+    end
+  end
+  if id == "sankey" or id == "focus" then
+    local chart = content(player, id).ssk_chart
+    SK.close_flyouts(chart)
+    state = id == "focus" and SK.focus_state(us) or us
+    if not chart or not SK.resize_chart(player, chart, state, width,
+      math.max(100, tab_pane_height(us) - SK.toolbar_height(state))) then
+      UI.refresh(player, false, true)
+    end
+  else
+    local flow = content(player, id)
+    if id == "cells" then
+      CellsUI.cancel_overview(index)
+      SK.retire_cell_chart(index, CellsUI.plot(flow))
+    end
+    flow.clear()
+    UI.refresh(player, false, true)
+  end
+  ExportUI.close(f, player)
+  sync_scroll_thumbs(player)
+  return true
+end
+
 function UI.step_chart_draws(tick)
   for index, deadline in pairs(storage.ui_resize_pending or {}) do
     if tick >= deadline then
       clear_display_resize(index)
       local player = game.get_player(index)
-      if player and player.valid and player.connected and UI.is_open(player) then UI.open(player, nil, true) end
+      if player and player.valid and player.connected and UI.is_open(player) and not resize_window(player) then
+        UI.open(player, nil, true)
+      end
     end
   end
   -- Share the draw budget with data preparation while both queues have work.
@@ -2404,8 +2568,8 @@ function UI.on_display_changed(player)
   elseif game.tick_paused == false then
     storage.ui_resize_pending = storage.ui_resize_pending or {}
     storage.ui_resize_pending[player.index] = game.tick + DISPLAY_RESIZE_DEBOUNCE_TICKS
-  else
-    UI.open(player)
+  elseif not resize_window(player) then
+    UI.open(player, nil, true)
   end
 end
 

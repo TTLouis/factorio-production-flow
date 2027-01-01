@@ -934,6 +934,23 @@ assert(find(plot, function(el) return el.tags.key == consumption_node end))
 local zoom = find(tabs.ssk_balance_flow_panel, function(el) return el.tags.ssk_sk == "zoom_in" end)
 click(zoom)
 assert(state.bal_cell_power_fx.chart_zoom)
+do
+  local old_zoom, old_limits, old_set_limits = player.zoom, player.zoom_limits, player.set_zoom_limits
+  local limits = {closest={zoom=3}, furthest={zoom=0.2}, furthest_game_view=0.5}
+  player.zoom, player.zoom_limits = 1, limits
+  player.set_zoom_limits = function(_, restored) player.zoom_limits = restored end
+  local chart, original_graph = state.bal_cell_power_fx, Balance.cell_power_graph
+  local starting_zoom = chart.render_zoom
+  Balance.cell_power_graph = function() error("Cell Power wheel zoom must retain its graph") end
+  UI.on_chart_zoom_wheel({player_index=player.index, element=zoom.parent.ssk_zoom}, 1)
+  assert(chart.render_zoom > starting_zoom and storage.chart_wheel_zoom[player.index])
+  UI.on_chart_zoom_wheel({player_index=player.index, element=plot.ssk_sp.ssk_canvas}, -1)
+  assert(chart.render_zoom == starting_zoom)
+  Balance.cell_power_graph = original_graph
+  UI.release_chart_zoom(game.tick + 1)
+  assert(player.zoom_limits == limits)
+  player.zoom, player.zoom_limits, player.set_zoom_limits = old_zoom, old_limits, old_set_limits
+end
 history(tabs, 2)
 assert(tabs.ssk_history_panel.ssk_cell_power_history.ssk_history_toolbar and history_reads > 0)
 do

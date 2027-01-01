@@ -24,6 +24,11 @@ for _, wheel in ipairs({{"up","mouse-wheel-up"},{"down","mouse-wheel-down"},
     localised_name={"", {"production-flow.ui-full-sankey"}, " · ", {"production-flow.sankey-pan-"..wheel[1]}},
     consuming="none"}
 end
+for _, zoom in ipairs({{"in","CONTROL + mouse-wheel-up"},{"out","CONTROL + mouse-wheel-down"}}) do
+  protos[#protos+1] = {type="custom-input", name="ssk-sankey-zoom-"..zoom[1], key_sequence=zoom[2],
+    localised_name={"", {"production-flow.ui-full-sankey"}, " · ", {"production-flow.sankey-zoom-"..zoom[1]}},
+    consuming="none"}
+end
 for _, page in ipairs({{"left","PAGEUP"},{"right","PAGEDOWN"}}) do
   protos[#protos+1] = {type="custom-input", name="ssk-sankey-page-"..page[1], key_sequence=page[2],
     localised_name={"", {"production-flow.ui-full-sankey"}, " · ", {"production-flow.sankey-page-"..page[1]}},

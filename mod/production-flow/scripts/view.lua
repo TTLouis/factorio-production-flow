@@ -1165,7 +1165,64 @@ function V.step_layout(L, us, request)
   return true
 end
 
-function V.build(player, us, W, viewH, source, automatic, defer)
+-- Copy only the parts of the prepared graph that layout can mutate.
+-- Recipe details and other measured data are shared with the prepared graph.
+local function copy_focus_graph(L)
+  local copy, nodes, links, cols, returns, edges = {}, {}, {}, {}, {}, {}
+  for k, v in pairs(L) do copy[k] = v end
+  for key, node in pairs(L.nodes) do
+    local n = {}
+    for k, v in pairs(node) do n[k] = v end
+    n.ins, n.outs = {}, {}
+    nodes[key] = n
+  end
+  for i, link in ipairs(L.links) do
+    local l = {}
+    for k, v in pairs(link) do l[k] = v end
+    l.a, l.b = nodes[link.from], nodes[link.to]
+    links[i], edges[link] = l, l
+  end
+  for key, node in pairs(L.nodes) do
+    local n = nodes[key]
+    for i, link in ipairs(node.ins) do n.ins[i] = edges[link] end
+    for i, link in ipairs(node.outs) do n.outs[i] = edges[link] end
+  end
+  for ci, col in ipairs(L.cols) do
+    cols[ci] = {}
+    for i, node in ipairs(col) do cols[ci][i] = nodes[node.key] end
+  end
+  for i, route in ipairs(L.returns) do
+    local r = {sources={}, targets={}}
+    for k, v in pairs(route) do if r[k] == nil then r[k] = v end end
+    for j, node in ipairs(route.sources) do r.sources[j] = nodes[node.key] end
+    for j, target in ipairs(route.targets) do
+      local t = {}
+      for k, v in pairs(target) do t[k] = v end
+      t.node = nodes[target.node.key]
+      r.targets[j] = t
+    end
+    returns[i] = r
+  end
+  copy.nodes, copy.links, copy.cols, copy.returns = nodes, links, cols, returns
+  return copy
+end
+
+function V.relayout_focus(prepared, us, W, viewH)
+  local L = copy_focus_graph(prepared.graph)
+  L.W = W
+  local room = 28 * #L.returns
+  if L.budget then viewH = math.max(100, viewH - 24) end
+  if room > 0 then viewH = math.max(100, viewH - math.min(room, math.floor(viewH / 5))) end
+  us.keep_layout = false
+  if us.neighborhood then Neighborhood.layout(L, us, W, viewH, V)
+  else V.layout_focus(L, us, W, viewH, not prepared.focused) end
+  -- The next measured refresh will establish a new data/layout fingerprint.
+  L.render_fingerprint = nil
+  finish_layout(L, us, nil, room, false)
+  return L
+end
+
+function V.build(player, us, W, viewH, source, automatic, defer, cache_focus)
   local pi = player.index
   local sidx = us.sidx or player.surface.index -- surfaces are never combined
   local m, nodes, links, reversing, recipes
@@ -1658,12 +1715,13 @@ function V.build(player, us, W, viewH, source, automatic, defer)
       return_room=return_room, source=source ~= nil, work={}}
     return L, m
   end
+  local prepared = cache_focus and {graph=copy_focus_graph(L), focused=focused}
   if us.neighborhood then Neighborhood.layout(L, us, W, viewH, V)
   elseif (source and source.columns) or focused or (us.view ~= "focus" and us.layout ~= "lanes") then
     V.layout_focus(L, us, W, viewH, not focused)
   else V.layout(L, us, W, viewH) end
   finish_layout(L, us, signature, return_room, source)
-  return L, m
+  return L, m, nil, prepared
 end
 
 ---------------------------------------------------------------------------

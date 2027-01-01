@@ -5,18 +5,27 @@ local View = require("scripts.view")
 assert(Palette.NCAT == 24 and Palette.count <= 99)
 assert(Palette.material("electricity/power#power-output") == 3 and Palette.material("electricity/heat#power-flow") == 5)
 
-local sprites = {}
+local sprites, inputs = {}, {}
 data = { raw = { ["gui-style"] = { default = {} } } }
 function data:extend(prototypes)
   for _, prototype in ipairs(prototypes) do
     if prototype.type == "sprite" then
       assert(not sprites[prototype.name], "Duplicate sprite " .. prototype.name)
       sprites[prototype.name] = prototype
+    elseif prototype.type == "custom-input" then
+      assert(not inputs[prototype.name], "Duplicate custom input " .. prototype.name)
+      inputs[prototype.name] = prototype
     end
   end
 end
 mods = {}
 dofile("data.lua")
+for _, zoom in ipairs({{"in","up"},{"out","down"}}) do
+  local input = assert(inputs["ssk-sankey-zoom-" .. zoom[1]])
+  assert(input.key_sequence == "CONTROL + mouse-wheel-" .. zoom[2] and input.consuming == "none")
+  assert(not input.block_modifiers and input.localised_name[2][1] == "production-flow.ui-full-sankey"
+    and input.localised_name[4][1] == "production-flow.sankey-zoom-" .. zoom[1])
+end
 for color = 1, Palette.count do
   assert(sprites[Sprites.return_line(color)] and sprites[string.format("ssk-bg-c%02d", color)])
   for _, direction in ipairs(Sprites.DIRS) do
